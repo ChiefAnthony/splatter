@@ -1,0 +1,97 @@
+namespace splatter
+
+pub const BLOOD_GROUND_HEX: u32 = 0x0A0A0Au32
+pub const BLOOD_SURFACE_HEX: u32 = 0x191816u32
+pub const BLOOD_CARD_HEX: u32 = 0x141414u32
+pub const BLOOD_CRIMSON_HEX: u32 = 0xDC1F3Au32
+pub const BLOOD_KICK_HEX: u32 = 0xE8324Cu32
+pub const BLOOD_BURGUNDY_HEX: u32 = 0x3A0D16u32
+pub const BLOOD_BORDER_HEX: u32 = 0x383531u32
+pub const BLOOD_INK_PRIMARY_HEX: u32 = 0xF2F2F2u32
+pub const BLOOD_INK_IVORY_HEX: u32 = 0xE3E1DDu32
+pub const BLOOD_INK_SECONDARY_HEX: u32 = 0x8A8A8Au32
+pub const BLOOD_INK_MUTED_HEX: u32 = 0x686868u32
+
+pub fn glass_knobs_for(cfg: SplatterConfig) -> ui.GlassKnobs {
+    if !cfg.liquid_glass { return ui.GlassKnobs.off() }
+    ui.GlassKnobs {
+        glass_opacity: cfg.glass_opacity,
+        frost_opacity: cfg.frost_opacity,
+        tint_alpha: cfg.glass_tint_alpha,
+        corner_radius: cfg.corner_radius,
+        tint_rgb: cfg.glass_tint_rgb,
+        style: .Regular,
+        appearance: .Dark,
+    }
+}
+
+pub fn root_panel_style(cfg: SplatterConfig) -> ui.Style {
+    let fill = if cfg.liquid_glass {
+        ui.Color.mix_srgb(ui.Color.from_rgb(BLOOD_GROUND_HEX, 0.58),
+            ui.Color.from_rgb(cfg.glass_tint_rgb, 0.58), cfg.glass_tint_alpha)
+    } else {
+        ui.Color.from_rgb(BLOOD_SURFACE_HEX, 1.0)
+    }
+    ui.Style {
+        bg: .Some(fill),
+        radius: cfg.corner_radius,
+        corners: .Squircle,
+        clip_children: true,
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(BLOOD_BORDER_HEX, 1.0)),
+    }
+}
+
+pub fn search_bar_style(cfg: SplatterConfig) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0),
+        radius: cfg.corner_radius * 0.65,
+        bg: .Some(ui.Color.from_rgb(BLOOD_CARD_HEX, if cfg.liquid_glass { 0.55 } else { 1.0 })),
+        color: .Some(ui.Color.from_rgb(BLOOD_INK_PRIMARY_HEX, 1.0)),
+        caret_ink: .Some(ui.Color.from_rgb(BLOOD_KICK_HEX, 1.0)),
+    }
+}
+
+pub fn row_style(cfg: SplatterConfig, selected: bool) -> ui.Style {
+    let style = ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: cfg.corner_radius * 0.5,
+        hover_bg: .Some(ui.Color.from_rgb(BLOOD_INK_IVORY_HEX, 0.06)),
+    }
+    if selected {
+        style.bg = .Some(ui.Color.from_rgb(BLOOD_CRIMSON_HEX, 0.16))
+        style.border_w = 1.0
+        style.border = .Some(ui.Color.from_rgb(BLOOD_CRIMSON_HEX, 0.42))
+        style.hover_bg = .Some(ui.Color.from_rgb(BLOOD_CRIMSON_HEX, 0.21))
+    }
+    style
+}
+
+pub fn badge_style(cfg: SplatterConfig, source: ItemSource) -> ui.Style {
+    let accent = match source {
+        .App => BLOOD_INK_SECONDARY_HEX,
+        .Builtin => BLOOD_KICK_HEX,
+        .Plugin => BLOOD_INK_IVORY_HEX,
+    }
+    ui.Style {
+        pad: ui.Insets.xy(6.0, 2.0),
+        radius: cfg.corner_radius * 0.3,
+        bg: .Some(ui.Color.from_rgb(accent, 0.12)),
+        color: .Some(ui.Color.from_rgb(accent, 1.0)),
+    }
+}
+
+pub fn match_char_style(cfg: SplatterConfig) -> ui.Style {
+    let ink = if cfg.liquid_glass { BLOOD_KICK_HEX } else { BLOOD_CRIMSON_HEX }
+    ui.Style.plain().with_color(ui.Color.from_rgb(ink, 1.0))
+}
+
+pub fn normal_char_style(cfg: SplatterConfig, selected: bool) -> ui.Style {
+    let ink = if selected || cfg.liquid_glass { BLOOD_INK_PRIMARY_HEX } else { BLOOD_INK_IVORY_HEX }
+    ui.Style.plain().with_color(ui.Color.from_rgb(ink, 1.0))
+}
+
+pub fn muted_text_style(cfg: SplatterConfig) -> ui.Style {
+    let ink = if cfg.liquid_glass { BLOOD_INK_SECONDARY_HEX } else { BLOOD_INK_MUTED_HEX }
+    ui.Style.plain().with_color(ui.Color.from_rgb(ink, 1.0))
+}
