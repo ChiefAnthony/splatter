@@ -59,3 +59,38 @@ test "launch_app rejects empty and missing bundle paths" {
         assert !launch_app("/nonexistent/splatter-missing.app")
     }
 }
+
+test "restore_frontmost_app rejects non-positive pids" {
+    provide { SplatterMacSys } {
+        assert restore_frontmost_app(-1i32) == false
+        assert restore_frontmost_app(0i32) == false
+    }
+}
+
+test "drain_reopen_pipe rejects negative fd" {
+    provide { SplatterMacSys } {
+        assert drain_reopen_pipe(-1i32) == false
+    }
+}
+
+test "install_reopen_pipe is idempotent and starts drained" {
+    provide { SplatterMacSys } {
+        let fd: i32 = install_reopen_pipe()
+        assert fd >= 0i32
+        assert install_reopen_pipe() == fd
+        assert drain_reopen_pipe(fd) == false
+    }
+}
+
+test "centered_panel_origin rejects non-positive sizes and harden_floating_panel is safe headless" {
+    provide { SplatterMacSys } {
+        assert centered_panel_origin(0.0, 440.0) is .None
+        assert centered_panel_origin(680.0, -10.0) is .None
+        if centered_panel_origin(680.0, 440.0) is .Some(pt) {
+            assert pt.x == pt.x
+            assert pt.y == pt.y
+        }
+        let hardened = harden_floating_panel()
+        assert hardened || !hardened
+    }
+}

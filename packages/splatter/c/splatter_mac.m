@@ -3,6 +3,28 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <math.h>
+
+static int g_reopen_fds[2] = {-1, -1};
+
+@interface SplatterReopenHandler : NSObject
+- (void)handleReopen:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
+@end
+
+@implementation SplatterReopenHandler
+- (void)handleReopen:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    if (g_reopen_fds[1] >= 0) {
+        char byte = 'R';
+        ssize_t written = write(g_reopen_fds[1], &byte, 1);
+        (void)written;
+    }
+}
+@end
 
 static CFStringRef splatter_copy_string(CFDictionaryRef dict, CFStringRef key) {
     CFTypeRef value = CFDictionaryGetValue(dict, key);
@@ -236,4 +258,157 @@ int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
         memcpy(out_buf, data.bytes, data.length);
         return (int64_t)data.length;
     }
+}
+
+int32_t splatter_mac_centered_origin(double w, double h, double *out_xy, size_t out_cap) {
+    if (!out_xy || out_cap < 2 || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (!screens || screens.count == 0) {
+            return -2;
+        }
+        NSPoint mouse = [NSEvent mouseLocation];
+        NSScreen *target = nil;
+        for (NSScreen *scr in screens) {
+            if (NSMouseInRect(mouse, scr.frame, NO)) {
+                target = scr;
+                break;
+            }
+        }
+        if (!target) {
+            target = [NSScreen mainScreen];
+        }
+        if (!target) {
+            target = screens.firstObject;
+        }
+        if (!target) {
+            return -2;
+        }
+        NSRect vf = [target visibleFrame];
+        if (vf.size.width <= 0.0 || vf.size.height <= 0.0) {
+            return -3;
+        }
+        out_xy[0] = round(vf.origin.x + (vf.size.width - w) * 0.5);
+        out_xy[1] = round(vf.origin.y + (vf.size.height - h) * 0.68);
+        return 0;
+    }
+}
+
+int32_t splatter_mac_harden_floating_panel(void) {
+    @autoreleasepool {
+        if (!NSApp) {
+            return -1;
+        }
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSWindowCollectionBehavior behavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorIgnoresCycle;
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]]) {
+                NSPanel *panel = (NSPanel *)win;
+                panel.floatingPanel = YES;
+                panel.becomesKeyOnlyIfNeeded = NO;
+                panel.hidesOnDeactivate = NO;
+                panel.movable = NO;
+                panel.movableByWindowBackground = NO;
+                panel.level = NSPopUpMenuWindowLevel;
+                panel.collectionBehavior = behavior;
+                [panel setAccessibilitySubrole:NSAccessibilitySystemFloatingWindowSubrole];
+            }
+        }
+        return 0;
+    }
+}
+
+int32_t splatter_mac_activate_self(void) {
+    @autoreleasepool {
+        if (!NSApp) {
+            return -1;
+        }
+        splatter_mac_harden_floating_panel();
+        [NSApp activateIgnoringOtherApps:YES];
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]] && [win isVisible]) {
+                [win orderFrontRegardless];
+                [win makeKeyWindow];
+            }
+        }
+        return 0;
+    }
+}
+
+int32_t splatter_mac_restore_app(int32_t pid) {
+    @autoreleasepool {
+        if (pid <= 0 || pid == (int32_t)getpid()) {
+            return -1;
+        }
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (!app || app.terminated) {
+            return -2;
+        }
+        [app activateWithOptions:0];
+        return 0;
+    }
+}
+
+int32_t splatter_mac_install_reopen_pipe(void) {
+    @autoreleasepool {
+        if (g_reopen_fds[0] >= 0) {
+            return g_reopen_fds[0];
+        }
+        int fds[2] = {-1, -1};
+        if (pipe(fds) != 0) {
+            return -1;
+        }
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(fds[i], F_GETFL);
+            if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) != 0) {
+                close(fds[0]);
+                close(fds[1]);
+                return -1;
+            }
+            int fdfl = fcntl(fds[i], F_GETFD);
+            if (fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) != 0) {
+                close(fds[0]);
+                close(fds[1]);
+                return -1;
+            }
+        }
+        g_reopen_fds[0] = fds[0];
+        g_reopen_fds[1] = fds[1];
+        static SplatterReopenHandler *handler = nil;
+        if (!handler) {
+            handler = [[SplatterReopenHandler alloc] init];
+        }
+        [[NSAppleEventManager sharedAppleEventManager]
+            setEventHandler:handler
+                andSelector:@selector(handleReopen:withReplyEvent:)
+              forEventClass:(AEEventClass)0x61657674
+                 andEventID:(AEEventID)0x72617070];
+        return g_reopen_fds[0];
+    }
+}
+
+int32_t splatter_mac_drain_reopen_pipe(int32_t fd) {
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[64];
+    int32_t drained = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            drained = 1;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    return drained;
 }

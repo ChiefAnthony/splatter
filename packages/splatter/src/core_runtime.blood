@@ -48,10 +48,11 @@ pub fn unix_epoch_secs() -> u64 needs { std.sys.Clock } {
     (ts.ns / 1_000_000_000i64).to_u64()
 }
 
-pub fn core_panel_spec_for(visible: bool) -> ui.app.WindowSpec {
+pub fn core_panel_spec_for(visible: bool, origin: Option<ui.app.Point> = .None) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .FloatingPanel {
             size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+            origin
             focus: .NonActivating
             close: .Hide
             visible
@@ -60,8 +61,8 @@ pub fn core_panel_spec_for(visible: bool) -> ui.app.WindowSpec {
     }
 }
 
-pub fn core_panel_spec() -> ui.app.WindowSpec {
-    core_panel_spec_for(true)
+pub fn core_panel_spec(origin: Option<ui.app.Point> = .None) -> ui.app.WindowSpec {
+    core_panel_spec_for(true, origin)
 }
 
 pub fn apply_window_style(app: CoreApp, mut win: ui.Window) needs { ui.WindowHost } {
@@ -180,7 +181,7 @@ pub fn toggle_core_glass(mut app: CoreApp, now_ts: u64) -> bool {
 pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Option<Action> {
     let refresh = match msg {
         .QueryChanged(_) | .SetQuery(_) => true,
-        .HotkeyPressed => !app.panel.visible,
+        .HotkeyPressed | .SummonPanel => !app.panel.visible,
         _ => false,
     }
     let action = update_panel(mut app.panel, move msg)
@@ -192,6 +193,11 @@ pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Opt
         return .Some(.ToggleGlass)
     }
     action
+}
+
+priv fn hide_core_panel(mut panel: PanelState) {
+    panel.visible = false
+    panel.window_focused = false
 }
 
 pub fn record_item_use(mut app: CoreApp, item_id: str, now_ts: u64) needs { std.sys.Fs } {
@@ -211,11 +217,14 @@ pub fn execute_core_action(
         .LaunchApp { bundle_path, .. } => {
             record_item_use(mut app, "app:$bundle_path", now_ts)
             let _ = launch_app(bundle_path)
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
         }
         .CopyText { text } => {
             let _ = clipboard_write(text)
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
+            if app.prev_pid > 0i32 {
+                let _ = restore_frontmost_app(app.prev_pid)
+            }
         }
         .ToggleGlass => {
             if !app.config_path.is_empty() {
@@ -231,23 +240,23 @@ pub fn execute_core_action(
                 let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
                 let _ = (try ui.desktop.reveal_file(dir)).is_ok()
             }
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
         }
         .OpenUrl { url } => {
             let _ = (try ui.desktop.open_url(url)).is_ok()
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
         }
         .RunPluginAction { plugin_id, action_id, payload } => {
             record_item_use(mut app, "plugin:$plugin_id:$action_id", now_ts)
             on_plugin_action(plugin_id, action_id, payload)
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
         }
         .QuitApp => {
             if !app.kv_dir.is_empty() {
                 let _ = save_all_frecency_to_kv(app.kv_dir, app.frecency)
             }
             app.should_quit = true
-            app.panel.visible = false
+            hide_core_panel(mut app.panel)
         }
         .Noop => ()
     }

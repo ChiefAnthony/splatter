@@ -9,9 +9,13 @@ pub struct SplatterRuntime {
     pub core: CoreApp
     pub plugins: PluginRegistry
     pub plugin_dirs: Vec<str>
-    pub styled_once: bool
-    pub needs_glass_sync: bool
-    pub needs_recenter: bool
+    pub panel_origin: Option<ui.app.Point> = .None
+    pub reopen_fd: i32 = -1i32
+    pub poll_watcher_due: bool = false
+    pub styled_once: bool = false
+    pub needs_glass_sync: bool = false
+    pub needs_recenter: bool = false
+    pub needs_activate: bool = false
 }
 
 pub fn default_config() -> SplatterConfig {
@@ -43,18 +47,25 @@ pub fn resolve_plugin_dirs(home: str, cfg: SplatterConfig, bundled_dir: Option<s
 }
 
 pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.Fs, SplatterMacSys } {
+    let initial_prev_pid = frontmost_pid()
     let core = new_core_app(home, now_ts)
+    core.prev_pid = initial_prev_pid
     let dirs = resolve_plugin_dirs(home, core.cfg, bundle_plugins_dir())
     let plugins = PluginRegistry.new()
     plugins.set_storage_dir(default_plugin_storage_dir(home))
     plugins.discover(dirs.view_of())
+    let panel_origin = centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT)
     SplatterRuntime {
         core
         plugins
         plugin_dirs: dirs
+        panel_origin
+        reopen_fd: -1i32
+        poll_watcher_due: false
         styled_once: false
         needs_glass_sync: false
         needs_recenter: true
+        needs_activate: true
     }
 }
 
@@ -81,6 +92,7 @@ pub fn dispatch_runtime_action(
             execute_core_action(mut rt.core, follow, now_ts, { _, _, _ => () })
         } else {
             rt.core.panel.visible = false
+            rt.core.panel.window_focused = false
         }
         return
     }
@@ -99,29 +111,50 @@ pub fn step_runtime_msg(
     move msg: PanelMsg,
     now_ts: u64,
 ) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+    if msg is .PollAppWatcher {
+        rt.poll_watcher_due = true
+        return
+    }
+    let was_visible = rt.core.panel.visible
     let query_updated = match msg {
         .QueryChanged(_) | .SetQuery(_) => true,
         _ => false,
     }
-    let hotkey_opening = match msg {
-        .HotkeyPressed => !rt.core.panel.visible,
+    let is_summon = msg is .SummonPanel
+    let is_dismiss_or_toggle = match msg {
+        .Dismiss | .HotkeyPressed => true,
         _ => false,
     }
-    if hotkey_opening {
-        rt.core.prev_pid = frontmost_pid()
-        let _ = rt.plugins.reload_if_changed()
+    let opening = match msg {
+        .HotkeyPressed => !was_visible,
+        .SummonPanel => true,
+        _ => false,
+    }
+    if is_summon {
+        let _ = drain_reopen_pipe(rt.reopen_fd)
+    }
+    if opening {
+        if !was_visible {
+            rt.core.prev_pid = frontmost_pid()
+            let _ = rt.plugins.reload_if_changed()
+        }
+        if centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT) is .Some(pt) {
+            rt.panel_origin = .Some(pt)
+        }
         rt.needs_recenter = true
+        rt.needs_activate = true
+        let _ = harden_floating_panel()
+        let _ = activate_self()
     }
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
-    if query_updated {
-        let clip = clipboard_read() ?? ""
-        refresh_plugins_for_query(mut rt, clip, now_ts)
-    } else if hotkey_opening {
+    if query_updated || opening {
         let clip = clipboard_read() ?? ""
         refresh_plugins_for_query(mut rt, clip, now_ts)
     }
     if action is .Some(act) {
         dispatch_runtime_action(mut rt, act, now_ts)
+    } else if is_dismiss_or_toggle && was_visible && !rt.core.panel.visible && rt.core.prev_pid > 0i32 {
+        let _ = restore_frontmost_app(rt.core.prev_pid)
     }
 }
 
@@ -181,11 +214,17 @@ pub fn PanelState.plugin_row_count(s: PanelState) -> u64 {
 }
 
 pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMsg>) {
-    let spec = if state.core.panel.visible { core_panel_spec() } else { core_panel_spec_for(false) }
+    let spec = if state.core.panel.visible {
+        core_panel_spec(state.panel_origin)
+    } else {
+        core_panel_spec_for(false, state.panel_origin)
+    }
     sh.window_with(.Launcher, "Splatter", spec)
-    sh.on_change({ info =>
-        if !info.focused { PanelMsg.Blur } else { PanelMsg.SetQuery(state.core.panel.query.clone()) }
-    })
+    sh.on_change({ info => PanelMsg.FocusChanged(info.focused) })
+    if state.reopen_fd >= 0i32 {
+        sh.fd(state.reopen_fd, .SummonPanel)
+    }
+    sh.every("app_watch", std.time.seconds(2), .PollAppWatcher)
 }
 
 pub fn desktop_update(
@@ -198,8 +237,13 @@ pub fn desktop_update(
         return
     }
     let was_visible = state.core.panel.visible
+    let focus_gained = match msg {
+        .FocusChanged(focused) => focused,
+        _ => false,
+    }
+    let is_summon = msg is .SummonPanel
     step_runtime_msg(mut state, move msg, ts)
-    if !was_visible && state.core.panel.visible {
+    if state.core.panel.visible && (!was_visible || focus_gained || is_summon) {
         cmds.focus(ui.key("query_field"))
     }
     if state.core.should_quit {
@@ -207,19 +251,27 @@ pub fn desktop_update(
     }
 }
 
+priv fn poll_watcher_slot(
+    move watcher: Option<AppWatcher>,
+) -> (Option<AppWatcher>, bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    match move watcher {
+        .Some(w) => {
+            let changed = poll_app_changes(mut w, 0u64)
+            (.Some(move w), changed)
+        }
+        .None => (.None, false),
+    }
+}
+
 pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
     let watcher = open_app_watcher(rt.core.app_roots.view_of())
-    defer {
-        if move watcher is .Some(w) {
-            close_app_watcher(move w)
-        }
-    }
 
     let runner = ui.app.Runner.open<WinId, PanelMsg>()
     defer runner.close()
     runner.set_quit_policy(.Explicit)
+    runner.wake_now()
 
     while runner.next(
         mut rt,
@@ -235,13 +287,23 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
         },
     ) {
         if !rt.styled_once {
+            let origin = rt.panel_origin
             let applied = runner.with_window(.Launcher, { mut win =>
                 apply_window_style(rt.core, mut win)
-                center_window_on_pointer_display(mut win)
+                if origin is .Some(pt) {
+                    let _ = ui.Window.set_panel_origin(mut win, pt.x, pt.y)
+                } else {
+                    center_window_on_pointer_display(mut win)
+                }
             })
             if applied {
+                let _ = harden_floating_panel()
+                let _ = activate_self()
+                rt.reopen_fd = install_reopen_pipe()
                 rt.styled_once = true
                 rt.needs_recenter = false
+                rt.needs_activate = false
+                runner.wake_now()
             }
         } else {
             if rt.needs_glass_sync {
@@ -251,16 +313,41 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
                 rt.needs_glass_sync = false
             }
             if rt.needs_recenter && rt.core.panel.visible {
+                let next_origin = centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT)
+                if next_origin is .Some(_) {
+                    rt.panel_origin = next_origin
+                }
                 let _ = runner.with_window(.Launcher, { mut win =>
-                    center_window_on_pointer_display(mut win)
+                    if next_origin is .Some(pt) {
+                        let _ = ui.Window.set_panel_origin(mut win, pt.x, pt.y)
+                    } else {
+                        center_window_on_pointer_display(mut win)
+                    }
                 })
                 rt.needs_recenter = false
+            }
+            if rt.needs_activate && rt.core.panel.visible {
+                let _ = harden_floating_panel()
+                let _ = activate_self()
+                rt.needs_activate = false
+            }
+        }
+        if rt.poll_watcher_due {
+            rt.poll_watcher_due = false
+            let (next_watcher, changed) = poll_watcher_slot(move watcher)
+            watcher = move next_watcher
+            if changed {
+                reload_apps(mut rt.core, unix_epoch_secs())
+                runner.invalidate(.Launcher)
             }
         }
         if rt.core.should_quit {
             runner.request_quit()
             break
         }
+    }
+    if move watcher is .Some(w) {
+        close_app_watcher(move w)
     }
     0u8
 }
