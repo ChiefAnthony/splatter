@@ -39,7 +39,7 @@ test "wrap_ai_lines wraps long text cleanly and caps height" {
     assert capped[1u64].ends_with("…")
 }
 
-test "panel Tab triggers Ask AI and first Escape exits AI before hiding" {
+test "panel Tab toggles Ask AI mode and first Escape exits AI before hiding" {
     let cfg = SplatterConfig {}
     let panel = new_panel_state(cfg)
     assert update_panel(mut panel, .QuickAskAi).is_none()
@@ -50,8 +50,17 @@ test "panel Tab triggers Ask AI and first Escape exits AI before hiding" {
 
     let _ = update_panel(mut panel, .SetQuery("explain rust lifetimes"))
 
-    let act = update_panel(mut panel, .QuickAskAi)
-    assert act == .Some(.RunAi { mode: "ask", prompt: "explain rust lifetimes" })
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert is_asking(panel)
+    assert panel.query == "? explain rust lifetimes"
+    assert panel.field.value == "explain rust lifetimes"
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert !is_asking(panel)
+    assert panel.query == "explain rust lifetimes"
+    assert panel.field.value == "explain rust lifetimes"
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert is_asking(panel)
+    assert panel.query == "? explain rust lifetimes"
 
     panel.ai = AiState {
         active: true
@@ -69,6 +78,9 @@ test "panel Tab triggers Ask AI and first Escape exits AI before hiding" {
     let _ = update_panel(mut panel, .Dismiss)
     assert !panel.ai.active
     assert panel.visible
+    assert !is_asking(panel)
+    assert panel.query == "explain rust lifetimes"
+    assert panel.field.value == "explain rust lifetimes"
 
     let _ = update_panel(mut panel, .Dismiss)
     assert !panel.visible

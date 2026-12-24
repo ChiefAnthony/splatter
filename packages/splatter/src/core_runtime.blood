@@ -257,8 +257,9 @@ pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Opt
         _ => false,
     }
     let was_open = app.panel.ai.active
+    let prev_query = app.panel.query.clone()
     let action = update_panel(mut app.panel, move msg)
-    if refresh || was_open != app.panel.ai.active {
+    if refresh || was_open != app.panel.ai.active || app.panel.query != prev_query {
         rebuild_results(mut app, now_ts)
     }
     action

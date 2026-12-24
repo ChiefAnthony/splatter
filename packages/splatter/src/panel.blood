@@ -403,19 +403,13 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
                 leave_ask(mut state)
                 return .None
             }
-            if detect_ai_intent(state.query) is .Some(intent) {
-                return .Some(.RunAi { mode: ai_mode_name(intent.mode), prompt: intent.prompt })
-            }
-            let q = state.query.trim()
-            if q == "?" {
-                show_query(mut state, "")
-                .None
-            } else if !q.is_empty() {
-                .Some(.RunAi { mode: "ask", prompt: q })
-            } else {
+            if state.query.trim().is_empty() {
                 show_query(mut state, "? ")
-                .None
+            } else {
+                let q = state.query.trim().clone()
+                show_query(mut state, "? $q")
             }
+            .None
         }
         .CancelAi => if state.ai.status is .Running { .Some(.CancelAi) } else { .None }
         .LeaveAsk => {

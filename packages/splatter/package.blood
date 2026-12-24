@@ -20,7 +20,7 @@ Package {
         symbols: ["splatter_mac_*"]
         macos: Link {
             c_sources: ["c/splatter_mac.m", "c/plugin_bridge.m", "c/control_bridge.m", "c/agent_bridge.m", "c/setup_bridge.m"]
-            frameworks: ["Foundation", "AppKit", "CoreFoundation", "AVFoundation", "AVFAudio", "ServiceManagement"]
+            frameworks: ["Foundation", "AppKit", "CoreFoundation", "QuartzCore", "AVFoundation", "AVFAudio", "ServiceManagement"]
         }
     }
 }

@@ -83,7 +83,7 @@ test "Escape leaves a running request in the background, then hides the launcher
 
     assert update_panel(mut s, .Dismiss).is_none()
     assert s.visible
-    assert s.query == ""
+    assert s.query == "why"
     assert ai_in_background(s)
     assert s.ai.status is .Running
 

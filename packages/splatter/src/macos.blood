@@ -18,6 +18,7 @@ extern service SplatterMacSys {
     fn focus_settings() -> i32 = "splatter_mac_focus_settings"
     fn activate_self() -> i32 = "splatter_mac_activate_self"
     fn harden_floating_panel() -> i32 = "splatter_mac_harden_floating_panel"
+    fn clip_panel_corners(radius: f64) -> i32 = "splatter_mac_clip_panel_corners"
     fn panel_is_key() -> i32 = "splatter_mac_panel_is_key"
     fn centered_origin(w: f64, h: f64, mut out_xy: [f64]) -> i32 = "splatter_mac_centered_origin"
     fn restore_app(pid: i32) -> i32 = "splatter_mac_restore_app"
@@ -134,6 +135,10 @@ pub fn activate_self() -> bool needs { SplatterMacSys } {
 
 pub fn harden_floating_panel() -> bool needs { SplatterMacSys } {
     SplatterMacSys.harden_floating_panel() == 0i32
+}
+
+pub fn clip_panel_corners(radius: f32) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.clip_panel_corners(radius.to_f64()) == 0i32
 }
 
 pub fn panel_is_key() -> bool needs { SplatterMacSys } {

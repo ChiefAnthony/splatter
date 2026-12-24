@@ -128,6 +128,37 @@ test "desktop shell FocusChanged true to false hides panel and SummonPanel revea
     }
 }
 
+test "leaving ask mode clears stale plugin rows for the persisted query" {
+    provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let core = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000u64)
+        show_query(mut core.panel, "? wewe")
+        core.plugin_items = [
+            CommandItem {
+                id: "quick-search:google-query"
+                title: "Search Google: ? wewe"
+                subtitle: "Open in Chrome"
+                keywords: "wewe"
+                icon_path: ""
+                source: .Plugin
+                action: .OpenUrl { url: "https://www.google.com/search?q=%3Fwewe" }
+            },
+        ]
+        let rt = SplatterRuntime {
+            home: ""
+            core
+            plugins: PluginClient {}
+            plugin_dirs: []
+        }
+        step_runtime_msg(mut rt, .QuickAskAi, 1_000u64)
+        assert !is_asking(rt.core.panel)
+        assert rt.core.panel.query == "wewe"
+        assert rt.core.plugin_items.is_empty()
+        for row in rt.core.panel.results {
+            assert !(row.item.title == "Search Google: ? wewe")
+        }
+    }
+}
+
 test "AI requests queue behind the running request and cancel clears the queue" {
     provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let core = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000u64)
