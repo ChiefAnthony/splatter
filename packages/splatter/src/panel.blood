@@ -12,7 +12,10 @@ pub struct PanelState {
     pub corner_radius: f32
     pub glass_tint_rgb: u32
     pub glass_tint_alpha: f32
-    pub hotkey: HotkeySpec
+    pub art: BrandArt = BrandArt {}
+    pub menu_open: bool = false
+    pub menu_index: u64 = 0
+    pub cmd_held: bool = false
 }
 
 pub enum PanelMsg {
@@ -22,7 +25,11 @@ pub enum PanelMsg {
     MoveDown
     ActivateSelected
     ActivateIndex(u64)
-    QuickToggleGlass
+    ToggleMenu
+    MenuPick(u64)
+    CmdHeld(bool)
+    OpenSettings
+    Settings(SettingsMsg)
     QuickToggleCompact
     ToggleFavoriteSelected
     HideSelected
@@ -53,7 +60,6 @@ pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
         corner_radius: cfg.corner_radius
         glass_tint_rgb: cfg.glass_tint_rgb
         glass_tint_alpha: cfg.glass_tint_alpha
-        hotkey: cfg.hotkey
     }
 }
 
@@ -67,7 +73,45 @@ pub fn set_panel_results(mut state: PanelState, move results: Vec<RankedItem>) {
     }
 }
 
+/// While the actions menu is open the arrow keys, Return and Escape belong to it.
+priv fn update_menu(mut state: PanelState, msg: PanelMsg) -> Option<Option<Action>> {
+    let items = menu_items(state)
+    let n = items.len()
+    if n == 0 {
+        state.menu_open = false
+        return .None
+    }
+    match msg {
+        .MoveUp => {
+            state.menu_index = if state.menu_index == 0 { n - 1 } else { state.menu_index - 1 }
+            .Some(.None)
+        }
+        .MoveDown => {
+            state.menu_index = if state.menu_index + 1 >= n { 0 } else { state.menu_index + 1 }
+            .Some(.None)
+        }
+        .ActivateSelected => {
+            state.menu_open = false
+            let .Some(pick) = items.get_cloned(state.menu_index) else { return .Some(.None) }
+            .Some(.Some(pick.action))
+        }
+        .Dismiss => {
+            state.menu_open = false
+            .Some(.None)
+        }
+        _ => .None,
+    }
+}
+
 pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action> {
+    if state.menu_open {
+        if update_menu(mut state, msg) is .Some(handled) { return handled }
+    }
+    let closes_menu = match msg {
+        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
+        _ => true,
+    }
+    if closes_menu { state.menu_open = false }
     match msg {
         .QueryChanged(ch) => {
             let _ = state.field.apply_change(ch)
@@ -103,7 +147,21 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         .ActivateIndex(ix) => {
             if ix < state.results.len() { action_at(state, ix) } else { .None }
         }
-        .QuickToggleGlass => .Some(.ToggleGlass),
+        .ToggleMenu => {
+            state.menu_open = !state.menu_open && !menu_items(state).is_empty()
+            state.menu_index = 0
+            .None
+        }
+        .MenuPick(ix) => {
+            state.menu_open = false
+            let .Some(pick) = menu_items(state).get_cloned(ix) else { return .None }
+            .Some(pick.action)
+        }
+        .CmdHeld(held) => {
+            state.cmd_held = held
+            .None
+        }
+        .OpenSettings => .Some(.OpenSettings),
         .QuickToggleCompact => .Some(.ToggleCompactMode),
         .ToggleFavoriteSelected => {
             if state.results.get_view(state.selected) is .Some(ranked) {
@@ -122,6 +180,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         .HotkeyPressed => {
             let now_visible = !state.visible
             state.visible = now_visible
+            state.cmd_held = false
             if now_visible {
                 state.field.select_all()
                 state.selected = 0
@@ -151,12 +210,66 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         }
         .SummonPanel => {
             state.visible = true
+            state.cmd_held = false
             state.field.select_all()
             state.selected = 0
             .None
         }
-        .PollAppWatcher | .PluginReady => .None
+        .PollAppWatcher | .PluginReady | .Settings(_) => .None
     }
+}
+
+priv const LIST_PAD_X: f32 = 10.0
+priv const ROW_W: f32 = PANEL_WIDTH - 2.0 * LIST_PAD_X
+priv const ROW_H: f32 = 44.0
+priv const LABEL_H: f32 = 32.0
+priv const SEARCH_H: f32 = 64.0
+priv const FOOTER_H: f32 = 40.0
+priv const LIST_PAD_BOTTOM: f32 = 12.0
+priv const CALC_H: f32 = 132.0
+priv const CALC_GAP: f32 = 6.0
+priv const MENU_HEAD_H: f32 = 48.0
+priv const MENU_ROW_H: f32 = 38.0
+priv const MENU_PAD: f32 = 8.0
+priv const MENU_BOTTOM: f32 = 48.0
+pub const MAX_ROWS: u64 = 9u64
+
+/// One entry in the ⌘K menu for the selected result.
+@derive(Eq, Show)
+pub struct MenuItem {
+    pub label: str
+    pub hint: str
+    pub action: Action
+}
+
+pub fn is_calc(ranked: RankedItem) -> bool {
+    ranked.item.id == "builtin:calc"
+}
+
+/// What Return does to `item`, as shown in the footer.
+pub fn action_verb(item: CommandItem) -> str {
+    match item.action {
+        .CopyText { .. } => "copy"
+        .OpenUrl { .. } => "search"
+        .LaunchApp { .. } => "open"
+        _ => "run"
+    }
+}
+
+pub fn menu_items(state: PanelState) -> Vec<MenuItem> {
+    let .Some(ranked) = state.results.get_cloned(state.selected) else { return [] }
+    let item = ranked.item
+    let out: Vec<MenuItem> = [MenuItem { label: action_verb(item), hint: "↵", action: item.action.clone() }]
+    if item.source is .Plugin || item.id == "builtin:calc" { return out }
+    out.push(MenuItem {
+        label: if ranked.is_favorite { "remove from favorites" } else { "add to favorites" }
+        hint: "⌘P"
+        action: .ToggleFavorite { item_id: item.id.clone() }
+    })
+    if item.source is .App {
+        out.push(MenuItem { label: "hide from results", hint: "⌘⌫", action: .HideItem { item_id: item.id.clone() } })
+    }
+    out
 }
 
 priv fn group_label(g: ResultGroup) -> str {
@@ -166,249 +279,367 @@ priv fn group_label(g: ResultGroup) -> str {
         .Running => "RUNNING"
         .Apps => "APPLICATIONS"
         .Commands => "COMMANDS"
+        .Web => "WEB"
+        .Plugins => "PLUGINS"
         .None => ""
     }
 }
 
+priv fn starts_group(state: PanelState, i: u64) -> bool {
+    let .Some(ranked) = state.results.get_view(i) else { return false }
+    if ranked.group is .None { return false }
+    if i == 0 { return true }
+    let .Some(before) = state.results.get_view(i - 1) else { return true }
+    before.group != ranked.group
+}
+
+priv fn row_count(state: PanelState) -> u64 {
+    std.num.min<u64>(state.results.len(), MAX_ROWS)
+}
+
+/// True when the panel is just the search bar.
+pub fn is_collapsed(state: PanelState) -> bool {
+    state.compact_mode && state.query.trim().is_empty() && state.results.is_empty()
+}
+
+/// Height that fits every visible row, so the list never scrolls and the selection is always on screen.
+pub fn panel_height_for(state: PanelState) -> f32 {
+    if is_collapsed(state) { return PANEL_COMPACT_HEIGHT }
+    let body: f32 = 0.0
+    let n = row_count(state)
+    for i in 0..n {
+        if starts_group(state, i) { body += LABEL_H }
+        if state.results.get_view(i) is .Some(ranked) {
+            body += if is_calc(ranked) { CALC_H + CALC_GAP } else { ROW_H }
+        }
+    }
+    if n == 0 { body = ROW_H }
+    let total = SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H
+    if !state.menu_open { return total }
+    let menu = MENU_HEAD_H + menu_items(state).len().to_f32() * MENU_ROW_H + MENU_PAD * 2.0
+    std.num.max<f32>(total, menu + MENU_BOTTOM + 10.0)
+}
+
 pub fn query_field_id() -> ui.Id {
-    ui.key("panel_root").child("search_row").child("query_field")
+    ui.key("panel_root").child("panel").child("search_row").child("query_field")
+}
+
+priv fn bind_panel_keys(mut v: ui.View<PanelMsg>) {
+    let plain = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Up, plain, .MoveUp)
+    v.key(.Down, plain, .MoveDown)
+    v.key(.Enter, plain, .ActivateSelected)
+    v.key(.Escape, plain, .Dismiss)
+    v.key(.Char { ch: 'k' }, cmd, .ToggleMenu)
+    v.key(.Char { ch: ',' }, cmd, .OpenSettings)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .QuickToggleCompact)
+    v.key(.Char { ch: 'p' }, cmd, .ToggleFavoriteSelected)
+    v.key(.Backspace, cmd, .HideSelected)
+    for i in 0..MAX_ROWS {
+        v.key(.Char { ch: '1' + i.to_u32() }, cmd, .ActivateIndex(i))
+    }
+    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, plain, .HotkeyPressed)
+}
+
+priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let clear: Option<ui.Color> = .Some(ui.Color.clear())
+    let field_style = v.style(ui.Style {
+        bg: clear
+        hover_bg: clear
+        pressed_bg: clear
+        border: clear
+        // The placeholder is drawn in the text color, so mute it until something is typed.
+        color: ink(if state.query.is_empty() { BLOOD_MUTED_HEX } else { 0xFFFFFFu32 })
+        caret_ink: ink(BLOOD_CRIMSON_HEX)
+        font: ui.Font.sized(21.0, FACE_KINKY)
+    })
+    v.row("search_row", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_H }
+        gap: 8.0
+        align: .Center
+        pad: ui.Insets.xy(22.0, 0.0)
+    }) { mut v =>
+        if state.art.logo.is_none() {
+            v.spacer("logo", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 })
+        } else {
+            v.image("logo", ui.Size { w: 30.0, h: 30.0 }, state.art.logo)
+            v.decorative()
+        }
+        v.text_field("query_field", "search apps and commands", state.field, ui.FieldSpec {
+            h: .Fixed { pt: 44.0 }
+            font: .Some(ui.Font.sized(21.0, FACE_KINKY))
+            style: field_style
+        }) { move ch => .QueryChanged(move ch) }
+    }
+}
+
+priv fn draw_calc(ranked: RankedItem, art: BrandArt, i: u64, mut v: ui.View<PanelMsg>) {
+    let title = v.style(text_style(BLOOD_STAMP_INK_HEX, if ranked.item.title.len() > 18 { 30.0 } else { 52.0 }, FACE_HEAVY))
+    let expr = v.style(text_style(BLOOD_STAMP_INK_HEX, 15.0, FACE_KINKY))
+    v.stack_ix(i, ui.Box { h: .Fixed { pt: CALC_H } }) { mut v =>
+        stamp(mut v, "stamp", ROW_W, CALC_H, art.calc)
+        v.col("calc", ui.Box { w: .Fill, h: .Fill, gap: 4.0, justify: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+            v.text("expr", fit_text("${calc_expression(ranked.item)} =", 60), expr)
+            v.text("value", ranked.item.title, title)
+        }
+    }
+    v.on_click(.ActivateIndex(i))
+}
+
+/// The expression part of a calculator row, whose subtitle reads "1 + 2 — Copy result".
+pub fn calc_expression(item: CommandItem) -> str {
+    let end = item.subtitle.find(" — ") ?? item.subtitle.len()
+    item.subtitle[0..end].clone()
+}
+
+priv fn fit_width(text: str, size: f32) -> f32 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        count += 1
+        i += std.text.decode_char(text, i).len
+    }
+    count.to_f32() * size * MONO_ADVANCE
+}
+
+/// What kind of thing a row is, shown quietly at its right edge. A plugin names its own results.
+pub fn item_kind(item: CommandItem) -> str {
+    match item.source {
+        .App => "application"
+        .Builtin => "command"
+        .Plugin => if item.action is .OpenUrl { .. } { "web search" } else { fit_text(item.subtitle, 30) }
+    }
+}
+
+priv fn row_tail(ranked: RankedItem, i: u64, cmd_held: bool) -> str {
+    if cmd_held { return "⌘${i + 1}" }
+    item_kind(ranked.item)
+}
+
+priv fn row_symbol(item: CommandItem) -> str {
+    if !item.icon_path.is_empty() { return item.icon_path.clone() }
+    match item.source {
+        .App => "app"
+        .Builtin => "command"
+        .Plugin => if item.action is .OpenUrl { .. } { "magnifyingglass" } else { "puzzlepiece.extension" }
+    }
+}
+
+priv fn draw_row(state: PanelState, ranked: RankedItem, i: u64, mut v: ui.View<PanelMsg>) {
+    let current = i == state.selected
+    let stamped = current && !state.menu_open
+    let face = if stamped { FACE_HEAVY } else { FACE_KINKY }
+    let base = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
+    let quiet = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }
+    let plain_ink = v.style(text_style(base, 16.0, face))
+    let match_ink = v.style(text_style(if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MATCH_HEX }, 16.0, face))
+    let tail_ink = v.style(text_style(quiet, 13.0, if state.cmd_held { ui.FACE_REGULAR } else { FACE_KINKY }))
+    let underline = v.style(ui.Style { bg: ink(BLOOD_STAMP_INK_HEX) })
+    let mark = v.style(ui.Style { bg: ink(quiet), radius: 1.0 })
+    let clip = v.style(ui.Style { clip_children: true })
+    let shell = v.style(ui.Style {
+        radius: 4.0
+        bg: if current && state.menu_open { ink(BLOOD_HOVER_HEX) } else { .None }
+        hover_bg: if stamped { .None } else { ink(BLOOD_HOVER_HEX) }
+    })
+    let item = ranked.item
+    let icon = row_symbol(item)
+    let from_file = icon.contains("/")
+    let tail = row_tail(ranked, i, state.cmd_held)
+    let tail_w = tail.len().to_f32() * 13.0 * MONO_ADVANCE
+    let room = ROW_W - 68.0 - 14.0 - 12.0 - tail_w
+    let title = fit_text(item.title, (room / (16.0 * MONO_ADVANCE)).to_u64())
+    v.stack_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, style: shell }) { mut v =>
+        if stamped { stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row) }
+        if ranked.is_running {
+            v.col("running", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 20.0, top: 36.0 } }) { mut v =>
+                v.rect("mark", ui.Box.fixed(12.0, 2.0).with_style(mark))
+            }
+        }
+        v.row("line", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 14.0
+            align: .Center
+            pad: ui.Insets { left: 12.0, right: 14.0 }
+        }) { mut v =>
+            v.stack("icon", ui.Box.fixed(28.0, ROW_H)) { mut v =>
+                v.col("art", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.icon("row_icon", icon, if from_file { ui.Size { w: 28.0, h: 28.0 } } else { ui.Size { w: 22.0, h: 22.0 } }, ui.IconSpec {
+                        kind: if from_file { .File } else { .Symbol }
+                        pt_size: if from_file { 0.0 } else { 16.0 }
+                        tint: if from_file { .Native { alpha: 1.0 } } else { .Color { color: ui.Color.from_rgb(base, 1.0) } }
+                    })
+                }
+            }
+            v.row("title_runs", ui.Box { w: .Fill, align: .Center, style: clip }) { mut v =>
+                let spans = split_highlighted_segments(title, ranked.match_positions.view_of())
+                for k in 0..spans.len() {
+                    if spans.get_view(k) is .Some(span) {
+                        if span.matched && stamped {
+                            let w = fit_width(span.text, 16.0)
+                            v.stack("title_span_$k", ui.Box.fixed(w, 24.0)) { mut v =>
+                                v.row("word", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                    v.text("text", span.text, match_ink)
+                                }
+                                v.col("mark", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { bottom: 1.0 } }) { mut v =>
+                                    v.rect("line", ui.Box.fixed(w, 1.5).with_style(underline))
+                                }
+                            }
+                        } else {
+                            v.text("title_span_$k", span.text, if span.matched { match_ink } else { plain_ink })
+                        }
+                    }
+                }
+            }
+            v.text("row_tail", tail, tail_ink)
+        }
+    }
+    v.on_click(.ActivateIndex(i))
+}
+
+priv fn draw_results(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
+    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 16.0, FACE_KINKY))
+    v.col("results", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: LIST_PAD_X, right: LIST_PAD_X, bottom: LIST_PAD_BOTTOM }
+    }) { mut v =>
+        let n = row_count(state)
+        if n == 0 {
+            v.row("empty", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("empty_text", if state.query.trim().is_empty() { "nothing here yet" } else { "nothing found" }, quiet)
+            }
+        }
+        for i in 0..n {
+            let .Some(ranked) = state.results.get_cloned(i) else { continue }
+            if starts_group(state, i) {
+                v.row("section_$i", ui.Box { h: .Fixed { pt: LABEL_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 4.0 } }) { mut v =>
+                    v.text("label", group_label(ranked.group), label)
+                }
+            }
+            if is_calc(ranked) {
+                draw_calc(ranked, state.art, i, mut v)
+                v.spacer("calc_gap", .Fill, .Fixed { pt: CALC_GAP })
+            } else {
+                draw_row(state, ranked, i, mut v)
+            }
+        }
+    }
+}
+
+priv fn footer_button(mut v: ui.View<PanelMsg>, key: str, label: str, hint: str, lit: bool, move msg: PanelMsg) {
+    let shell = v.style(ui.Style {
+        radius: 4.0
+        bg: if lit { ink(BLOOD_CONTROL_HEX) } else { .None }
+        hover_bg: ink(BLOOD_CONTROL_HEX)
+    })
+    let words = v.style(text_style(BLOOD_BONE_HEX, 13.0, FACE_KINKY))
+    let keys = v.style(text_style(BLOOD_MUTED_HEX, 13.0, ui.FACE_REGULAR))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: shell }) { mut v =>
+        v.text("label", label, words)
+        v.text("hint", hint, keys)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_footer(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(if state.liquid_glass { ui.Color.from_rgb(0x0A0908u32, 0.35) } else { ui.Color.from_rgb(BLOOD_FOOTER_HEX, 1.0) })
+    })
+    v.row("footer_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: FOOTER_H }
+        gap: 4.0
+        align: .Center
+        pad: ui.Insets.xy(12.0, 0.0)
+        style: bar
+    }) { mut v =>
+        footer_button(mut v, "settings", "settings", "⌘ ,", false, .OpenSettings)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if state.results.get_view(state.selected) is .Some(ranked) {
+            footer_button(mut v, "run", action_verb(ranked.item), "↵", false, .ActivateIndex(state.selected))
+            footer_button(mut v, "actions", "actions", "⌘K", state.menu_open, .ToggleMenu)
+        }
+    }
+}
+
+priv fn menu_detail(item: CommandItem) -> str {
+    match item.action {
+        .LaunchApp { bundle_path, .. } => bundle_path.clone()
+        .OpenUrl { url } => url.clone()
+        _ => if item.source is .Builtin { "built-in command" } else { item.subtitle.clone() }
+    }
+}
+
+priv fn draw_menu(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let .Some(ranked) = state.results.get_cloned(state.selected) else { return }
+    let box_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: ink(BLOOD_MENU_HEX)
+        radius: 8.0
+        border_w: 1.0
+        border: ink(BLOOD_MENU_BORDER_HEX)
+        shadow_blur: 22.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.6
+    })
+    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+    let detail = v.style(text_style(BLOOD_MUTED_HEX, 12.0, FACE_KINKY))
+    v.col("menu_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 10.0, bottom: MENU_BOTTOM } }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed { pt: 320.0 }, pad: ui.Insets.all(MENU_PAD), style: box_style }) { mut v =>
+            v.col("head", ui.Box { h: .Fixed { pt: MENU_HEAD_H }, gap: 3.0, pad: ui.Insets.xy(12.0, 5.0) }) { mut v =>
+                v.text("name", fit_text(ranked.item.title, 30), name)
+                v.text("detail", fit_text(menu_detail(ranked.item), 38), detail)
+            }
+            let items = menu_items(state)
+            for i in 0..items.len() {
+                let .Some(entry) = items.get_cloned(i) else { continue }
+                let on = i == state.menu_index
+                let tone = if on { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
+                let words = v.style(text_style(tone, 14.0, if on { FACE_HEAVY } else { FACE_KINKY }))
+                let keys = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }, 13.0, ui.FACE_REGULAR))
+                let shell = v.style(ui.Style { radius: 4.0, hover_bg: if on { .None } else { ink(BLOOD_CONTROL_HEX) } })
+                v.stack_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW_H }, style: shell }) { mut v =>
+                    if on { stamp(mut v, "stamp", 304.0, MENU_ROW_H, state.art.menu) }
+                    v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("label", entry.label, words)
+                        v.text("hint", entry.hint, keys)
+                    }
+                }
+                v.on_click(.MenuPick(i))
+            }
+        }
+    }
 }
 
 pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let liquid = state.liquid_glass
-    let radius = state.corner_radius
-    let base_panel = root_panel_style(SplatterConfig {
-        liquid_glass: liquid
-        corner_radius: radius
+    let surface = root_panel_style(SplatterConfig {
+        liquid_glass: state.liquid_glass
+        corner_radius: state.corner_radius
         glass_tint_rgb: state.glass_tint_rgb
         glass_tint_alpha: state.glass_tint_alpha
     })
-    let panel_style = v.style(ui.Style {
-        glass: if liquid { ui.Glass.Surface } else { ui.Glass.Flat }
-        ..base_panel
+    let shell = v.style(ui.Style {
+        glass: if state.liquid_glass { ui.Glass.Surface } else { ui.Glass.Flat }
+        ..surface
     })
-    let dot_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0xDC1F3Au32, 1.0))
-        radius: 4.0
-        corners: ui.CornerShape.Circle
-    })
-    let divider_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
-    })
-    let field_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x141414u32, 0.85))
-        color: .Some(ui.Color.from_rgb(0xF2F2F2u32, 1.0))
-        radius: 10.0
-        font: ui.Font.sized(17.0, ui.FACE_MEDIUM)
-        pad: ui.Insets.xy(12.0, 8.0)
-        border_w: 1.0
-        border: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
-    })
-    let pill_on_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x3A0D16u32, 0.9))
-        color: .Some(ui.Color.from_rgb(0xE8324Cu32, 1.0))
-        radius: 10.0
-        corners: ui.CornerShape.Capsule
-        font: ui.Font.sized(11.0, ui.FACE_BOLD)
-        pad: ui.Insets.xy(10.0, 4.0)
-        border_w: 1.0
-        border: .Some(ui.Color.from_rgb(0xDC1F3Au32, 0.8))
-    })
-    let pill_off_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x141414u32, 0.9))
-        color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
-        radius: 10.0
-        corners: ui.CornerShape.Capsule
-        font: ui.Font.sized(11.0, ui.FACE_BOLD)
-        pad: ui.Insets.xy(10.0, 4.0)
-        border_w: 1.0
-        border: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
-    })
-    let matched_style = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0xE8324Cu32, 1.0))
-        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
-    })
-    let unmatched_style = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0xF2F2F2u32, 1.0))
-        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
-    })
-    let subtitle_style = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-    })
-    let hint_style = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0x686868u32, 1.0))
-        font: ui.Font.sized(12.0, ui.FACE_MONO)
-        text_align: .Some(ui.TextAlign.Right)
-    })
-    let footer_style = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0x686868u32, 1.0))
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
-    })
-    let selected_row_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x3A0D16u32, 0.85))
-        radius: 8.0
-        pad: ui.Insets.xy(12.0, 8.0)
-    })
-    let plain_row_style = v.style(ui.Style {
-        radius: 8.0
-        pad: ui.Insets.xy(12.0, 8.0)
-    })
-
-    let no_mods: ui.Mods = ui.Mods {}
-    let cmd_mods: ui.Mods = ui.Mods { cmd: true }
-    let cmd_shift_mods: ui.Mods = ui.Mods { cmd: true, shift: true }
-    v.key(.Up, no_mods, .MoveUp)
-    v.key(.Down, no_mods, .MoveDown)
-    v.key(.Enter, no_mods, .ActivateSelected)
-    v.key(.Escape, no_mods, .Dismiss)
-    v.key(.Char { ch: 'g' }, cmd_mods, .QuickToggleGlass)
-    v.key(.Char { ch: 'c' }, cmd_shift_mods, .QuickToggleCompact)
-    v.key(.Char { ch: 'p' }, cmd_mods, .ToggleFavoriteSelected)
-    v.key(.Backspace, cmd_mods, .HideSelected)
-    v.key(.Char { ch: '1' }, cmd_mods, .ActivateIndex(0u64))
-    v.key(.Char { ch: '2' }, cmd_mods, .ActivateIndex(1u64))
-    v.key(.Char { ch: '3' }, cmd_mods, .ActivateIndex(2u64))
-    v.key(.Char { ch: '4' }, cmd_mods, .ActivateIndex(3u64))
-    v.key(.Char { ch: '5' }, cmd_mods, .ActivateIndex(4u64))
-    v.key(.Char { ch: '6' }, cmd_mods, .ActivateIndex(5u64))
-    v.key(.Char { ch: '7' }, cmd_mods, .ActivateIndex(6u64))
-    v.key(.Char { ch: '8' }, cmd_mods, .ActivateIndex(7u64))
-    v.key(.Char { ch: '9' }, cmd_mods, .ActivateIndex(8u64))
-    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, no_mods, .HotkeyPressed)
-
-    let field_spec = ui.FieldSpec {
-        w: ui.Sizing.Fill
-        h: ui.Sizing.Fixed { pt: 36.0 }
-        font: .Some(ui.Font.sized(17.0, ui.FACE_MEDIUM))
-        style: field_style
-    }
-
-    v.col("panel_root", ui.Box.fill().with_style(panel_style), |mut v| {
-        v.row("search_row", ui.Box {
-            w: ui.Sizing.Fill
-            h: ui.Sizing.Fixed { pt: 56.0 }
-            gap: 12.0
-            align: ui.Align.Center
-            justify: ui.Justify.Start
-            pad: ui.Insets.xy(18.0, 10.0)
-        }, |mut v| {
-            v.rect("indicator_dot", ui.Box.fixed(8.0, 8.0).with_style(dot_style))
-            v.text_field("query_field", "Search apps and commands", state.field, field_spec, |move ch| .QueryChanged(move ch))
-            if liquid {
-                v.button_styled("mode_pill", "GLASS", pill_on_style, .QuickToggleGlass)
-            } else {
-                v.button_styled("mode_pill", "INK", pill_off_style, .QuickToggleGlass)
+    bind_panel_keys(mut v)
+    v.stack("panel_root", ui.Box.fill()) { mut v =>
+        v.col("panel", ui.Box.fill().with_style(shell)) { mut v =>
+            draw_search_row(state, mut v)
+            if !is_collapsed(state) {
+                draw_results(state, mut v)
+                draw_footer(state, mut v)
             }
-        })
-        let show_results = !(state.compact_mode && state.query.trim().is_empty() && state.results.is_empty())
-        if show_results {
-            let section_style = v.style(ui.Style {
-                color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
-                font: ui.Font.sized(10.0, ui.FACE_BOLD)
-                pad: ui.Insets.xy(12.0, 4.0)
-            })
-            v.rect("top_divider", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }.with_style(divider_style))
-            v.scroll("results_scroll", ui.Box {
-                w: ui.Sizing.Fill
-                h: ui.Sizing.Fill
-                gap: 2.0
-                pad: ui.Insets.xy(10.0, 8.0)
-            }, |mut v| {
-                let count = std.num.min<u64>(state.results.len(), 9u64)
-                let last_group: ResultGroup = .None
-                for i in 0..count {
-                    let .Some(ranked) = state.results.get_cloned(i) else { continue }
-                    if !(ranked.group is .None) && (i == 0u64 || ranked.group != last_group) {
-                        v.text("section_$i", group_label(ranked.group), section_style)
-                        last_group = ranked.group
-                    }
-                    let is_selected = i == state.selected
-                    let row_style = if is_selected { selected_row_style } else { plain_row_style }
-                    let item = ranked.item
-                    let raw_icon = item.icon_path.clone()
-                    let icon_path = if raw_icon.is_empty() {
-                        match item.source {
-                            .App => "app",
-                            .Builtin => "sparkles",
-                            .Plugin => "puzzlepiece.extension",
-                        }
-                    } else {
-                        raw_icon
-                    }
-                    let is_file_icon = icon_path.contains("/")
-                    let kind = if is_file_icon { ui.IconKind.File } else { ui.IconKind.Symbol }
-                    let icon_tint: ui.IconTint = if is_file_icon {
-                        ui.IconTint.Native { alpha: 1.0 }
-                    } else if is_selected {
-                        ui.IconTint.Color { color: ui.Color.from_rgb(0xE8324Cu32, 1.0) }
-                    } else {
-                        ui.IconTint.Color { color: ui.Color.from_rgb(0xF2F2F2u32, 1.0) }
-                    }
-                    let spans = split_highlighted_segments(item.title, ranked.match_positions.view_of())
-                    let badge = if ranked.is_favorite {
-                        "★ "
-                    } else if ranked.is_running {
-                        "● "
-                    } else {
-                        ""
-                    }
-                    let key_hint: str = if is_selected {
-                        "↵"
-                    } else if i < 9u64 {
-                        "⌘${i + 1u64}"
-                    } else {
-                        ""
-                    }
-                    let hint = "${badge}${key_hint}"
-                    v.row_ix(i, ui.Box {
-                        w: ui.Sizing.Fill
-                        h: ui.Sizing.Fixed { pt: 48.0 }
-                        gap: 12.0
-                        align: ui.Align.Center
-                        justify: ui.Justify.Start
-                        style: row_style
-                    }, |mut v| {
-                        v.icon("row_icon", icon_path, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec {
-                            kind: kind
-                            pt_size: 15.0
-                            tint: icon_tint
-                        })
-                        v.col("row_text", ui.Box {
-                            w: ui.Sizing.Fill
-                            h: ui.Sizing.Hug
-                            gap: 2.0
-                        }, |mut v| {
-                            v.row("title_runs", ui.Box {
-                                w: ui.Sizing.Hug
-                                h: ui.Sizing.Hug
-                                gap: 0.0
-                                align: ui.Align.Center
-                            }, |mut v| {
-                                let k: u64 = 0
-                                while k < spans.len() {
-                                    let .Some(span) = spans.get_view(k) else { break }
-                                    let st = if span.matched { matched_style } else { unmatched_style }
-                                    v.text("title_span_$k", span.text, st)
-                                    k += 1
-                                }
-                            })
-                            v.text("row_subtitle", item.subtitle, subtitle_style)
-                        })
-                        v.spacer("row_meta_space", ui.Sizing.Fill, ui.Sizing.Fill)
-                        v.text("row_hint", hint, hint_style)
-                    })
-                    v.on_click(.ActivateIndex(i))
-                }
-            })
         }
-        v.row("footer_bar", ui.Box {
-            w: ui.Sizing.Fill
-            h: ui.Sizing.Fixed { pt: 30.0 }
-            align: ui.Align.Center
-            pad: ui.Insets.xy(18.0, 8.0)
-        }, |mut v| {
-            v.text("footer_text", "${hotkey_label(state.hotkey)} toggle · ⌘P pin · ⌘⌫ hide · ⌘G glass · ⇧⌘C compact", footer_style)
-        })
-    })
+        if state.menu_open { draw_menu(state, mut v) }
+    }
+    v.on_input { move ev =>
+        if ev.kind is .Mods && ev.mods.cmd != state.cmd_held { .Send(.CmdHeld(ev.mods.cmd)) } else { .Pass }
+    }
 }

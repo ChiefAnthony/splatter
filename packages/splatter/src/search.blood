@@ -253,3 +253,30 @@ pub fn split_highlighted_segments(title: str, positions: [u64]) -> Vec<TextSegme
     segments.push(TextSegment { text: title[start..title.len()].clone(), matched: marked[start] == 1 })
     segments
 }
+
+priv fn search_group(item: CommandItem) -> ResultGroup {
+    match item.source {
+        .App => .Apps
+        .Builtin => .Commands
+        .Plugin => if item.action is .OpenUrl { .. } { .Web } else { .Plugins }
+    }
+}
+
+/// Puts ranked search results under section headings. The best match stays first, and sections
+/// follow in the order of their best match.
+pub fn group_search_results(move ranked: Vec<RankedItem>) -> Vec<RankedItem> {
+    for r in mut ranked {
+        if !(r.group is .None) { return ranked }
+        r.group = search_group(r.item)
+    }
+    let out: Vec<RankedItem> = []
+    let seen: Vec<ResultGroup> = []
+    for lead in ranked {
+        if seen.contains(lead.group) { continue }
+        seen.push(lead.group)
+        for r in ranked {
+            if r.group == lead.group { out.push(r.clone()) }
+        }
+    }
+    out
+}

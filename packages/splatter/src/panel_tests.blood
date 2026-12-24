@@ -24,7 +24,7 @@ priv fn three_results() -> Vec<RankedItem> {
     let items: Vec<RankedItem> = [
         test_ranked("a", "Alpha", .OpenUrl { url: "https://alpha.example" }),
         test_ranked("b", "Beta", .CopyText { text: "copy me" }),
-        test_ranked("c", "Gamma", .ToggleGlass),
+        test_ranked("c", "Gamma", .OpenSettings),
     ]
     items
 }
@@ -119,7 +119,7 @@ test "ActivateSelected and ActivateIndex return in-bounds actions and None other
 
     let r2 = update_panel(mut s, .ActivateIndex(2u64))
     let .Some(a2) = r2 else { assert false; return }
-    assert a2 == .ToggleGlass
+    assert a2 == .OpenSettings
 
     let r3 = update_panel(mut s, .ActivateIndex(3u64))
     assert r3 is .None
@@ -127,10 +127,75 @@ test "ActivateSelected and ActivateIndex return in-bounds actions and None other
     assert r4 is .None
 }
 
-test "QuickToggleGlass returns ToggleGlass action" {
+test "command comma asks for settings" {
     let s = new_panel_state(SplatterConfig {})
-    let r = update_panel(mut s, .QuickToggleGlass)
-    assert r is .Some(.ToggleGlass)
+    assert update_panel(mut s, .OpenSettings) is .Some(.OpenSettings)
+}
+
+priv fn app_result(id: str, favorite: bool) -> RankedItem {
+    let r = test_ranked(id, "Zed", .LaunchApp { bundle_path: "/Applications/Zed.app", bundle_id: "dev.zed" })
+    r.item.source = .App
+    r.group = .Apps
+    r.is_favorite = favorite
+    r
+}
+
+test "actions menu takes over the arrow keys, Return and Escape" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, [app_result("app:zed", false), app_result("app:zed2", true)])
+    assert update_panel(mut s, .ToggleMenu) is .None
+    assert s.menu_open && menu_items(s).len() == 3
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 0 && s.menu_index == 1
+    let .Some(fav) = update_panel(mut s, .ActivateSelected) else { assert false; return }
+    assert fav == .ToggleFavorite { item_id: "app:zed" }
+    assert !s.menu_open
+
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert s.menu_index == 0
+    let _ = update_panel(mut s, .MoveUp)
+    let .Some(hide) = update_panel(mut s, .ActivateSelected) else { assert false; return }
+    assert hide == .HideItem { item_id: "app:zed" }
+
+    let _ = update_panel(mut s, .ToggleMenu)
+    let _ = update_panel(mut s, .Dismiss)
+    assert !s.menu_open && s.visible
+    let _ = update_panel(mut s, .Dismiss)
+    assert !s.visible
+}
+
+test "typing closes the actions menu and results without a menu keep it shut" {
+    let s = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert !s.menu_open
+    set_panel_results(mut s, [app_result("app:zed", true)])
+    assert menu_items(s)[1].label == "remove from favorites"
+    let _ = update_panel(mut s, .ToggleMenu)
+    let _ = update_panel(mut s, .SetQuery("z"))
+    assert !s.menu_open
+}
+
+test "panel height follows its rows and always fits the actions menu" {
+    let s = new_panel_state(SplatterConfig { compact_mode: true })
+    assert panel_height_for(s) == PANEL_COMPACT_HEIGHT
+    let _ = update_panel(mut s, .SetQuery("z"))
+    let empty = panel_height_for(s)
+    set_panel_results(mut s, [app_result("a", false)])
+    let one = panel_height_for(s)
+    assert one > empty
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert panel_height_for(s) > one
+    let _ = update_panel(mut s, .ToggleMenu)
+    let many: Vec<RankedItem> = []
+    for i in 0..20 { many.push(app_result("app$i", false)) }
+    set_panel_results(mut s, move many)
+    assert panel_height_for(s) == one + 8.0 * 44.0
+}
+
+test "long text is cut on a character boundary" {
+    assert fit_text("Safari", 6) == "Safari"
+    assert fit_text("Safari", 4) == "Saf…"
+    assert fit_text("Über alles", 3) == "Üb…"
 }
 
 test "SetQuery updates query text and resets selection" {
@@ -259,7 +324,7 @@ test "PanelMsg is Clone and Storable for ui.app and draw_panel builds a view" {
     assert panel_msg_is_app_ready<PanelMsg>()
     let s = new_panel_state(SplatterConfig {})
     set_panel_results(mut s, move three_results())
-    let v = ui.View.empty<PanelMsg>(680.0, 440.0)
+    let v = ui.View.empty<PanelMsg>(PANEL_WIDTH, PANEL_HEIGHT)
     v.begin()
     draw_panel(s, mut v)
     assert v.node_count() > 0u64
@@ -272,4 +337,19 @@ test "PanelMsg is Clone and Storable for ui.app and draw_panel builds a view" {
         }
     }
     assert matched
+}
+
+test "every row says what kind of item it is" {
+    let app = app_result("app:zed", false)
+    assert item_kind(app.item) == "application"
+    let cmd = test_ranked("builtin:quit", "Quit", .QuitApp)
+    cmd.item.source = .Builtin
+    assert item_kind(cmd.item) == "command"
+    let web = test_ranked("web", "GitHub search: blood", .OpenUrl { url: "https://example.com" })
+    web.item.source = .Plugin
+    assert item_kind(web.item) == "web search"
+    let tool = test_ranked("id", "1f0c", .CopyText { text: "1f0c" })
+    tool.item.source = .Plugin
+    tool.item.subtitle = "UUID v4"
+    assert item_kind(tool.item) == "UUID v4"
 }

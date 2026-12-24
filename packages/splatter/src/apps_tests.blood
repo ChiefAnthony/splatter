@@ -81,7 +81,7 @@ test "enrich app items updates apps and leaves builtins untouched" {
             keywords: "glass",
             icon_path: "/Applications/Safari.app",
             source: .Builtin,
-            action: .ToggleGlass,
+            action: .OpenSettings,
         })
         enrich_app_items(mut items, { path =>
             if path.ends_with("/Safari.app") {
@@ -115,7 +115,7 @@ test "enrich app items updates apps and leaves builtins untouched" {
                 saw_builtin = true
                 assert it.title == "Toggle Glass"
                 assert it.keywords == "glass"
-                let expected: Action = .ToggleGlass
+                let expected: Action = .OpenSettings
                 assert it.action == expected
             }
         }

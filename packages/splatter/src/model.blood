@@ -8,6 +8,8 @@ pub enum ResultGroup {
     Running
     Apps
     Commands
+    Web
+    Plugins
 }
 
 @derive(Eq, Show)
@@ -31,13 +33,13 @@ pub struct HotkeySpec {
 
 @derive(Eq, Show)
 pub struct SplatterConfig {
-    pub liquid_glass: bool = true
+    pub liquid_glass: bool = false
     pub compact_mode: bool = false
     pub glass_tint_rgb: u32 = 0x3A0D16u32
     pub glass_tint_alpha: f32 = 0.22
     pub glass_opacity: f32 = 0.82
     pub frost_opacity: f32 = 0.68
-    pub corner_radius: f32 = 16.0
+    pub corner_radius: f32 = 12.0
     pub max_results: u64 = 9u64
     pub hotkey: HotkeySpec = HotkeySpec {}
     pub plugins_dir: str = ""

@@ -1,11 +1,18 @@
 namespace splatter
 
+priv fn listed(id: str, title: str, subtitle: str, keywords: str) -> CommandItem {
+    CommandItem {
+        id: id.clone(), title: title.clone(), subtitle: subtitle.clone(), keywords: keywords.clone(),
+        icon_path: "", source: .Builtin, action: .Noop
+    }
+}
+
 test "blank search orders by frecency then title and id before limiting" {
     let items = [
-        builtin("b", "Alpha", "", "", .Noop),
-        builtin("c", "Beta", "", "", .Noop),
-        builtin("a", "Alpha", "", "", .Noop),
-        builtin("d", "Zulu", "", "", .Noop)
+        listed("b", "Alpha", "", ""),
+        listed("c", "Beta", "", ""),
+        listed("a", "Alpha", "", ""),
+        listed("d", "Zulu", "", "")
     ]
     let hits = rank_catalog("  ", items, { id => if id == "d" { 5 } else { 0 } }, 3)
     assert hits.len() == 3
@@ -18,10 +25,10 @@ test "blank search orders by frecency then title and id before limiting" {
 
 test "title matches lead metadata hits and retain highlight offsets" {
     let items = [
-        builtin("k", "Browser", "", "safari", .Noop),
-        builtin("s", "Web", "Safari", "", .Noop),
-        builtin("t", "Safari", "", "", .Noop),
-        builtin("x", "Other", "", "", .Noop)
+        listed("k", "Browser", "", "safari"),
+        listed("s", "Web", "Safari", ""),
+        listed("t", "Safari", "", ""),
+        listed("x", "Other", "", "")
     ]
     let hits = rank_catalog(" safari ", items, { id => if id == "s" { 100 } else { 0 } }, 9)
     assert hits.len() == 3
@@ -61,20 +68,39 @@ test "fuzzy positions are byte offsets and highlights preserve Unicode scalars" 
     ]
 }
 
-test "core actions reflect the current glass setting" {
-    for on in [true, false] {
-        let items = core_builtins(on)
-        assert items.len() == 6
-        for item in items { assert item.source == .Builtin }
-        assert items[0].action == .ToggleGlass
-        assert items[1].action == .ToggleCompactMode
-        assert items[2].action == .ResetHiddenItems
-        assert items[3].action == .ReloadIndex
-        assert items[4].action == .OpenConfigDir
-        assert items[5].action == .QuitApp
-        if on { assert items[0].subtitle == "Currently On — switch to Opaque Blood" }
-        else { assert items[0].subtitle == "Currently Off — switch to Liquid Glass" }
+test "built-in commands lead with settings and leave the glass switch to the settings window" {
+    let items = core_builtins()
+    assert items.len() == 5
+    for item in items { assert item.source == .Builtin && item.subtitle.is_empty() }
+    assert items[0].title == "Splatter Settings" && items[0].action == .OpenSettings
+    assert items[1].action == .ToggleCompactMode
+    assert items[2].action == .ResetHiddenItems
+    assert items[3].action == .ReloadIndex
+    assert items[4].action == .QuitApp
+}
+
+priv fn hit(id: str, source: ItemSource, action: Action) -> RankedItem {
+    RankedItem {
+        item: CommandItem { id: id.clone(), title: id.clone(), subtitle: "", keywords: "", icon_path: "", source, action: action.clone() }
+        score: 1
+        match_positions: []
     }
+}
+
+test "search sections keep the best match first and order themselves by it" {
+    let grouped = group_search_results([
+        hit("cmd1", .Builtin, .QuitApp),
+        hit("app1", .App, .Noop),
+        hit("web1", .Plugin, .OpenUrl { url: "https://example.com" }),
+        hit("cmd2", .Builtin, .QuitApp),
+        hit("tool1", .Plugin, .CopyText { text: "x" }),
+        hit("app2", .App, .Noop),
+    ])
+    let order = ""
+    for r in grouped { order.push("${r.item.id} ") }
+    assert order == "cmd1 cmd2 app1 app2 web1 tool1 "
+    assert grouped[0].group is .Commands && grouped[2].group is .Apps
+    assert grouped[4].group is .Web && grouped[5].group is .Plugins
 }
 
 priv fn expect_math(query: str, expected: str) {

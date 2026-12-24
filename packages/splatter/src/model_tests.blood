@@ -1,8 +1,8 @@
 namespace splatter
 
-test "default config enables liquid glass and option+space" {
+test "default config is solid with option+space" {
     let cfg = default_config()
-    assert cfg.liquid_glass
+    assert !cfg.liquid_glass
     assert cfg.hotkey.key_code == 49u32
     assert cfg.hotkey.option
     assert !cfg.hotkey.command

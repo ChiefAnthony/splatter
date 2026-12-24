@@ -6,6 +6,11 @@ priv const LETTER_CODES: [u32; 26] = [
     45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
 ]
 
+pub fn letter_key_code(ch: u32) -> Option<u32> {
+    if ch < 'a' || ch > 'z' { return .None }
+    .Some(LETTER_CODES[(ch - 'a').to_u64()])
+}
+
 pub fn parse_hotkey_spec(spec: str) -> Option<HotkeySpec> {
     let parts = std.text.ascii_lower_str(spec).split("+")
     if parts.len() < 2 { return .None }

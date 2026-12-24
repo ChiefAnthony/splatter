@@ -33,6 +33,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 	<string>Splatter</string>
 	<key>CFBundleExecutable</key>
 	<string>splatter</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.blood-lang.splatter</string>
 	<key>CFBundlePackageType</key>
@@ -50,6 +52,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+rm -rf "$RESOURCES_DIR/assets"
+cp -R assets "$RESOURCES_DIR/assets"
+mv "$RESOURCES_DIR/assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
 if [ "$SMOKE" = --smoke ]; then
   blood build worker.main -o "$MACOS_DIR/splatter-worker"

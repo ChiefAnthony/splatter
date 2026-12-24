@@ -12,8 +12,7 @@ test "default config binds option+space hotkey" {
 }
 
 test "liquid glass material and toggle lifecycle" {
-    let cfg = SplatterConfig {}
-    assert cfg.liquid_glass == true
+    let cfg = SplatterConfig { liquid_glass: true }
     let knobs = glass_knobs_for(cfg)
     assert knobs.tint_rgb == 0x3A0D16u32
     assert knobs.glass_opacity == cfg.glass_opacity
@@ -45,40 +44,6 @@ test "toml config and custom hotkey round-trip" {
     assert round_tripped == cfg
     assert !round_tripped.liquid_glass
     assert round_tripped.hotkey == hk
-}
-
-test "core builtins expose expected titles actions and glass subtitles" {
-    for glass_on in [true, false] {
-        let items = core_builtins(glass_on)
-        let saw_toggle = false
-        let saw_reload = false
-        let saw_config = false
-        let saw_quit = false
-        let expected_subtitle = if glass_on { "Currently On" } else { "Currently Off" }
-        for item in items {
-            if item.title == "Toggle Liquid Glass" {
-                assert item.action is .ToggleGlass
-                assert item.subtitle.contains(expected_subtitle)
-                saw_toggle = true
-            }
-            if item.title == "Reload Applications" {
-                assert item.action is .ReloadIndex
-                saw_reload = true
-            }
-            if item.title == "Open Splatter Config" {
-                assert item.action is .OpenConfigDir
-                saw_config = true
-            }
-            if item.title == "Quit Splatter" {
-                assert item.action is .QuitApp
-                saw_quit = true
-            }
-        }
-        assert saw_toggle
-        assert saw_reload
-        assert saw_config
-        assert saw_quit
-    }
 }
 
 test "inline math evaluates arithmetic expression" {

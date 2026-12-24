@@ -17,14 +17,14 @@ test "TOML preserves all launcher preferences and escaped paths" {
 
 test "invalid fields retain defaults without dropping valid settings" {
     assert parse_config_toml("hotkey = [") == SplatterConfig {}
-    let text = "liquid_glass = false\nglass_tint_rgb = 123456\nhotkey = 'oops'\nmax_results = -2\nglass_opacity = 2\nfrost_opacity = 'bad'\ncorner_radius = 8\n"
+    let text = "liquid_glass = true\nglass_tint_rgb = 123456\nhotkey = 'oops'\nmax_results = -2\nglass_opacity = 2\nfrost_opacity = 'bad'\ncorner_radius = 8\n"
     assert parse_config_toml(text) == SplatterConfig {
-        liquid_glass: false, glass_tint_rgb: 123456, corner_radius: 8.0,
+        liquid_glass: true, glass_tint_rgb: 123456, corner_radius: 8.0,
     }
 }
 
 test "glass toggle switches between configured material and off" {
-    let cfg = SplatterConfig {}
+    let cfg = SplatterConfig { liquid_glass: true }
     let active = glass_knobs_for(cfg)
     assert active.tint_rgb == BLOOD_BURGUNDY_HEX
     assert active.tint_alpha == cfg.glass_tint_alpha
@@ -77,7 +77,7 @@ test "hotkeys normalize aliases and round trip Mac virtual codes" {
 test "RGB parsing accepts six hex digits with optional prefix" {
     assert parse_hex_rgb("#3A0D16") == .Some(BLOOD_BURGUNDY_HEX)
     assert parse_hex_rgb("0xDC1F3A") == .Some(BLOOD_CRIMSON_HEX)
-    assert parse_hex_rgb("e8324c") == .Some(BLOOD_KICK_HEX)
+    assert parse_hex_rgb("e8324c") == .Some(0xE8324Cu32)
     assert parse_hex_rgb("invalid").is_none()
     assert parse_hex_rgb("FFGG00").is_none()
     assert format_hex_rgb(0x000ABC) == "#000ABC"

@@ -41,28 +41,12 @@ test "core runtime puts inline math result first" {
     assert top.item.action == expected
 }
 
-test "core runtime toggles liquid glass and updates builtin subtitle" {
-    let app = new_core_app_with(
-        SplatterConfig { liquid_glass: true },
-        "",
-        "",
-        [],
-        sample_apps(),
-        new_frecency_store(),
-        1_000u64,
-    )
-    let _ = handle_core_msg(mut app, .SetQuery("glass"), 1_000u64)
-    let act = handle_core_msg(mut app, .QuickToggleGlass, 1_000u64)
-    assert act is .Some(.ToggleGlass)
-    assert !app.cfg.liquid_glass
-    assert !app.panel.liquid_glass
-    let saw_off = false
-    for r in app.panel.results {
-        if r.item.id == "builtin:toggle_glass" && r.item.subtitle.contains("Off") {
-            saw_off = true
-        }
-    }
-    assert saw_off
+test "a resized panel keeps its top edge" {
+    let full = ui.app.Point.new(100.0, 200.0)
+    let .Some(small) = panel_origin_for(.Some(full), PANEL_COMPACT_HEIGHT) else { assert false; return }
+    assert small.x == 100.0
+    assert small.y + PANEL_COMPACT_HEIGHT == full.y + PANEL_HEIGHT
+    assert panel_origin_for(.None, 100.0).is_none()
 }
 
 test "core runtime ranks plugin items alongside apps and builtins" {

@@ -4,9 +4,12 @@ Install [Blood](https://github.com/anomalyco/blood) 0.0.21 and the Xcode command
 Run `./scripts/bundle-app.sh` to build, sign, and smoke-test `build/Splatter.app`.
 
 Run `./scripts/install-app.sh` to build it, copy it to `~/Applications` and open it. Option+Space shows and
-hides the panel while Splatter is running. To use another shortcut, set `hotkey` in
-`~/.config/splatter/config.toml` and restart Splatter. For `cmd+space`, first turn off the Spotlight
-shortcut in System Settings > Keyboard > Keyboard Shortcuts.
+hides the panel while Splatter is running. Press ⌘, in the panel to
+open Settings, where you can change the shortcut, the surface and the corner radius. For ⌘Space, first turn
+off the Spotlight shortcut in System Settings > Keyboard > Keyboard Shortcuts. ⌘K lists the actions for the
+selected result.
+
+To draw every screen to PNG files without opening a window, run `splatter --snapshot DIR` from the checkout.
 
 To check the workspace and run the tests:
 

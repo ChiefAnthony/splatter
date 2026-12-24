@@ -80,7 +80,8 @@ static CFStringRef splatter_bundle_stem(const uint8_t *path, size_t len) {
 int32_t splatter_mac_frontmost_pid(void) {
     @autoreleasepool {
         NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (!app) {
+        // Splatter itself is frontmost while Settings is open, and is never the app to return to.
+        if (!app || [app processIdentifier] == getpid()) {
             return -1;
         }
         return (int32_t)[app processIdentifier];
@@ -325,7 +326,7 @@ int64_t splatter_mac_read_clipboard(uint8_t *out_buf, size_t out_cap) {
     }
 }
 
-int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
+static int64_t splatter_resource_dir(NSString *name, uint8_t *out_buf, size_t out_cap) {
     @autoreleasepool {
         if (!out_buf || out_cap == 0) {
             return -1;
@@ -334,12 +335,12 @@ int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
         if (!res || res.length == 0) {
             return -2;
         }
-        NSString *plugins = [res stringByAppendingPathComponent:@"plugins"];
+        NSString *dir = [res stringByAppendingPathComponent:name];
         BOOL is_dir = NO;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:plugins isDirectory:&is_dir] || !is_dir) {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:dir isDirectory:&is_dir] || !is_dir) {
             return -3;
         }
-        NSData *data = [plugins dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *data = [dir dataUsingEncoding:NSUTF8StringEncoding];
         if (!data || data.length == 0) {
             return -1;
         }
@@ -348,6 +349,57 @@ int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
         }
         memcpy(out_buf, data.bytes, data.length);
         return (int64_t)data.length;
+    }
+}
+
+int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
+    return splatter_resource_dir(@"plugins", out_buf, out_cap);
+}
+
+int64_t splatter_mac_bundle_assets_dir(uint8_t *out_buf, size_t out_cap) {
+    return splatter_resource_dir(@"assets", out_buf, out_cap);
+}
+
+int32_t splatter_mac_open_file(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        if (!path_ptr || path_len == 0 || memchr(path_ptr, 0, path_len) != NULL) {
+            return -1;
+        }
+        NSString *path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            return -2;
+        }
+        NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if ([workspace URLForApplicationToOpenURL:url] && [workspace openURL:url]) {
+            return 0;
+        }
+        // No app claims .toml on a stock Mac, so fall back to TextEdit.
+        NSURL *editor = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"];
+        if (!editor) {
+            return -3;
+        }
+        [workspace openURLs:@[url] withApplicationAtURL:editor configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+        return 0;
+    }
+}
+
+int32_t splatter_mac_focus_settings(void) {
+    @autoreleasepool {
+        if (!NSApp) {
+            return -1;
+        }
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]] || ![win isVisible] || !(win.styleMask & NSWindowStyleMaskTitled)) {
+                continue;
+            }
+            win.styleMask &= ~(NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable);
+            win.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
+            [NSApp activateIgnoringOtherApps:YES];
+            [win makeKeyAndOrderFront:nil];
+            return 0;
+        }
+        return -2;
     }
 }
 

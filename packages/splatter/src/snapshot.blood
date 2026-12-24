@@ -1,0 +1,70 @@
+/// Draws each screen offscreen to a PNG, for checking the design without opening a window.
+namespace splatter
+
+priv fn snap(mut rt: SplatterRuntime, id: WinId, path: str) -> bool needs { std.sys.Fs, SplatterMacSys, ui.WindowHost } {
+    let assets = assets_dir()
+    let runner = ui.app.Runner.open_headless<WinId, PanelMsg>()
+    defer runner.close()
+    runner.set_quit_policy(.Explicit)
+    runner.set_fonts(brand_fonts(assets))
+    let height = panel_height_for(rt.core.panel)
+    // The first frames measure text and upload icons, so capture a later one.
+    for turn in 0..12u64 {
+        let _ = runner.next(
+            mut rt,
+            { _state, mut sh =>
+                match id {
+                    .Launcher => sh.window_with(id, "snapshot", core_panel_spec_for(true, .None, height))
+                    .Settings => sh.window_with(id, "snapshot", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
+                }
+            },
+            { win, state, mut v => draw_window(win, state, mut v) },
+            { mut _state, move _msg, mut _cmds => () },
+        )
+        if turn == 1 {
+            let _ = runner.with_window(id, { mut win =>
+                match id {
+                    .Launcher => rt.core.panel.art = load_launcher_art(mut win, assets)
+                    .Settings => rt.core.settings.art = load_settings_art(mut win, assets)
+                }
+            })
+        }
+        runner.invalidate(id)
+        runner.wake_now()
+    }
+    let ok = false
+    let _ = runner.with_window(id, { mut win => ok = ui.Window.screenshot(win, path) })
+    ok
+}
+
+pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
+    let now_ts = unix_epoch_secs()
+    let rt = build_runtime(home, now_ts)
+    rt.core.config_path = ""
+    rt.core.kv_dir = ""
+    rt.core.cfg.liquid_glass = false
+    rt.core.cfg.corner_radius = 12.0
+    rt.core.cfg.compact_mode = false
+    sync_panel_theme(mut rt.core)
+    rebuild_results(mut rt.core, now_ts)
+    let ok = snap(mut rt, .Launcher, "$dir/launcher.png")
+    let _ = update_panel(mut rt.core.panel, .ToggleMenu)
+    ok = snap(mut rt, .Launcher, "$dir/actions.png") && ok
+    step_runtime_msg(mut rt, .SetQuery("se"), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/search.png") && ok
+    step_runtime_msg(mut rt, .SetQuery("1840 * 1.0825"), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/calculator.png") && ok
+    step_runtime_msg(mut rt, .SetQuery("zzqqxx"), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/empty.png") && ok
+    rt.core.cfg.compact_mode = true
+    rt.core.cfg.favorites = []
+    sync_panel_theme(mut rt.core)
+    step_runtime_msg(mut rt, .SetQuery(""), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/compact.png") && ok
+    ok = snap(mut rt, .Settings, "$dir/settings-appearance.png") && ok
+    rt.core.settings.tab = .General
+    ok = snap(mut rt, .Settings, "$dir/settings-general.png") && ok
+    rt.core.settings.tab = .Plugins
+    ok = snap(mut rt, .Settings, "$dir/settings-plugins.png") && ok
+    if ok { 0u8 } else { 1u8 }
+}

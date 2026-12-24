@@ -13,6 +13,9 @@ extern service SplatterMacSys {
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
     fn read_clipboard(mut out_buf: [u8]) -> i64 = "splatter_mac_read_clipboard"
     fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
+    fn bundle_assets_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_assets_dir"
+    fn open_file(path: [u8]) -> i32 = "splatter_mac_open_file"
+    fn focus_settings() -> i32 = "splatter_mac_focus_settings"
     fn activate_self() -> i32 = "splatter_mac_activate_self"
     fn harden_floating_panel() -> i32 = "splatter_mac_harden_floating_panel"
     fn panel_is_key() -> i32 = "splatter_mac_panel_is_key"
@@ -205,12 +208,12 @@ pub fn clipboard_read() -> Option<str> needs { SplatterMacSys } {
     .None
 }
 
-pub fn bundle_plugins_dir() -> Option<str> needs { SplatterMacSys } {
+priv fn read_path(read: (mut [u8]) -> i64) -> Option<str> {
     let cap: u64 = META_INITIAL_BYTES
     while cap <= META_MAX_BYTES {
         let raw = std.bytes.Bytes.zeroed(cap)
         let dst: [u8] = raw.slice_mut(0u64, cap)
-        let n: i64 = SplatterMacSys.bundle_plugins_dir(mut dst)
+        let n: i64 = read(mut dst)
         if n == ERR_OVERFLOW {
             cap = cap * 2u64
             continue
@@ -231,4 +234,21 @@ pub fn bundle_plugins_dir() -> Option<str> needs { SplatterMacSys } {
         return .Some(move path)
     }
     .None
+}
+
+pub fn bundle_plugins_dir() -> Option<str> needs { SplatterMacSys } {
+    read_path({ mut buf => SplatterMacSys.bundle_plugins_dir(mut buf) })
+}
+
+pub fn bundle_assets_dir() -> Option<str> needs { SplatterMacSys } {
+    read_path({ mut buf => SplatterMacSys.bundle_assets_dir(mut buf) })
+}
+
+pub fn open_file(path: str) -> bool needs { SplatterMacSys } {
+    !path.is_empty() && SplatterMacSys.open_file(path) == 0i32
+}
+
+/// Brings the settings window to the front. False until its window is on screen.
+pub fn focus_settings() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.focus_settings() == 0i32
 }

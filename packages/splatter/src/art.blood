@@ -1,0 +1,62 @@
+namespace splatter
+
+/// Textures uploaded to one window. Ids belong to that window's GPU host.
+@derive(Copy)
+pub struct BrandArt {
+    pub logo: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub row: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub menu: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub calc: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub tag: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub tab: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub solid: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub glass: ui.ImageId = ui.ImageId { raw: 0u32 }
+}
+
+/// Where fonts and textures live: the app bundle, or `assets/` when run from the checkout.
+pub fn assets_dir() -> str needs { SplatterMacSys } {
+    bundle_assets_dir() ?? "assets"
+}
+
+pub fn brand_fonts(dir: str) -> ui.app.FontSet {
+    let fonts = ui.app.FontSet.new()
+    fonts.add(FACE_KINKY, "$dir/fonts/OpenMono-Kinky.ttf")
+    fonts.add(FACE_HEAVY, "$dir/fonts/OpenMono-Bold.ttf")
+    fonts.add(FACE_NARROW, "$dir/fonts/OpenMono-Condensed.ttf")
+    fonts
+}
+
+priv fn upload_art(mut win: ui.Window, dir: str, name: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$dir/$name.png") ?? return ui.ImageId.none()
+    let .Ok(pic) = try image.decode(bytes, image.Caps.default()) else { return ui.ImageId.none() }
+    win.upload_image(pic.pixels, pic.w.to_u64(), pic.h.to_u64())
+}
+
+pub fn load_launcher_art(mut win: ui.Window, dir: str) -> BrandArt needs { ui.WindowHost, std.sys.Fs } {
+    BrandArt {
+        logo: upload_art(mut win, dir, "logo")
+        row: upload_art(mut win, dir, "stamp-row")
+        menu: upload_art(mut win, dir, "stamp-menu")
+        calc: upload_art(mut win, dir, "stamp-calc")
+    }
+}
+
+pub fn load_settings_art(mut win: ui.Window, dir: str) -> BrandArt needs { ui.WindowHost, std.sys.Fs } {
+    BrandArt {
+        tag: upload_art(mut win, dir, "stamp-tag")
+        tab: upload_art(mut win, dir, "stamp-tab")
+        solid: upload_art(mut win, dir, "surface-solid")
+        glass: upload_art(mut win, dir, "surface-glass")
+    }
+}
+
+/// Draws a texture, or a flat red block of the same size when the texture could not be loaded.
+pub fn stamp<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, id: ui.ImageId) {
+    if id.is_none() {
+        let flat = v.style(ui.Style { bg: ink(BLOOD_STAMP_HEX), radius: 3.0 })
+        v.rect(key, ui.Box.fixed(w, h).with_style(flat))
+    } else {
+        v.image(key, ui.Size { w, h }, id)
+    }
+    v.decorative()
+}

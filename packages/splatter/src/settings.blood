@@ -1,0 +1,382 @@
+namespace splatter
+
+pub const SETTINGS_WIDTH: f32 = 660.0
+pub const SETTINGS_HEIGHT: f32 = 484.0
+priv const SETTINGS_PAD: f32 = 32.0
+priv const MAX_RADIUS: f32 = 24.0
+priv const MIN_ROWS: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab {
+    General
+    Appearance
+    Plugins
+}
+
+pub enum SettingsMsg {
+    Close
+    Show(SettingsTab)
+    Glass(bool)
+    GlassOpacity(f32)
+    CornerRadius(f32)
+    ToggleCompact
+    Rows(u64)
+    StartRecording
+    StopRecording
+    Record(HotkeySpec)
+    ShowHidden
+    ReloadIndex
+    OpenConfig
+}
+
+pub struct SettingsState {
+    pub open: bool = false
+    pub tab: SettingsTab = .Appearance
+    pub recording: bool = false
+    pub note: str = ""
+    pub art: BrandArt = BrandArt {}
+}
+
+/// Host work a settings change asks for, done by the runtime after the state is updated.
+@derive(Copy, Eq, Show)
+pub struct SettingsEffects {
+    pub save: bool = false
+    /// The change comes from a drag, so writing the file can wait for the next tick.
+    pub save_later: bool = false
+    pub glass: bool = false
+    pub hotkey: bool = false
+    pub reload: bool = false
+    pub open_config: bool = false
+}
+
+pub fn open_settings(mut s: SettingsState) {
+    s.open = true
+    s.recording = false
+    s.note = ""
+}
+
+/// Turns a key press into a shortcut. Needs ⌘, ⌥ or ⌃ plus a letter, Space or Return.
+pub fn hotkey_from_key(key: ui.KeyIn, mods: ui.Mods) -> Option<HotkeySpec> {
+    if !mods.cmd && !mods.opt && !mods.ctrl { return .None }
+    let spec = HotkeySpec { option: mods.opt, command: mods.cmd, control: mods.ctrl, shift: mods.shift }
+    match key {
+        .Space | .Char { ch: ' ' } => .Some(spec)
+        .Enter => .Some(HotkeySpec { key_code: 36u32, ..spec })
+        .Char { ch } => {
+            let code = letter_key_code(ch)?
+            .Some(HotkeySpec { key_code: code, ..spec })
+        }
+        _ => .None
+    }
+}
+
+pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> SettingsEffects {
+    let fx = SettingsEffects {}
+    let was_recording = app.settings.recording
+    app.settings.recording = false
+    app.settings.note = ""
+    match msg {
+        .Close => app.settings.open = false
+        .Show(tab) => app.settings.tab = tab
+        .Glass(on) => {
+            fx.save = app.cfg.liquid_glass != on
+            fx.glass = fx.save
+            app.cfg.liquid_glass = on
+        }
+        .GlassOpacity(value) => {
+            app.cfg.glass_opacity = ui.clamp01(value)
+            fx.save_later = true
+            fx.glass = true
+        }
+        .CornerRadius(value) => {
+            app.cfg.corner_radius = std.num.clamp<f32>(value, 0.0, MAX_RADIUS)
+            fx.save_later = true
+            fx.glass = true
+        }
+        .ToggleCompact => {
+            let _ = toggle_compact_mode(mut app.cfg)
+            fx.save = true
+        }
+        .Rows(n) => {
+            app.cfg.max_results = std.num.clamp<u64>(n, MIN_ROWS, MAX_ROWS)
+            fx.save = true
+        }
+        .StartRecording => app.settings.recording = !was_recording
+        .StopRecording => ()
+        .Record(hk) => {
+            fx.hotkey = app.cfg.hotkey != hk
+            app.cfg.hotkey = hk
+        }
+        .ShowHidden => {
+            let n = clear_hidden_items(mut app.cfg)
+            app.settings.note = if n == 1 { "1 app is back in search" } else { "$n apps are back in search" }
+            fx.save = n > 0
+        }
+        .ReloadIndex => {
+            app.settings.note = "apps and plugins reloaded"
+            fx.reload = true
+        }
+        .OpenConfig => fx.open_config = true
+    }
+    sync_panel_theme(mut app)
+    rebuild_results(mut app, now_ts)
+    fx
+}
+
+pub fn recorder_id() -> ui.Id {
+    ui.key("settings").child("body").child("shortcut").child("recorder")
+}
+
+priv fn setting_row(mut v: ui.View<PanelMsg>, key: str, label: str, control: (mut ui.View<PanelMsg>) -> ()) {
+    let words = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+    v.row(key, ui.Box { h: .Fixed { pt: 48.0 }, gap: 14.0, align: .Center }) { mut v =>
+        v.text("label", label, words)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        control(mut v)
+    }
+}
+
+priv fn chip(mut v: ui.View<PanelMsg>, key: str, label: str, lit: bool, move msg: PanelMsg) {
+    let shell = v.style(ui.Style {
+        radius: 4.0
+        bg: ink(BLOOD_CONTROL_HEX)
+        hover_bg: ink(BLOOD_TRACK_HEX)
+        border_w: if lit { 1.0 } else { 0.0 }
+        border: if lit { ink(BLOOD_CRIMSON_HEX) } else { .None }
+    })
+    let words = v.style(text_style(BLOOD_BONE_HEX, 14.0, FACE_KINKY))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: shell }) { mut v =>
+        v.text("label", label, words)
+    }
+    v.on_click(move msg)
+}
+
+priv const SLIDER_W: f32 = 180.0
+priv const KNOB: f32 = 16.0
+
+priv fn slider(mut v: ui.View<PanelMsg>, key: str, label: str, value: f32, max: f32, step: f32, send: f32 -> PanelMsg) {
+    let spec = ui.kit.SliderSpec { min: 0.0, max, step, width: SLIDER_W }
+    let left = (SLIDER_W - KNOB) * ui.kit.slider_ratio(value, spec)
+    v.stack(key, ui.Box.fixed(SLIDER_W, 24.0)) { mut v =>
+        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(1.0, 0u8), color: .Some(ui.Color.clear()) })
+        let track = v.style(ui.Style { bg: ink(BLOOD_TRACK_HEX), radius: 2.0 })
+        let fill = v.style(ui.Style { bg: ink(BLOOD_CRIMSON_HEX), radius: 2.0 })
+        let knob = v.style(ui.Style { bg: ink(BLOOD_BONE_HEX), radius: 3.0 })
+        v.col("track_line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            v.rect("track", ui.Box { h: .Fixed { pt: 4.0 }, style: track })
+            v.decorative()
+        }
+        v.col("fill_line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            v.rect("fill", ui.Box.fixed(left + KNOB * 0.5, 4.0).with_style(fill))
+            v.decorative()
+        }
+        v.col("knob_line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top: 4.0 } }) { mut v =>
+            v.rect("knob", ui.Box.fixed(KNOB, KNOB).with_style(knob))
+            v.decorative()
+        }
+        v.button_box("action", label, .Fill, .Fill, hit, send(ui.kit.slider_step_by(value, 1, spec)))
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { return .None }
+            let next = ui.kit.slider_from_ratio((ev.x - ev.rect.x - KNOB * 0.5) / (SLIDER_W - KNOB), spec)
+            if next == value { .None } else { .Some(send(next)) }
+        }
+        v.on_key(.Left, ui.Mods {}, send(ui.kit.slider_step_by(value, -1, spec)))
+        v.on_key(.Right, ui.Mods {}, send(ui.kit.slider_step_by(value, 1, spec)))
+    }
+}
+
+priv fn readout(mut v: ui.View<PanelMsg>, text: str) {
+    let st = v.style(ui.Style {
+        color: ink(BLOOD_MUTED_HEX)
+        font: ui.Font.aligned(14.0, FACE_KINKY, .Right)
+        text_align: .Some(.Right)
+    })
+    v.text_box("readout", text, .Fixed { pt: 44.0 }, .Fixed { pt: 20.0 }, st)
+}
+
+priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool, thumb: ui.ImageId, tag: ui.ImageId, move msg: PanelMsg) {
+    let words = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_DIM_HEX }, 14.0, if on { FACE_HEAVY } else { FACE_KINKY }))
+    let blank = v.style(ui.Style { bg: ink(BLOOD_CONTROL_HEX), radius: 6.0 })
+    v.col(key, ui.Box { w: .Fixed { pt: 288.0 }, gap: 10.0 }) { mut v =>
+        if thumb.is_none() {
+            v.rect("thumb", ui.Box.fixed(288.0, 104.0).with_style(blank))
+        } else {
+            v.image("thumb", ui.Size { w: 288.0, h: 104.0 }, thumb)
+        }
+        v.decorative()
+        v.stack("tag", ui.Box.fixed(66.0, 30.0)) { mut v =>
+            if on { stamp(mut v, "stamp", 66.0, 30.0, tag) }
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("label", label, words)
+            }
+        }
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>) {
+    let track = v.style(ui.Style { bg: ink(if on { BLOOD_CRIMSON_HEX } else { BLOOD_TRACK_HEX }), radius: 4.0 })
+    let knob = v.style(ui.Style { bg: ink(BLOOD_BONE_HEX), radius: 2.0 })
+    v.col("switch", ui.Box {
+        w: .Fixed { pt: 42.0 }
+        h: .Fixed { pt: 24.0 }
+        pad: ui.Insets { left: if on { 21.0 } else { 3.0 }, top: 3.0 }
+        style: track
+    }) { mut v =>
+        v.rect("knob", ui.Box.fixed(18.0, 18.0).with_style(knob))
+    }
+    v.on_click(.Settings(.ToggleCompact))
+    v.describe_switch(on)
+}
+
+priv fn draw_recorder(app: CoreApp, mut v: ui.View<PanelMsg>) {
+    let recording = app.settings.recording
+    chip(mut v, "recorder", if recording { "press new keys" } else { hotkey_label(app.cfg.hotkey) }, recording, .Settings(.StartRecording))
+    v.on_input { move ev =>
+        if !recording { return .Pass }
+        match ev.kind {
+            .Key { key, .. } => {
+                if key is .Escape { return .Send(.Settings(.StopRecording)) }
+                if hotkey_from_key(key, ev.mods) is .Some(hk) { return .Send(.Settings(.Record(hk))) }
+                .Take
+            }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_appearance(app: CoreApp, mut v: ui.View<PanelMsg>) {
+    let head = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
+    let glass = app.cfg.liquid_glass
+    v.text("surface_label", "SURFACE", head)
+    v.spacer("surface_gap", .Fill, .Fixed { pt: 12.0 })
+    v.row("surface", ui.Box { gap: 20.0 }) { mut v =>
+        surface_choice(mut v, "solid", "solid", !glass, app.settings.art.solid, app.settings.art.tag, .Settings(.Glass(false)))
+        surface_choice(mut v, "glass", "glass", glass, app.settings.art.glass, app.settings.art.tag, .Settings(.Glass(true)))
+    }
+    v.spacer("rows_gap", .Fill, .Fixed { pt: 10.0 })
+    if glass {
+        setting_row(mut v, "opacity", "glass opacity") { mut v =>
+            let pct = std.f32.round(app.cfg.glass_opacity * 100.0)
+            slider(mut v, "slider", "glass opacity", pct, 100.0, 1.0) { n => .Settings(.GlassOpacity(n / 100.0)) }
+            readout(mut v, "${pct.to_u64()}%")
+        }
+    }
+    setting_row(mut v, "radius", "corner radius") { mut v =>
+        slider(mut v, "slider", "corner radius", app.cfg.corner_radius, MAX_RADIUS, 1.0) { n => .Settings(.CornerRadius(n)) }
+        readout(mut v, "${std.f32.round(app.cfg.corner_radius).to_u64()}px")
+    }
+    setting_row(mut v, "compact", "compact mode") { mut v =>
+        draw_switch(app.cfg.compact_mode, mut v)
+    }
+}
+
+priv fn draw_general(app: CoreApp, mut v: ui.View<PanelMsg>) {
+    setting_row(mut v, "shortcut", "shortcut") { mut v =>
+        draw_recorder(app, mut v)
+    }
+    setting_row(mut v, "rows", "results shown") { mut v =>
+        let n = std.num.min<u64>(app.cfg.max_results, MAX_ROWS)
+        chip(mut v, "fewer", "-", false, .Settings(.Rows(std.num.max<u64>(n, 1) - 1)))
+        let count = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+        v.text("count", "$n", count)
+        chip(mut v, "more", "+", false, .Settings(.Rows(n + 1)))
+    }
+    setting_row(mut v, "hidden", "hidden apps") { mut v =>
+        let count = v.style(text_style(BLOOD_MUTED_HEX, 14.0, FACE_KINKY))
+        let n = app.cfg.hidden_apps.len()
+        if n == 0 {
+            v.text("none", "none", count)
+        } else {
+            v.text("count", "$n hidden", count)
+            chip(mut v, "show", "show all again", false, .Settings(.ShowHidden))
+        }
+    }
+    setting_row(mut v, "index", "app index") { mut v =>
+        chip(mut v, "reload", "reload", false, .Settings(.ReloadIndex))
+    }
+    setting_row(mut v, "config", "config file") { mut v =>
+        chip(mut v, "open", "open config.toml", false, .Settings(.OpenConfig))
+    }
+    if !app.settings.note.is_empty() {
+        let note = v.style(text_style(BLOOD_MUTED_HEX, 14.0, FACE_KINKY))
+        v.spacer("note_gap", .Fill, .Fixed { pt: 10.0 })
+        v.text("note", app.settings.note, note)
+    }
+}
+
+priv fn plugin_words(m: PluginManifest) -> str {
+    let words = if m.commands.is_empty() { m.keyword } else { m.commands }
+    fit_text(words, 26)
+}
+
+priv fn draw_plugins(routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
+    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
+    let gold = v.style(text_style(BLOOD_GOLD_HEX, 14.0, FACE_KINKY))
+    if routes.len == 0 {
+        v.text("empty", "no plugins installed", quiet)
+        return
+    }
+    v.scroll("list", ui.Box.fill()) { mut v =>
+        for i in 0..routes.len {
+            let m = routes[i].manifest
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 66.0 }, gap: 24.0, align: .Center }) { mut v =>
+                v.col("about", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("name", fit_text(m.name, 34), name)
+                    v.text("description", fit_text(m.description, 46), quiet)
+                }
+                v.text("words", plugin_words(m), gold)
+            }
+        }
+    }
+}
+
+priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current: SettingsTab, art: ui.ImageId) {
+    let on = tab == current
+    let words = v.style(ui.Style { hover_color: ink(0xFFFFFFu32), ..text_style(if on { 0xFFFFFFu32 } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY) })
+    let w = name.len().to_f32() * 15.0 * MONO_ADVANCE + 6.0
+    v.stack(name, ui.Box.fixed(w, 44.0)) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("label", name, words)
+        }
+        if on {
+            v.col("mark", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { bottom: 1.0 } }) { mut v =>
+                if art.is_none() {
+                    let flat = v.style(ui.Style { bg: ink(BLOOD_CRIMSON_HEX) })
+                    v.rect("stamp", ui.Box.fixed(w, 3.0).with_style(flat))
+                } else {
+                    v.image("stamp", ui.Size { w, h: 9.0 }, art)
+                }
+                v.decorative()
+            }
+        }
+    }
+    v.on_click(.Settings(.Show(tab)))
+}
+
+pub fn draw_settings(app: CoreApp, routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
+    let shell = v.style(ui.Style { bg: ink(BLOOD_SURFACE_HEX) })
+    let title = v.style(text_style(0xF2F2F2u32, 15.0, FACE_NARROW))
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Settings(.Close))
+    if !app.settings.recording {
+        v.key(.Escape, ui.Mods {}, .Settings(.Close))
+    }
+    v.col("settings", ui.Box.fill().with_style(shell)) { mut v =>
+        v.row("title_bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.text("title", "SETTINGS", title)
+        }
+        v.row("tabs", ui.Box { h: .Fixed { pt: 48.0 }, gap: 22.0, align: .Center, pad: ui.Insets.xy(SETTINGS_PAD - 3.0, 0.0) }) { mut v =>
+            draw_tab(mut v, "general", .General, app.settings.tab, app.settings.art.tab)
+            draw_tab(mut v, "appearance", .Appearance, app.settings.tab, app.settings.art.tab)
+            draw_tab(mut v, "plugins", .Plugins, app.settings.tab, app.settings.art.tab)
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SETTINGS_PAD, top: 20.0, right: SETTINGS_PAD, bottom: 20.0 } }) { mut v =>
+            match app.settings.tab {
+                .General => draw_general(app, mut v)
+                .Appearance => draw_appearance(app, mut v)
+                .Plugins => draw_plugins(routes, mut v)
+            }
+        }
+    }
+}

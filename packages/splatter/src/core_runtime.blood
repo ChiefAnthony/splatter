@@ -1,8 +1,11 @@
 namespace splatter
 
-pub const PANEL_WIDTH: f32 = 680.0
-pub const PANEL_HEIGHT: f32 = 440.0
-pub const PANEL_COMPACT_HEIGHT: f32 = 86.0
+pub const PANEL_WIDTH: f32 = 760.0
+/// Height the panel is centered for. Taller or shorter content keeps the same top edge.
+pub const PANEL_HEIGHT: f32 = 488.0
+pub const PANEL_COMPACT_HEIGHT: f32 = 64.0
+/// Rows shown before anything is typed.
+pub const HOME_ROWS: u64 = 7u64
 pub const HOTKEY_TOGGLE_ID: u32 = 1u32
 
 pub struct CoreApp {
@@ -16,6 +19,7 @@ pub struct CoreApp {
     pub plugin_items: Vec<CommandItem>
     pub frecency: FrecencyStore
     pub panel: PanelState
+    pub settings: SettingsState = SettingsState {}
     pub should_quit: bool
     pub prev_pid: i32
 }
@@ -51,16 +55,10 @@ pub fn unix_epoch_secs() -> u64 needs { std.sys.Clock } {
     (ts.ns / 1_000_000_000i64).to_u64()
 }
 
-pub fn panel_height_for(panel: PanelState) -> f32 {
-    if !panel.compact_mode || !panel.query.trim().is_empty() {
-        return PANEL_HEIGHT
-    }
-    let n = panel.results.len()
-    if n == 0u64 {
-        return PANEL_COMPACT_HEIGHT
-    }
-    let estimated = PANEL_COMPACT_HEIGHT + 28.0 + n.to_f32() * 50.0 + 16.0
-    if estimated < PANEL_HEIGHT { estimated } else { PANEL_HEIGHT }
+/// Moves a bottom-left origin computed for `PANEL_HEIGHT` so a panel of `height` keeps its top edge.
+pub fn panel_origin_for(origin: Option<ui.app.Point>, height: f32) -> Option<ui.app.Point> {
+    let .Some(pt) = origin else { return .None }
+    .Some(ui.app.Point.new(pt.x, pt.y + PANEL_HEIGHT - height))
 }
 
 pub fn core_panel_spec_for(
@@ -178,8 +176,14 @@ pub fn reload_apps(mut app: CoreApp, now_ts: u64) needs { std.sys.Fs, SplatterMa
     rebuild_results(mut app, now_ts)
 }
 
+priv fn result_limit(app: CoreApp) -> u64 {
+    if !app.panel.query.trim().is_empty() { return app.cfg.max_results }
+    let home = std.num.max<u64>(HOME_ROWS, app.cfg.favorites.len())
+    std.num.min<u64>(home, app.cfg.max_results)
+}
+
 pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
-    let catalog: Vec<CommandItem> = core_builtins(app.cfg.liquid_glass, app.cfg.compact_mode, app.cfg.hidden_apps.len())
+    let catalog: Vec<CommandItem> = core_builtins()
     for item in app.app_items {
         catalog.push(item.clone())
     }
@@ -198,8 +202,9 @@ pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
         catalog.view_of(),
         { id => frecency_boost(app.frecency, id, now_ts) },
         opts,
-        app.cfg.max_results,
+        result_limit(app),
     )
+    let ranked = group_search_results(move ranked)
     if eval_inline_math(app.panel.query) is .Some(calc_item) {
         let out: Vec<RankedItem> = [RankedItem {
             item: calc_item
@@ -219,13 +224,6 @@ pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
     set_panel_results(mut app.panel, move ranked)
 }
 
-pub fn toggle_core_glass(mut app: CoreApp, now_ts: u64) -> bool {
-    let enabled = toggle_liquid_glass(mut app.cfg)
-    sync_panel_theme(mut app)
-    rebuild_results(mut app, now_ts)
-    enabled
-}
-
 pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Option<Action> {
     let refresh = match msg {
         .QueryChanged(_) | .SetQuery(_) => true,
@@ -236,16 +234,13 @@ pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Opt
     if refresh {
         rebuild_results(mut app, now_ts)
     }
-    if action is .Some(.ToggleGlass) {
-        let _ = toggle_core_glass(mut app, now_ts)
-        return .Some(.ToggleGlass)
-    }
     action
 }
 
 priv fn hide_core_panel(mut panel: PanelState) {
     panel.visible = false
     panel.window_focused = false
+    panel.menu_open = false
 }
 
 pub fn record_item_use(mut app: CoreApp, item_id: str, now_ts: u64) needs { std.sys.Fs } {
@@ -274,10 +269,9 @@ pub fn execute_core_action(
                 let _ = restore_frontmost_app(app.prev_pid)
             }
         }
-        .ToggleGlass => {
-            if !app.config_path.is_empty() {
-                let _ = save_config(app.config_path, app.cfg)
-            }
+        .OpenSettings => {
+            open_settings(mut app.settings)
+            hide_core_panel(mut app.panel)
         }
         .ToggleCompactMode => {
             let _ = toggle_compact_mode(mut app.cfg)
@@ -311,14 +305,6 @@ pub fn execute_core_action(
         }
         .ReloadIndex => {
             reload_apps(mut app, now_ts)
-        }
-        .OpenConfigDir => {
-            let dir = std.path.parent(app.config_path) ?? app.config_path.clone()
-            if !dir.is_empty() {
-                let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
-                let _ = (try ui.desktop.reveal_file(dir)).is_ok()
-            }
-            hide_core_panel(mut app.panel)
         }
         .OpenUrl { url } => {
             if !open_url_in_chrome(url) {

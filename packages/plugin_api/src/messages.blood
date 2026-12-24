@@ -12,13 +12,12 @@ pub enum Action {
     LaunchApp { bundle_path: str, bundle_id: str }
     OpenUrl { url: str }
     CopyText { text: str }
-    ToggleGlass
+    OpenSettings
     ToggleCompactMode
     ToggleFavorite { item_id: str }
     HideItem { item_id: str }
     ResetHiddenItems
     ReloadIndex
-    OpenConfigDir
     RunPluginAction { plugin_id: str, action_id: str, payload: str }
     QuitApp
     Noop

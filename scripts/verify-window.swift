@@ -147,7 +147,7 @@ func evaluate(_ snap: Snapshot, expectHidden: Bool) -> (passed: Bool, line: Stri
     for w in snap.candidates {
         guard num(w, kCGWindowIsOnscreen as String)?.boolValue == true else { continue }
         guard let bounds = parseBounds(w) else { continue }
-        guard bounds.width == 680.0 && bounds.height == 440.0 else { continue }
+        guard bounds.width == 760.0 && bounds.height >= 64.0 else { continue }
         guard (num(w, kCGWindowAlpha as String)?.doubleValue ?? 0.0) > 0.9 else { continue }
         guard (num(w, kCGWindowLayer as String)?.intValue ?? 0) >= 100 else { continue }
         guard (num(w, kCGWindowMemoryUsage as String)?.int64Value ?? 0) > 0 else { continue }

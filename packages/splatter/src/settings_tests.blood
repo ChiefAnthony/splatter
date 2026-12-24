@@ -1,0 +1,72 @@
+namespace splatter
+
+priv fn settings_app() -> CoreApp {
+    new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000u64)
+}
+
+test "choosing a surface updates the launcher and saves once" {
+    let app = settings_app()
+    let fx = update_settings(mut app, .Glass(true), 1_000)
+    assert fx.save && fx.glass
+    assert app.cfg.liquid_glass && app.panel.liquid_glass
+    let again = update_settings(mut app, .Glass(true), 1_000)
+    assert again == SettingsEffects {}
+}
+
+test "sliders clamp and defer the save" {
+    let app = settings_app()
+    let fx = update_settings(mut app, .CornerRadius(90.0), 1_000)
+    assert app.cfg.corner_radius == 24.0 && app.panel.corner_radius == 24.0
+    assert fx.save_later && !fx.save
+    let _ = update_settings(mut app, .GlassOpacity(-1.0), 1_000)
+    assert app.cfg.glass_opacity == 0.0
+    let _ = update_settings(mut app, .Rows(50), 1_000)
+    assert app.cfg.max_results == 9
+    let _ = update_settings(mut app, .Rows(0), 1_000)
+    assert app.cfg.max_results == 3
+}
+
+test "recording a shortcut needs a modifier and a known key" {
+    let cmd = ui.Mods { cmd: true }
+    assert hotkey_from_key(.Space, cmd) == .Some(HotkeySpec { option: false, command: true })
+    assert hotkey_from_key(.Char { ch: 'k' }, ui.Mods { ctrl: true, shift: true })
+        == .Some(HotkeySpec { option: false, control: true, shift: true, key_code: 40 })
+    assert hotkey_from_key(.Char { ch: 'k' }, ui.Mods {}).is_none()
+    assert hotkey_from_key(.Char { ch: '7' }, cmd).is_none()
+    assert hotkey_from_key(.Up, cmd).is_none()
+
+    let app = settings_app()
+    let _ = update_settings(mut app, .StartRecording, 1_000)
+    assert app.settings.recording
+    let fx = update_settings(mut app, .Record(HotkeySpec { option: false, command: true }), 1_000)
+    assert fx.hotkey && !app.settings.recording
+    assert app.cfg.hotkey.command
+}
+
+test "opening settings hides the launcher and shows a second window" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, SplatterMacSys, ui.desktop.Host.Memory } {
+        let rt = SplatterRuntime { core: settings_app(), plugins: PluginClient {}, plugin_dirs: [], styled_once: true }
+        let cmds = ui.Cmds.new<PanelMsg>()
+        desktop_update(mut rt, .OpenSettings, mut cmds, 1_000u64)
+        assert rt.core.settings.open && rt.needs_settings_focus
+        assert !rt.core.panel.visible
+        let sh = ui.app.Shell.new<WinId, PanelMsg>()
+        desktop_shell(rt, mut sh)
+        assert sh.len() == 2u64
+        desktop_update(mut rt, .Settings(.Close), mut cmds, 1_001u64)
+        sh.clear()
+        desktop_shell(rt, mut sh)
+        assert sh.len() == 1u64
+    }
+}
+
+test "every settings tab draws" {
+    let app = settings_app()
+    for tab in [SettingsTab.General, SettingsTab.Appearance, SettingsTab.Plugins] {
+        app.settings.tab = tab
+        let v = ui.View.empty<PanelMsg>(SETTINGS_WIDTH, SETTINGS_HEIGHT)
+        v.begin()
+        draw_settings(app, [], mut v)
+        assert v.node_count() > 10u64
+    }
+}
