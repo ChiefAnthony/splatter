@@ -295,7 +295,7 @@ test "bundled plugins: manifests parse with exact ids, entries, keywords, timeou
         bundled_check_manifest(
             "quick-search",
             "Quick Search",
-            "Web & docs shortcuts (gh, bl, mdn, ddg)",
+            "Web & docs shortcuts (g, gh, bl, mdn)",
             "",
             60i64,
             false,
@@ -426,8 +426,9 @@ test "bundled plugins: quick-search shortcuts produce encoded https open_url ite
         bundled_check_search(code, "gh blood-lang", "quick-search:gh", "https://github.com/search?q=blood-lang")
         bundled_check_search(code, "bl effects", "quick-search:bl", "https://blood-lang.org/?q=effects")
         bundled_check_search(code, "mdn map", "quick-search:mdn", "https://developer.mozilla.org/en-US/search?q=map")
-        bundled_check_search(code, "ddg splatter", "quick-search:ddg", "https://duckduckgo.com/?q=splatter")
-        bundled_check_search(code, "ddg a b&c", "quick-search:ddg", "https://duckduckgo.com/?q=a%20b%26c")
+        bundled_check_search(code, "g splatter", "quick-search:g", "https://www.google.com/search?q=splatter")
+        bundled_check_search(code, "g a b&c", "quick-search:g", "https://www.google.com/search?q=a%20b%26c")
+        bundled_check_search(code, "blood splatter", "quick-search:google-query", "https://www.google.com/search?q=blood%20splatter")
 
         let hints: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "", "", "", false, false))
         bundled_validate_items(hints)
