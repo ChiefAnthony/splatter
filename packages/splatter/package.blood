@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "splatter.main"
     deps: [
-        Dep { name: "psychoscript" }
+        Dep { name: "plugin_api" }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
@@ -19,7 +19,7 @@ Package {
     ffi: Ffi {
         symbols: ["splatter_mac_*"]
         macos: Link {
-            c_sources: ["c/splatter_mac.m"]
+            c_sources: ["c/splatter_mac.m", "c/plugin_bridge.m"]
             frameworks: ["Foundation", "AppKit", "CoreFoundation"]
         }
     }

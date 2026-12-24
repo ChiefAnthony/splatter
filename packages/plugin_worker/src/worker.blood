@@ -1,0 +1,54 @@
+namespace splatter
+
+priv struct Worker {
+    registry: PluginRegistry
+    session: u64 = 0
+}
+
+priv fn Worker.handle(mut w: Worker, req: PluginRequest) -> PluginResponse needs { std.sys.Fs, std.sys.Clock } {
+    if w.session != req.session {
+        let _ = w.registry.reload_if_changed()
+        w.session = req.session
+    }
+    w.registry.set_storage_dir(req.storage_dir)
+    w.registry.load_routes(req.routes.view_of())
+    let reply: PluginReply = match req.job {
+        .Search { query } => {
+            let items = w.registry.query_all(query, req.clipboard, req.routes)
+            .Results { items }
+        }
+        .Run { plugin_id, action_id, payload } => {
+            let action = w.registry.run_action(plugin_id, action_id, payload, req.clipboard)
+            .Follow { action }
+        }
+    }
+    let errors = std.mem.replace(mut w.registry.errors, [])
+    PluginResponse { serial: req.serial, errors, reply }
+}
+
+// The launcher waits for a complete newline-delimited response before sending another request.
+pub fn serve_plugins() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let worker = Worker { registry: PluginRegistry.new() }
+    loop {
+        let frame = std.bytes.Bytes.new()
+        loop {
+            let .Ok(n) = try std.sys.Stdio.read_in(mut frame) else { return 1 }
+            if n == 0 { return 0 }
+            if frame.len() > 8388608 { return 1 }
+            if frame.view_range(frame.len() - 1, frame.len())[0] == '\n' { break }
+        }
+        let .Ok(text) = try frame.to_str() else { return 1 }
+        let .Some(req) = PluginRequest.decode(text) else { return 1 }
+        if req.routes.is_empty() { return 1 }
+        let response = worker.handle(req)
+        let line = response.encode()
+        line.push("\n")
+        if (try std.sys.Stdio.write_out(line)).is_err() { return 1 }
+    }
+}
+
+namespace worker
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    splatter.serve_plugins()
+}

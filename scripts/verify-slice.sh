@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export PATH="/Users/anthony/.blood/bin:$PATH"
+export PATH="$HOME/.blood/bin:$PATH"
 
 if [ $# -lt 1 ]; then
   echo "usage: ./scripts/verify-slice.sh <path-or-symbol> [extra-paths...]" >&2

@@ -1,27 +1,26 @@
 #!/bin/sh
 set -eu
 
-PATH="/Users/anthony/.blood/bin:$PATH"
+PATH="$HOME/.blood/bin:$PATH"
 export PATH
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 APP_DIR="build/Splatter.app"
+SMOKE=--smoke
+case "${1:-}" in
+  --minimal) APP_DIR="build/Splatter Core.app"; SMOKE=--smoke-core ;;
+  "") ;;
+  *) echo "usage: $0 [--minimal]" >&2; exit 2 ;;
+esac
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-(
-  log=$(mktemp) || exit 1
-  trap 'rm -f "$log"' EXIT
-  rc=0
-  blood build splatter.main -o "$MACOS_DIR/splatter" >"$log" 2>&1 || rc=$?
-  tail -c 65536 "$log"
-  exit "$rc"
-)
+blood build splatter.main -o "$MACOS_DIR/splatter"
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,9 +51,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-rm -rf "$RESOURCES_DIR/plugins"
-cp -R plugins "$RESOURCES_DIR/plugins"
+if [ "$SMOKE" = --smoke ]; then
+  blood build worker.main -o "$MACOS_DIR/splatter-worker"
+  codesign --force --sign - "$MACOS_DIR/splatter-worker"
+  rm -rf "$RESOURCES_DIR/plugins"
+  cp -R plugins "$RESOURCES_DIR/plugins"
+  cp packages/psychoscript/LICENSE "$RESOURCES_DIR/Psychoscript-LICENSE"
+fi
 
 codesign --force --deep --sign - "$APP_DIR"
 
-"$MACOS_DIR/splatter" --smoke
+"$MACOS_DIR/splatter" "$SMOKE"

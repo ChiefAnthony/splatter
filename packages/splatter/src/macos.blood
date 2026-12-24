@@ -1,6 +1,10 @@
 namespace splatter
 
 extern service SplatterMacSys {
+    fn worker_available() -> i32 = "splatter_mac_worker_available"
+    fn worker_submit(request: [u8]) -> i32 = "splatter_mac_worker_submit"
+    fn worker_size(wait_ms: i32) -> i64 = "splatter_mac_worker_size"
+    fn worker_take(mut result: [u8]) -> i32 = "splatter_mac_worker_take"
     fn frontmost_pid() -> i32 = "splatter_mac_frontmost_pid"
     fn read_app_bundle(path: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_read_app_bundle"
     fn launch_app(path: [u8]) -> i32 = "splatter_mac_launch_app"

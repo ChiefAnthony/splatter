@@ -55,6 +55,9 @@ test "hotkeys normalize aliases and round trip Mac virtual codes" {
     assert parse_hotkey_spec("option+space") == .Some(HotkeySpec {})
     assert parse_hotkey_spec("ALT+Space") == .Some(HotkeySpec {})
     assert format_hotkey_spec(HotkeySpec {}) == "option+space"
+    assert hotkey_label(HotkeySpec {}) == "⌥Space"
+    assert hotkey_label(HotkeySpec { option: false, command: true }) == "⌘Space"
+    assert hotkey_label(HotkeySpec { option: false, control: true, shift: true, key_code: 40 }) == "⌃⇧K"
     assert parse_hotkey_spec("cmd+space") == .Some(HotkeySpec { option: false, command: true })
     let chord = HotkeySpec { option: false, control: true, shift: true, key_code: 40 }
     assert parse_hotkey_spec("ctrl+shift+k") == .Some(chord)

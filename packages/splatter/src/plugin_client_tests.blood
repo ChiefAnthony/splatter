@@ -1,0 +1,67 @@
+namespace splatter
+
+priv fn client_core(query: str) -> CoreApp {
+    let core = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000)
+    core.app_items = [CommandItem {
+        id: "app:safari", title: "Safari", subtitle: "", keywords: "", icon_path: "", source: .App,
+        action: .LaunchApp { bundle_path: "/Applications/Safari.app", bundle_id: "com.apple.Safari" }
+    }]
+    core.panel.query = query.clone()
+    rebuild_results(mut core, 1_000)
+    core
+}
+
+priv fn client_fixture() -> PluginClient {
+    let web = PluginManifest { id: "web", name: "Web", description: "", commands: "gh sa" }
+    let notes = PluginManifest { id: "notes", name: "Notes", description: "", keyword: "note" }
+    PluginClient { routes: [PluginRoute { dir: "/web", manifest: web }, PluginRoute { dir: "/notes", manifest: notes }] }
+}
+
+priv fn client_row(action: Action) -> CommandItem {
+    CommandItem {
+        id: "web:row", title: "gh row", subtitle: "", keywords: "", icon_path: "", source: .Plugin, action: action.clone()
+    }
+}
+
+priv fn routed(query: str) -> u64 {
+    let client = client_fixture()
+    let .Some(request) = client.prepare(client_core(query), .Search { query: query.clone() }) else { return 0 }
+    request.routes.len()
+}
+
+/// Sends one row back for "gh" and returns how many plugin rows the panel shows.
+priv fn rows_after(action: Action, serial: u64, shown_query: str) -> u64 {
+    let client = client_fixture()
+    let core = client_core("gh")
+    client.pending = client.prepare(core, .Search { query: "gh" })
+    client.serial = serial
+    core.panel.query = shown_query.clone()
+    let reply = PluginResponse { serial: 0, errors: [], reply: .Results { items: [client_row(action)] } }
+    let _ = client.accept(reply, mut core, 1_000)
+    core.plugin_items.len()
+}
+
+test "app names and calculations stay local while commands and other text reach plugins" {
+    assert routed("") == 0
+    assert routed("saf") == 0
+    assert routed("12*4") == 0
+    assert routed("sa") == 1
+    assert routed("gh blood") == 1
+    assert routed("something else") == 1
+    assert routed("note milk") == 2
+}
+
+test "plugin replies for an earlier query are discarded" {
+    let copy = Action.CopyText { text: "x" }
+    assert rows_after(copy, 0, "gh") == 1
+    assert rows_after(copy, 1, "gh") == 0
+    assert rows_after(copy, 0, "gh b") == 0
+}
+
+test "the launcher rejects actions a plugin may not request" {
+    assert rows_after(.QuitApp, 0, "gh") == 0
+    assert rows_after(.LaunchApp { bundle_path: "/x", bundle_id: "x" }, 0, "gh") == 0
+    assert rows_after(.OpenUrl { url: "https://example.com" }, 0, "gh") == 0
+    assert rows_after(.RunPluginAction { plugin_id: "notes", action_id: "clear", payload: "" }, 0, "gh") == 0
+    assert rows_after(.RunPluginAction { plugin_id: "web", action_id: "go", payload: "" }, 0, "gh") == 1
+}

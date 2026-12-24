@@ -50,6 +50,19 @@ pub fn format_hotkey_spec(hk: HotkeySpec) -> str {
     ""
 }
 
+/// The shortcut as macOS menus show it, such as "⌘Space".
+pub fn hotkey_label(hk: HotkeySpec) -> str {
+    let out = ""
+    if hk.control { out.push("⌃") }
+    if hk.option { out.push("⌥") }
+    if hk.shift { out.push("⇧") }
+    if hk.command { out.push("⌘") }
+    let spec = format_hotkey_spec(hk)
+    let key = spec[(spec.rfind("+") ?? 0) + 1..spec.len()]
+    out.push(if key == "space" { "Space" } else if key == "return" { "↵" } else { std.text.upper(key) })
+    out
+}
+
 pub fn parse_hex_rgb(text: str) -> Option<u32> {
     let start: u64 = if text.starts_with("#") { 1 } else if text.starts_with("0x") || text.starts_with("0X") { 2 } else { 0 }
     if text.len() != start + 6 { return .None }

@@ -1,0 +1,84 @@
+namespace splatter
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ItemSource {
+    App
+    Builtin
+    Plugin
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Action {
+    LaunchApp { bundle_path: str, bundle_id: str }
+    OpenUrl { url: str }
+    CopyText { text: str }
+    ToggleGlass
+    ReloadIndex
+    OpenConfigDir
+    RunPluginAction { plugin_id: str, action_id: str, payload: str }
+    QuitApp
+    Noop
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommandItem {
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub keywords: str
+    pub icon_path: str
+    pub source: ItemSource
+    pub action: Action
+}
+
+@derive(std.Json)
+pub enum PluginJob {
+    Search { query: str }
+    Run { plugin_id: str, action_id: str, payload: str }
+}
+
+@derive(std.Json)
+pub struct PluginRequest {
+    pub serial: u64
+    pub session: u64
+    pub storage_dir: str
+    pub routes: Vec<PluginRoute>
+    pub clipboard: str
+    pub job: PluginJob
+}
+
+@derive(std.Json)
+pub enum PluginReply {
+    Results { items: Vec<CommandItem> }
+    Follow { action: Action }
+}
+
+@derive(std.Json)
+pub struct PluginResponse {
+    pub serial: u64
+    pub errors: Vec<str>
+    pub reply: PluginReply
+}
+
+pub fn PluginRequest.decode(line: str) -> Option<PluginRequest> {
+    (try std.json.decode<PluginRequest>(line)).ok()
+}
+
+pub fn PluginResponse.encode(msg: PluginResponse) -> str {
+    std.json.encode<PluginResponse>(msg)
+}
+
+pub fn PluginRequest.encode(msg: PluginRequest) -> str {
+    std.json.encode<PluginRequest>(msg)
+}
+
+pub fn PluginResponse.decode(line: str) -> Option<PluginResponse> {
+    (try std.json.decode<PluginResponse>(line)).ok()
+}
+
+test "plugin IPC round trips a typed action with embedded newlines" {
+    let response = PluginResponse { serial: 3, errors: [], reply: .Follow { action: .CopyText { text: "ok\n🌱" } } }
+    let .Some(decoded) = PluginResponse.decode(response.encode()) else { assert false; return }
+    assert decoded.serial == 3
+    assert decoded.reply is .Follow { action: .CopyText { text } } && text == "ok\n🌱"
+}

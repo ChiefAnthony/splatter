@@ -1,0 +1,11 @@
+Package {
+    name: "plugin_worker"
+    src: "src"
+    entry: "worker.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "plugin_api" }
+        Dep { name: "psychoscript" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

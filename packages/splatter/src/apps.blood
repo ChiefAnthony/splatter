@@ -1,31 +1,15 @@
 namespace splatter
 
-priv fn trim_trailing_slashes(path: str) -> str {
+priv fn trim_trailing_slashes(path: str, min_len: u64 = 0) -> str {
     let end: u64 = path.len()
-    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+    while end > min_len && path.byte(end - 1u64) == '/' {
         end -= 1u64
     }
-    if end == path.len() {
-        path.clone()
-    } else {
-        path[0..end].clone()
-    }
-}
-
-priv fn trim_dir_root(path: str) -> str {
-    let end: u64 = path.len()
-    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
-        end -= 1u64
-    }
-    if end == path.len() {
-        path.clone()
-    } else {
-        path[0..end].clone()
-    }
+    path[0..end].clone()
 }
 
 priv fn join_entry(dir: str, name: str) -> str {
-    let base = trim_dir_root(dir)
+    let base = trim_trailing_slashes(dir, 1)
     if base.is_empty() {
         return name.clone()
     }
@@ -39,41 +23,26 @@ pub fn default_app_roots(home: str) -> Vec<str> {
     let roots: Vec<str> = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
     if !home.is_empty() {
         let base = trim_trailing_slashes(home)
-        if base.is_empty() {
-            roots.push("/Applications")
-        } else {
-            roots.push("$base/Applications")
-        }
+        roots.push("$base/Applications")
     }
     roots
 }
 
 pub fn app_stem(bundle_path: str) -> str {
     let trimmed = trim_trailing_slashes(bundle_path)
-    if trimmed.is_empty() {
-        return ""
-    }
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < trimmed.len() {
-        if trimmed.byte(i) == 47u8 {
-            start = i + 1u64
-        }
-        i += 1u64
+    let start = trimmed.len()
+    while start > 0 && trimmed.byte(start - 1) != '/' {
+        start -= 1
     }
     let segment = trimmed[start..trimmed.len()]
-    if segment.ends_with(".app") && segment.len() >= 4u64 {
+    if segment.ends_with(".app") {
         return segment[0..segment.len() - 4u64].clone()
     }
     segment.clone()
 }
 
 priv fn list_dir_or_empty(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
-    }
+    std.sys.Fs.list(dir) ?? []
 }
 
 priv fn make_app_item(path: str) -> CommandItem {

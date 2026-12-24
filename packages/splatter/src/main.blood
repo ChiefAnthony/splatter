@@ -7,7 +7,7 @@ pub enum WinId {
 
 pub struct SplatterRuntime {
     pub core: CoreApp
-    pub plugins: PluginRegistry
+    pub plugins: PluginClient
     pub plugin_dirs: Vec<str>
     pub panel_origin: Option<ui.app.Point> = .None
     pub reopen_fd: i32 = -1i32
@@ -51,9 +51,10 @@ pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.
     let initial_prev_pid = frontmost_pid()
     let core = new_core_app(home, now_ts)
     core.prev_pid = initial_prev_pid
-    let dirs = resolve_plugin_dirs(home, core.cfg, bundle_plugins_dir())
-    let plugins = PluginRegistry.new()
-    plugins.set_storage_dir(default_plugin_storage_dir(home))
+    let dirs: Vec<str> = if SplatterMacSys.worker_available() == 1 {
+        resolve_plugin_dirs(home, core.cfg, bundle_plugins_dir())
+    } else { [] }
+    let plugins = PluginClient { storage_dir: default_plugin_storage_dir(home) }
     plugins.discover(dirs.view_of())
     let panel_origin = centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT)
     SplatterRuntime {
@@ -70,48 +71,51 @@ pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.
     }
 }
 
-pub fn refresh_plugins_for_query(mut rt: SplatterRuntime, clipboard: str, now_ts: u64) needs { std.sys.Clock } {
-    let trimmed = rt.core.panel.query.trim()
-    if trimmed.is_empty() {
-        set_plugin_items(mut rt.core, [], now_ts)
-        return
-    }
-    let items = rt.plugins.query_all(rt.core.panel.query, clipboard)
-    set_plugin_items(mut rt.core, move items, now_ts)
+priv fn refresh_plugins_for_query(mut rt: SplatterRuntime) needs { SplatterMacSys } {
+    let query = rt.core.panel.query.clone()
+    rt.plugins.submit(rt.core, .Search { query })
 }
 
 pub fn dispatch_runtime_action(
     mut rt: SplatterRuntime,
     action: Action,
     now_ts: u64,
-) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
     if action is .RunPluginAction { plugin_id, action_id, payload } {
+        if rt.plugins.pending.is_some() { return }
         record_item_use(mut rt.core, "plugin:$plugin_id:$action_id", now_ts)
-        let clip = clipboard_read() ?? ""
-        let follow = rt.plugins.run_action(plugin_id, action_id, payload, clip)
-        if !(follow is .RunPluginAction { .. }) && !(follow is .Noop) {
-            execute_core_action(mut rt.core, follow, now_ts, { _, _, _ => () })
-        } else {
-            rt.core.panel.visible = false
-            rt.core.panel.window_focused = false
-        }
+        rt.plugins.submit(rt.core, .Run { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload: payload.clone() })
         return
     }
     if action is .ReloadIndex {
-        rt.plugins = PluginRegistry.new()
+        rt.plugins.cancel()
+        rt.plugins.session += 1
+        rt.core.plugin_items = []
         rt.plugins.discover(rt.plugin_dirs.view_of())
     }
     if action is .ToggleGlass {
         rt.needs_glass_sync = true
     }
     execute_core_action(mut rt.core, action, now_ts, { _, _, _ => () })
+    if action is .ReloadIndex { refresh_plugins_for_query(mut rt) }
 }
 
 pub fn step_runtime_msg(
     mut rt: SplatterRuntime,
     move msg: PanelMsg,
     now_ts: u64,
-) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    if msg is .PluginReady {
+        if rt.plugins.receive(mut rt.core, now_ts, 0) is .Some(follow) {
+            if follow is .Noop {
+                rt.core.panel.visible = false
+                rt.core.panel.window_focused = false
+            } else {
+                execute_core_action(mut rt.core, follow, now_ts, { _, _, _ => () })
+            }
+        }
+        return
+    }
     if msg is .PollAppWatcher {
         rt.poll_watcher_due = true
         rt.ignore_policy_blur = false
@@ -145,7 +149,7 @@ pub fn step_runtime_msg(
     if opening {
         if !was_visible {
             rt.core.prev_pid = frontmost_pid()
-            let _ = rt.plugins.reload_if_changed()
+            rt.plugins.session += 1
         }
         if centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT) is .Some(pt) {
             rt.panel_origin = .Some(pt)
@@ -155,16 +159,18 @@ pub fn step_runtime_msg(
         let _ = harden_floating_panel()
         let _ = activate_self()
     }
+    if query_updated || opening { rt.core.plugin_items = [] }
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
     if query_updated || opening {
-        let clip = clipboard_read() ?? ""
-        refresh_plugins_for_query(mut rt, clip, now_ts)
+        if opening && was_visible { rebuild_results(mut rt.core, now_ts) }
+        refresh_plugins_for_query(mut rt)
     }
     if action is .Some(act) {
         dispatch_runtime_action(mut rt, act, now_ts)
     } else if is_dismiss_or_toggle && was_visible && !rt.core.panel.visible && rt.core.prev_pid > 0i32 {
         let _ = restore_frontmost_app(rt.core.prev_pid)
     }
+    if !rt.core.panel.visible { rt.plugins.cancel() }
 }
 
 priv fn center_window_on_pointer_display(mut win: ui.Window) needs { ui.WindowHost } {
@@ -182,11 +188,11 @@ priv fn center_window_on_pointer_display(mut win: ui.Window) needs { ui.WindowHo
     let _ = ui.Window.set_panel_origin(mut win, x, y)
 }
 
-priv fn run_smoke_check(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SplatterMacSys, ui.desktop.Host } {
+priv fn run_smoke_check(home: str, minimal: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SplatterMacSys, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
     let apps_count = rt.core.app_items.len()
-    let plugins_count = rt.plugins.len()
+    let plugins_count = rt.plugins.routes.len()
     let initial_plugin_rows = rt.core.panel.plugin_row_count()
 
     step_runtime_msg(mut rt, .SetQuery("128 * 64"), now_ts)
@@ -196,17 +202,21 @@ priv fn run_smoke_check(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
         false
     }
 
-    step_runtime_msg(mut rt, .SetQuery("gh blood"), now_ts)
+    if rt.plugins.fd >= 0 { return 1 }
+    if !minimal {
+        step_runtime_msg(mut rt, .SetQuery("gh blood"), now_ts)
+        let _ = rt.plugins.receive(mut rt.core, now_ts, 6000)
+    }
     let plugin_query_rows = rt.core.panel.plugin_row_count()
-    let plugin_err_count = rt.plugins.plugin_errors().len()
+    let plugin_err_count = rt.plugins.errors.len()
 
     let glass_before = rt.core.cfg.liquid_glass
     let _ = toggle_core_glass(mut rt.core, now_ts)
     let glass_after = rt.core.cfg.liquid_glass
 
-    let report = "splatter smoke ok: apps=$apps_count plugins=$plugins_count plugin_errors=$plugin_err_count empty_plugin_rows=$initial_plugin_rows math_8192=$math_ok gh_plugin_rows=$plugin_query_rows glass_toggled=${glass_before != glass_after}\n"
+    let report = "splatter smoke: apps=$apps_count plugins=$plugins_count plugin_errors=$plugin_err_count empty_plugin_rows=$initial_plugin_rows math_8192=$math_ok gh_plugin_rows=$plugin_query_rows glass_toggled=${glass_before != glass_after}\n"
     let _ = try { std.sys.Stdio.write_out(report)?; true } catch { std.sys.IoError { .. } => false }
-    if !math_ok || glass_before == glass_after || initial_plugin_rows != 0u64 || plugin_err_count != 0u64 {
+    if !math_ok || glass_before == glass_after || initial_plugin_rows != 0u64 || plugin_err_count != 0u64 || (!minimal && plugin_query_rows == 0) {
         return 1u8
     }
     0u8
@@ -233,6 +243,7 @@ pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMs
     if state.reopen_fd >= 0i32 {
         sh.fd(state.reopen_fd, .SummonPanel)
     }
+    if state.plugins.fd >= 0 { sh.fd(state.plugins.fd, .PluginReady) }
     sh.every("app_watch", std.time.seconds(2), .PollAppWatcher)
 }
 
@@ -241,7 +252,7 @@ pub fn desktop_update(
     move msg: PanelMsg,
     mut cmds: ui.Cmds<PanelMsg>,
     ts: u64,
-) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
     if msg is .Blur && !state.core.panel.visible {
         return
     }
@@ -369,8 +380,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let home = std.sys.Env.var("HOME") ?? ""
         let args = std.os.args()
         for a in args {
-            if a == "--smoke" {
-                return run_smoke_check(home)
+            if a == "--smoke" || a == "--smoke-core" {
+                return run_smoke_check(home, a == "--smoke-core")
             }
         }
         run_desktop(home)

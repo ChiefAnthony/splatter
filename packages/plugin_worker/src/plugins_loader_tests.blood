@@ -20,6 +20,11 @@ priv fn loader_test_alpha_source(title: str) -> str {
     "return [{id:'one', title:'$title', action:{kind:'copy', text:splatter_query}}];"
 }
 
+priv fn discover_into(mut reg: PluginRegistry, dirs: [str]) needs { std.sys.Fs } {
+    let routes = discover_routes(dirs, mut reg.errors)
+    reg.load_routes(routes.view_of())
+}
+
 test "loader discovers multiple plugins and deduplicates user override" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/bundled/alpha")?
@@ -33,14 +38,14 @@ test "loader discovers multiple plugins and deduplicates user override" {
         std.sys.write_text("/user/alpha/index.ts", loader_test_alpha_source("User Alpha"))?
 
         let reg = PluginRegistry.new()
-        reg.discover(["/bundled", "/missing"])
-        assert reg.len() == 2u64
-        assert reg.plugin_errors().is_empty()
+        discover_into(mut reg, ["/bundled", "/missing"])
+        assert reg.entries.len() == 2u64
+        assert reg.errors.is_empty()
 
         let reg2 = PluginRegistry.new()
-        reg2.discover(["/bundled", "/user"])
-        assert reg2.len() == 2u64
-        assert reg2.plugin_errors().is_empty()
+        discover_into(mut reg2, ["/bundled", "/user"])
+        assert reg2.entries.len() == 2u64
+        assert reg2.errors.is_empty()
         let items = reg2.query_all("", "")
         assert items.len() == 2u64
         let saw_user_alpha = false
@@ -85,9 +90,9 @@ keyword = ""
         std.sys.write_text("/plugins/generic/index.js", "return [{id:'gen', title:'Generic Result', action:{kind:'copy', text:splatter_query}}];")?
 
         let reg = PluginRegistry.new()
-        reg.discover(["/plugins"])
-        assert reg.len() == 3u64
-        assert reg.plugin_errors().is_empty()
+        discover_into(mut reg, ["/plugins"])
+        assert reg.entries.len() == 3u64
+        assert reg.errors.is_empty()
 
         let a = reg.query_all("calc 2+2", "")
         assert a.len() == 2u64
@@ -126,9 +131,9 @@ keyword = ""
         std.sys.write_text("/plugins/live/index.ts", loader_test_alpha_source("Title v1"))?
 
         let reg = PluginRegistry.new()
-        reg.discover(["/plugins"])
-        assert reg.len() == 1u64
-        assert reg.plugin_errors().is_empty()
+        discover_into(mut reg, ["/plugins"])
+        assert reg.entries.len() == 1u64
+        assert reg.errors.is_empty()
         let before = reg.query_all("", "")
         assert before.len() == 1u64 && before[0].title == "Title v1"
         assert reg.reload_if_changed() == 0u64
@@ -140,7 +145,7 @@ keyword = ""
 
         std.sys.write_text("/plugins/live/index.ts", "return [;")?
         assert reg.reload_if_changed() == 0u64
-        assert reg.plugin_errors().len() == 1u64
+        assert reg.errors.len() == 1u64
         let kept = reg.query_all("", "")
         assert kept.len() == 1u64 && kept[0].title == "Title v2"
     }
@@ -174,9 +179,9 @@ keyword = ""
         std.sys.Fs.make_dir_all("/plugins/not_a_plugin")?
 
         let reg = PluginRegistry.new()
-        reg.discover(["/plugins"])
-        assert reg.len() == 1u64
-        let errors = reg.plugin_errors()
+        discover_into(mut reg, ["/plugins"])
+        assert reg.entries.len() == 1u64
+        let errors = reg.errors.clone()
         assert errors.len() == 3u64
         let items = reg.query_all("", "")
         assert items.len() == 1u64
@@ -211,20 +216,20 @@ return {kind:'copy', text:'noop'};
 
         let reg = PluginRegistry.new()
         reg.set_storage_dir("/data")
-        reg.discover(["/plugins"])
-        assert reg.len() == 1u64
-        assert reg.plugin_errors().is_empty()
+        discover_into(mut reg, ["/plugins"])
+        assert reg.entries.len() == 1u64
+        assert reg.errors.is_empty()
         let initial = reg.query_all("", "")
         assert initial.len() == 1u64 && initial[0].title == "empty"
 
         let saved = reg.run_action("kv", "save", "line1\twith\ttabs\nand \\slash", "")
         assert saved == Action.CopyText { text: "saved" }
-        assert reg.plugin_errors().is_empty()
+        assert reg.errors.is_empty()
         assert std.sys.Fs.read_text("/data/kv.kv")? == "note\tline1\\twith\\ttabs\\nand \\\\slash\n"
 
         let reg2 = PluginRegistry.new()
         reg2.set_storage_dir("/data")
-        reg2.discover(["/plugins"])
+        discover_into(mut reg2, ["/plugins"])
         let restored = reg2.query_all("", "")
         assert restored.len() == 1u64
         assert restored[0].title == "line1\twith\ttabs\nand \\slash"

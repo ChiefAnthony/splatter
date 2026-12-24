@@ -1,15 +1,11 @@
 namespace splatter
 
-test "empty query keeps initial spotlight view free of plugin clutter while typed query runs plugins" {
+test "empty query skips plugins and a matching async response updates the typed query" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/plugins/quick-search")?
         std.sys.write_text(
             "/plugins/quick-search/plugin.toml",
             "id = \"quick-search\"\nname = \"Quick Search\"\nentry = \"index.ts\"\n[caps]\nopen_url = true\n",
-        )?
-        std.sys.write_text(
-            "/plugins/quick-search/index.ts",
-            "const q: string = splatter_query.trim();\nconst out = q.startsWith('gh ') ? [{ id: 'gh', title: 'GitHub: ' + q.slice(3), action: { kind: 'open_url', url: 'https://github.com/search?q=' + q.slice(3) } }] : [{ id: 'idle', title: 'Idle row', action: { kind: 'copy', text: 'x' } }];\nout\n",
         )?
 
         let core = new_core_app_with(
@@ -21,9 +17,9 @@ test "empty query keeps initial spotlight view free of plugin clutter while type
             new_frecency_store(),
             1_000u64,
         )
-        let plugins = PluginRegistry.new()
+        let plugins = PluginClient {}
         plugins.discover(["/plugins"])
-        assert plugins.len() == 1u64
+        assert plugins.routes.len() == 1u64
 
         let rt = SplatterRuntime {
             core
@@ -33,11 +29,17 @@ test "empty query keeps initial spotlight view free of plugin clutter while type
             needs_glass_sync: false
             needs_recenter: false
         }
-        refresh_plugins_for_query(mut rt, "", 1_000u64)
+        assert rt.plugins.prepare(rt.core, .Search { query: "" }).is_none()
         assert rt.core.panel.plugin_row_count() == 0u64
 
         let _ = handle_core_msg(mut rt.core, .SetQuery("gh blood"), 1_000u64)
-        refresh_plugins_for_query(mut rt, "", 1_000u64)
+        rt.plugins.pending = rt.plugins.prepare(rt.core, .Search { query: "gh blood" })
+        let item = CommandItem {
+            id: "quick-search:gh", title: "GitHub: blood", subtitle: "", keywords: "gh blood",
+            source: .Plugin, icon_path: "", action: .OpenUrl { url: "https://github.com/search?q=blood" }
+        }
+        let reply = PluginResponse { serial: 0, errors: [], reply: .Results { items: [item] } }
+        let _ = rt.plugins.accept(reply, mut rt.core, 1_000)
         assert rt.core.panel.plugin_row_count() == 1u64
     }
 }
@@ -55,7 +57,7 @@ test "desktop shell turn 1 unfocused WindowInfo probe keeps launcher panel visib
         )
         let rt = SplatterRuntime {
             core
-            plugins: PluginRegistry.new()
+            plugins: PluginClient {}
             plugin_dirs: []
             styled_once: false
             needs_glass_sync: false
@@ -92,7 +94,7 @@ test "desktop shell FocusChanged true to false hides panel and SummonPanel revea
         )
         let rt = SplatterRuntime {
             core
-            plugins: PluginRegistry.new()
+            plugins: PluginClient {}
             plugin_dirs: []
             panel_origin: .Some(ui.app.Point.new(300.0, 220.0))
             reopen_fd: 42i32
@@ -139,7 +141,7 @@ test "startup Regular-to-Accessory policy demotion blur is absorbed once while g
         )
         let rt = SplatterRuntime {
             core
-            plugins: PluginRegistry.new()
+            plugins: PluginClient {}
             plugin_dirs: []
             styled_once: true
             ignore_policy_blur: true

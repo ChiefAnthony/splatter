@@ -3,6 +3,7 @@ name = "Quick Search"
 description = "Web & docs shortcuts (gh, bl, mdn, ddg)"
 entry = "index.ts"
 keyword = ""
+commands = "gh bl mdn ddg"
 timeout_ms = 60
 
 [caps]

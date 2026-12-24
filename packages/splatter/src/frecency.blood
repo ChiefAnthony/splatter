@@ -29,14 +29,11 @@ pub fn decode_frecency(raw: [u8]) -> Option<FrecencyEntry> {
 }
 
 pub fn record_use(mut store: FrecencyStore, id: str, now_ts: u64) -> FrecencyEntry {
-    let prev: Option<FrecencyEntry> = store.entries.lookup_str(id)
-    let count: u64 = if prev is .Some(e) { e.count + 1u64 } else { 1u64 }
-    let last_ts: u64 = if prev is .Some(e) {
-        if now_ts > e.last_ts { now_ts } else { e.last_ts }
-    } else {
-        now_ts
+    let prev = store.entries.lookup_str(id) ?? FrecencyEntry { count: 0, last_ts: 0 }
+    let entry = FrecencyEntry {
+        count: prev.count + 1
+        last_ts: std.num.max<u64>(now_ts, prev.last_ts)
     }
-    let entry: FrecencyEntry = FrecencyEntry { count: count, last_ts: last_ts }
     store.entries.insert(id.clone(), entry)
     entry
 }
@@ -64,103 +61,49 @@ pub fn frecency_boost(store: FrecencyStore, id: str, now_ts: u64) -> i64 {
 
 pub fn load_frecency_from_kv(dir: str) -> FrecencyStore needs { std.sys.Fs } {
     let store: FrecencyStore = new_frecency_store()
-    let opened: Result<kv.KvDb, kv.Error> = try {
-        Result.Ok { value: kv.KvDb.open(dir)? }
-    } catch {
-        _ => Result.Err { error: kv.Error.Io }
-    }
-    let db: kv.KvDb = match opened {
-        Result.Ok { value } => value,
-        Result.Err { .. } => return store,
-    }
-    let scanned: Result<Vec<kv.Entry>, kv.Error> = try {
-        Result.Ok { value: db.scan_prefix(b"freq:")? }
-    } catch {
-        _ => Result.Err { error: kv.Error.Io }
-    }
+    let .Ok(db) = try kv.KvDb.open(dir) else { return store }
+    let scanned = try db.scan_prefix(b"freq:")
     kv.KvDb.close_quiet(move db)
-    let entries: Vec<kv.Entry> = match scanned {
-        Result.Ok { value } => value,
-        Result.Err { .. } => return store,
-    }
+    let .Ok(entries) = scanned else { return store }
     for e in entries {
         let key: [u8] = e.key.view_of()
-        if key.len() > 5u64 {
-            let rest: [u8] = key[5u64..key.len()]
-            let id_opt: Option<str> = try {
-                Option<str>.Some { value: std.text.from_utf8_slice(rest)? }
-            } catch {
-                std.Malformed { .. } => Option<str>.None
-            }
-            if id_opt is Option.Some(id) {
-                if decode_frecency(e.value.view_of()) is Option.Some(entry) {
-                    store.entries.insert(id, entry)
-                }
-            }
-        }
+        if key.len() <= 5 { continue }
+        let .Ok(id) = try std.text.from_utf8_slice(key[5..key.len()]) else { continue }
+        let .Some(entry) = decode_frecency(e.value.view_of()) else { continue }
+        store.entries.insert(id, entry)
     }
     store
 }
 
-pub fn save_frecency_entry_to_kv(dir: str, id: str, entry: FrecencyEntry) -> bool needs { std.sys.Fs } {
-    let made: bool = try {
-        std.sys.Fs.make_dir_all(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !made { return false }
-    let opened: Result<kv.KvDb, kv.Error> = try {
-        Result.Ok { value: kv.KvDb.open(dir)? }
-    } catch {
-        _ => Result.Err { error: kv.Error.Io }
-    }
-    let db: kv.KvDb = match opened {
-        Result.Ok { value } => value,
-        Result.Err { .. } => return false,
-    }
-    let key: str = "freq:$id"
-    let key_bytes: Vec<u8> = std.bytes.of_str(key)
-    let raw: Vec<u8> = encode_frecency(entry)
-    let put_ok: bool = (try kv.KvDb.put(mut db, key_bytes.view_of(), raw.view_of())).is_ok()
-    if !put_ok {
+priv fn save_frecency_batch(dir: str, batch: kv.WriteBatch) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let .Ok(db) = try kv.KvDb.open(dir) else { return false }
+    if (try kv.KvDb.write_batch(mut db, batch)).is_err() {
         kv.KvDb.close_quiet(move db)
         return false
     }
     (try kv.KvDb.close(move db)).is_ok()
 }
 
+priv fn batch_frecency_entry(mut batch: kv.WriteBatch, id: str, entry: FrecencyEntry) {
+    let key = std.bytes.of_str("freq:$id")
+    let raw = encode_frecency(entry)
+    kv.WriteBatch.put(mut batch, key.view_of(), raw.view_of())
+}
+
+pub fn save_frecency_entry_to_kv(dir: str, id: str, entry: FrecencyEntry) -> bool needs { std.sys.Fs } {
+    let batch = kv.WriteBatch.new()
+    batch_frecency_entry(mut batch, id, entry)
+    save_frecency_batch(dir, batch)
+}
+
 pub fn save_all_frecency_to_kv(dir: str, store: FrecencyStore) -> bool needs { std.sys.Fs } {
-    let made: bool = try {
-        std.sys.Fs.make_dir_all(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !made { return false }
-    let opened: Result<kv.KvDb, kv.Error> = try {
-        Result.Ok { value: kv.KvDb.open(dir)? }
-    } catch {
-        _ => Result.Err { error: kv.Error.Io }
-    }
-    let db: kv.KvDb = match opened {
-        Result.Ok { value } => value,
-        Result.Err { .. } => return false,
-    }
     let batch: kv.WriteBatch = kv.WriteBatch.new()
     let ids: Vec<str> = store.entries.keys()
     for id in ids {
         if store.entries.lookup_str(id) is Option.Some(entry) {
-            let key: str = "freq:$id"
-            let key_bytes: Vec<u8> = std.bytes.of_str(key)
-            let raw: Vec<u8> = encode_frecency(entry)
-            kv.WriteBatch.put(mut batch, key_bytes.view_of(), raw.view_of())
+            batch_frecency_entry(mut batch, id, entry)
         }
     }
-    let wrote: bool = (try kv.KvDb.write_batch(mut db, batch)).is_ok()
-    if !wrote {
-        kv.KvDb.close_quiet(move db)
-        return false
-    }
-    (try kv.KvDb.close(move db)).is_ok()
+    save_frecency_batch(dir, batch)
 }

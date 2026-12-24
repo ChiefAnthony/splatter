@@ -1,36 +1,5 @@
 namespace splatter
 
-@derive(Copy, Eq, Show)
-pub enum ItemSource {
-    App
-    Builtin
-    Plugin
-}
-
-@derive(Eq, Show)
-pub enum Action {
-    LaunchApp { bundle_path: str, bundle_id: str }
-    OpenUrl { url: str }
-    CopyText { text: str }
-    ToggleGlass
-    ReloadIndex
-    OpenConfigDir
-    RunPluginAction { plugin_id: str, action_id: str, payload: str }
-    QuitApp
-    Noop
-}
-
-@derive(Eq, Show)
-pub struct CommandItem {
-    pub id: str
-    pub title: str
-    pub subtitle: str
-    pub keywords: str
-    pub icon_path: str
-    pub source: ItemSource
-    pub action: Action
-}
-
 @derive(Eq, Show)
 pub struct RankedItem {
     pub item: CommandItem

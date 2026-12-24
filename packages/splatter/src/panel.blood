@@ -11,6 +11,7 @@ pub struct PanelState {
     pub corner_radius: f32
     pub glass_tint_rgb: u32
     pub glass_tint_alpha: f32
+    pub hotkey: HotkeySpec
 }
 
 pub enum PanelMsg {
@@ -27,6 +28,7 @@ pub enum PanelMsg {
     FocusChanged(bool)
     SummonPanel
     PollAppWatcher
+    PluginReady
 }
 
 priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
@@ -46,6 +48,7 @@ pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
         corner_radius: cfg.corner_radius
         glass_tint_rgb: cfg.glass_tint_rgb
         glass_tint_alpha: cfg.glass_tint_alpha
+        hotkey: cfg.hotkey
     }
 }
 
@@ -132,7 +135,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             state.selected = 0
             .None
         }
-        .PollAppWatcher => .None
+        .PollAppWatcher | .PluginReady => .None
     }
 }
 
@@ -233,7 +236,7 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
     v.key(.Char { ch: '7' }, cmd_mods, .ActivateIndex(6u64))
     v.key(.Char { ch: '8' }, cmd_mods, .ActivateIndex(7u64))
     v.key(.Char { ch: '9' }, cmd_mods, .ActivateIndex(8u64))
-    v.key(.Hotkey { id: 1u32 }, no_mods, .HotkeyPressed)
+    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, no_mods, .HotkeyPressed)
 
     let field_spec = ui.FieldSpec {
         w: ui.Sizing.Fill
@@ -345,7 +348,7 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
             align: ui.Align.Center
             pad: ui.Insets.xy(18.0, 8.0)
         }, |mut v| {
-            v.text("footer_text", "⌥Space toggle · ⌘G glass · ↵ open · esc hide", footer_style)
+            v.text("footer_text", "${hotkey_label(state.hotkey)} toggle · ⌘G glass · ↵ open · esc hide", footer_style)
         })
     })
 }

@@ -1,0 +1,58 @@
+namespace splatter
+
+@derive(std.Json)
+pub struct PluginRoute {
+    pub dir: str
+    pub manifest: PluginManifest
+}
+
+pub fn route_contains(routes: [PluginRoute], manifest: PluginManifest) -> bool {
+    for route in routes {
+        if route.manifest == manifest { return true }
+    }
+    false
+}
+
+pub fn discover_routes(dirs: [str], mut errors: Vec<str>) -> Vec<PluginRoute> needs { std.sys.Fs } {
+    let routes: Vec<PluginRoute> = []
+    for root in dirs {
+        let entries = std.sys.Fs.list(root) ?? []
+        for child in entries {
+            if !(child.kind is .Dir | .Symlink) { continue }
+            let dir = std.path.join(root, child.name)
+            let path = std.path.join(dir, "plugin.toml")
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let content: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = content else {
+                errors.push("${dir}: cannot read plugin.toml")
+                continue
+            }
+            match (try parse_plugin_manifest(text)) {
+                .Ok(manifest) => routes.push(PluginRoute { dir, manifest }),
+                .Err(e) => errors.push("${dir}: invalid plugin.toml: ${e}"),
+            }
+        }
+    }
+    routes
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let buf = std.bytes.of_str(text)
+    for b in mut buf {
+        if b >= 'A' && b <= 'Z' { b += 32 }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn PluginManifest.matches(m: PluginManifest, trimmed: str) -> bool {
+    let key = m.keyword
+    if key.is_empty() || key.starts_with(trimmed) { return true }
+    if trimmed.starts_with(key) && trimmed.byte(key.len()) == ' ' { return true }
+    ascii_lower(m.name).contains(ascii_lower(trimmed))
+}
+
+pub fn PluginManifest.explicit_command(m: PluginManifest, query: str) -> bool {
+    let end = query.find(" ") ?? query.len()
+    let word = query[0..end]
+    !word.is_empty() && (m.keyword == word || " ${m.commands} ".contains(" $word "))
+}

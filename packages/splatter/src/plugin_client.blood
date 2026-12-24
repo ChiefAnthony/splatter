@@ -1,0 +1,171 @@
+namespace splatter
+
+pub struct PluginClient {
+    pub routes: Vec<PluginRoute> = []
+    pub errors: Vec<str> = []
+    pub storage_dir: str = ""
+    pub session: u64 = 1
+    pub serial: u64 = 0
+    pub fd: i32 = -1
+    pub pending: Option<PluginRequest> = .None
+    pub queued: Option<PluginJob> = .None
+}
+
+pub fn PluginClient.discover(mut client: PluginClient, dirs: [str]) needs { std.sys.Fs } {
+    client.errors = []
+    let found = discover_routes(dirs, mut client.errors)
+    client.routes = []
+    for route in move found {
+        let prior = for i in 0..client.routes.len() {
+            if client.routes[i].manifest.id == route.manifest.id { break Option.Some(i) }
+        } else { Option.None }
+        if prior is .Some(i) {
+            client.routes[i] = route
+        } else {
+            client.routes.push(route)
+        }
+    }
+}
+
+pub fn PluginClient.cancel(mut client: PluginClient) {
+    client.serial += 1
+    client.queued = .None
+}
+
+priv fn native_match(core: CoreApp, q: str) -> bool {
+    if core.panel.query.ends_with(" ") { return false }
+    let lower = std.text.lower(q)
+    for row in core.panel.results {
+        if row.item.id == "builtin:calc" { return true }
+        if row.item.source is .App && std.text.lower(row.item.title).starts_with(lower) { return true }
+    }
+    false
+}
+
+pub fn PluginClient.prepare(client: PluginClient, core: CoreApp, job: PluginJob) -> Option<PluginRequest> {
+    let routes: Vec<PluginRoute> = []
+    match job {
+        .Search { query } => {
+            let q = query.trim()
+            if q.is_empty() { return .None }
+            let local = native_match(core, q)
+            for route in client.routes {
+                if local && !route.manifest.explicit_command(q) { continue }
+                if route.manifest.matches(q) { routes.push(route.clone()) }
+            }
+        }
+        .Run { plugin_id, .. } => {
+            for route in client.routes {
+                if route.manifest.id == plugin_id { routes.push(route.clone()) }
+            }
+        }
+    }
+    if routes.is_empty() { return .None }
+    .Some(PluginRequest {
+        serial: client.serial, session: client.session, storage_dir: client.storage_dir.clone(),
+        routes, clipboard: "", job: job.clone()
+    })
+}
+
+pub fn PluginClient.submit(mut client: PluginClient, core: CoreApp, move job: PluginJob) needs { SplatterMacSys } {
+    client.cancel()
+    if client.pending.is_some() {
+        client.queued = .Some(move job)
+        return
+    }
+    let .Some(request) = client.prepare(core, job) else { return }
+    for route in request.routes {
+        if route.manifest.caps.clipboard_read {
+            request.clipboard = clipboard_read() ?? ""
+            break
+        }
+    }
+    let line = request.encode()
+    request.clipboard = ""
+    client.fd = SplatterMacSys.worker_submit(line)
+    if client.fd < 0 {
+        client.errors = ["Cannot submit plugin request"]
+        return
+    }
+    client.pending = .Some(move request)
+}
+
+priv fn permitted(action: Action, manifest: PluginManifest, follow: bool) -> bool {
+    match action {
+        .CopyText { .. } => true,
+        .OpenUrl { url } => manifest.caps.open_url && (url.starts_with("https://") || url.starts_with("http://")),
+        .RunPluginAction { plugin_id, action_id, .. } => !follow && plugin_id == manifest.id && !action_id.is_empty(),
+        .Noop => follow,
+        _ => false,
+    }
+}
+
+priv fn valid_row(item: CommandItem, routes: [PluginRoute]) -> bool {
+    if !(item.source is .Plugin) || !item.icon_path.is_empty() || item.title.is_empty() { return false }
+    for route in routes {
+        if item.id.starts_with("${route.manifest.id}:") {
+            return permitted(item.action, route.manifest, false)
+        }
+    }
+    false
+}
+
+pub fn PluginClient.accept(mut client: PluginClient, response: PluginResponse, mut core: CoreApp, now_ts: u64) -> Option<Action> {
+    let .Some(request) = std.mem.replace(mut client.pending, .None) else { return .None }
+    if request.serial != client.serial || request.serial != response.serial || !core.panel.visible { return .None }
+    client.errors = response.errors.clone()
+    match request.job {
+        .Search { query } => {
+            if query != core.panel.query { return .None }
+            let .Results { items } = response.reply else { return .None }
+            for item in items {
+                if !valid_row(item, request.routes.view_of()) { return .None }
+            }
+            let selected = core.panel.selected
+            let old = core.panel.results.get_cloned(selected)
+            set_plugin_items(mut core, items.clone(), now_ts)
+            if selected > 0 && old is .Some(prev) {
+                for i in 0..core.panel.results.len() {
+                    if core.panel.results[i].item.id == prev.item.id { core.panel.selected = i; break }
+                }
+            }
+        }
+        .Run { plugin_id, .. } => {
+            let .Follow { action } = response.reply else { return .None }
+            for route in request.routes {
+                if route.manifest.id == plugin_id && permitted(action, route.manifest, true) {
+                    return .Some(action.clone())
+                }
+            }
+            return .Some(.Noop)
+        }
+    }
+    .None
+}
+
+priv fn read_response(size: i64) -> Option<PluginResponse> needs { SplatterMacSys } {
+    if size <= 0 || size > 8388608 { return .None }
+    let data = std.bytes.Bytes.zeroed(size.to_u64())
+    let dest = data.slice_mut(0, size.to_u64())
+    if SplatterMacSys.worker_take(mut dest) != 1 { return .None }
+    let .Ok(line) = try data.to_str() else { return .None }
+    PluginResponse.decode(line)
+}
+
+pub fn PluginClient.receive(mut client: PluginClient, mut core: CoreApp, now_ts: u64, wait_ms: i32) -> Option<Action> needs { SplatterMacSys } {
+    if client.pending.is_none() { return .None }
+    let size = SplatterMacSys.worker_size(wait_ms)
+    if size == 0 { return .None }
+    let action: Option<Action> = match read_response(size) {
+        .Some(response) => client.accept(response, mut core, now_ts),
+        .None => {
+            client.pending = .None
+            client.errors = ["Plugin worker failed"]
+            .None
+        }
+    }
+    if std.mem.replace(mut client.queued, .None) is .Some(next) {
+        client.submit(core, move next)
+    }
+    action
+}

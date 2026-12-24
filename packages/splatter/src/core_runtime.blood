@@ -105,18 +105,23 @@ pub fn new_core_app_with(
     app
 }
 
-pub fn new_core_app(home: str, now_ts: u64) -> CoreApp needs { std.sys.Fs, SplatterMacSys } {
-    let config_path = default_config_path(home)
-    let kv_dir = default_kv_dir(home)
-    let cfg = load_config(config_path)
-    let roots = default_app_roots(home)
-    let app_items = discover_apps_in_dirs(roots.view_of())
+priv fn load_app_items(roots: [str]) -> Vec<CommandItem> needs { std.sys.Fs, SplatterMacSys } {
+    let app_items = discover_apps_in_dirs(roots)
     enrich_app_items(mut app_items, { path =>
         match read_app_meta(path) {
             .Some(meta) => .Some((meta.name, meta.bundle_id)),
             .None => .None,
         }
     })
+    app_items
+}
+
+pub fn new_core_app(home: str, now_ts: u64) -> CoreApp needs { std.sys.Fs, SplatterMacSys } {
+    let config_path = default_config_path(home)
+    let kv_dir = default_kv_dir(home)
+    let cfg = load_config(config_path)
+    let roots = default_app_roots(home)
+    let app_items = load_app_items(roots.view_of())
     let frecency = load_frecency_from_kv(kv_dir)
     new_core_app_with(cfg, config_path, kv_dir, roots, app_items, frecency, now_ts)
 }
@@ -127,14 +132,7 @@ pub fn set_plugin_items(mut app: CoreApp, move items: Vec<CommandItem>, now_ts: 
 }
 
 pub fn reload_apps(mut app: CoreApp, now_ts: u64) needs { std.sys.Fs, SplatterMacSys } {
-    let items = discover_apps_in_dirs(app.app_roots.view_of())
-    enrich_app_items(mut items, { path =>
-        match read_app_meta(path) {
-            .Some(meta) => .Some((meta.name, meta.bundle_id)),
-            .None => .None,
-        }
-    })
-    app.app_items = move items
+    app.app_items = load_app_items(app.app_roots.view_of())
     rebuild_results(mut app, now_ts)
 }
 

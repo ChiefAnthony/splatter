@@ -1,6 +1,6 @@
 namespace splatter
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct PluginCaps {
     pub clipboard_read: bool = false
     pub clipboard_write: bool = false
@@ -8,13 +8,14 @@ pub struct PluginCaps {
     pub open_url: bool = false
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct PluginManifest {
     pub id: str
     pub name: str
     pub description: str
     pub entry: str = "index.ts"
     pub keyword: str = ""
+    pub commands: str = ""
     pub timeout_ms: u64 = 80u64
     pub max_heap_bytes: u64 = 8388608u64
     pub caps: PluginCaps = PluginCaps {}
@@ -74,22 +75,10 @@ pub fn parse_plugin_manifest(toml_text: str) -> PluginManifest fails { ManifestE
 
     let raw_timeout: i64 = doc.get_int("timeout_ms") ?? 80
     if raw_timeout < 0 { fail ManifestError.InvalidTimeout }
-    let timeout_ms: u64 = if raw_timeout == 0 {
-        1u64
-    } else if raw_timeout > 2000 {
-        2000u64
-    } else {
-        raw_timeout.to_u64()
-    }
+    let timeout_ms = std.num.clamp<i64>(raw_timeout, 1, 2000).to_u64()
 
     let raw_heap: i64 = doc.get_int("max_heap_bytes") ?? 8388608
-    let max_heap_bytes: u64 = if raw_heap < 262144 {
-        262144u64
-    } else if raw_heap > 67108864 {
-        67108864u64
-    } else {
-        raw_heap.to_u64()
-    }
+    let max_heap_bytes = std.num.clamp<i64>(raw_heap, 262144, 67108864).to_u64()
 
     let caps: PluginCaps = match doc.get_table("caps") {
         .Some(t) => PluginCaps {
@@ -110,6 +99,7 @@ pub fn parse_plugin_manifest(toml_text: str) -> PluginManifest fails { ManifestE
         description: description
         entry: entry
         keyword: keyword
+        commands: doc.get_str("commands") ?? ""
         timeout_ms: timeout_ms
         max_heap_bytes: max_heap_bytes
         caps: caps
