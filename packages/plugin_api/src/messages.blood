@@ -19,6 +19,7 @@ pub enum Action {
     ResetHiddenItems
     ReloadIndex
     RunPluginAction { plugin_id: str, action_id: str, payload: str }
+    RunAi { mode: str, prompt: str }
     QuitApp
     Noop
 }

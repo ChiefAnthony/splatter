@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+APP_BIN="$REPO_DIR/build/Splatter.app/Contents/MacOS/splatter"
+INSTALLED_BIN="$HOME/Applications/Splatter.app/Contents/MacOS/splatter"
+
+if [ -x "$APP_BIN" ]; then
+    exec "$APP_BIN" --ctl "$@"
+elif [ -x "$INSTALLED_BIN" ]; then
+    exec "$INSTALLED_BIN" --ctl "$@"
+else
+    cd "$REPO_DIR"
+    exec "${BLOOD_BIN:-$HOME/.blood/bin/blood}" run -- --ctl "$@"
+fi

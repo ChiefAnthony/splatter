@@ -23,6 +23,20 @@ extern service SplatterMacSys {
     fn restore_app(pid: i32) -> i32 = "splatter_mac_restore_app"
     fn install_reopen_pipe() -> i32 = "splatter_mac_install_reopen_pipe"
     fn drain_reopen_pipe(fd: i32) -> i32 = "splatter_mac_drain_reopen_pipe"
+    fn ctl_open(path: [u8]) -> i32 = "splatter_mac_ctl_open"
+    fn ctl_size() -> i64 = "splatter_mac_ctl_size"
+    fn ctl_take(mut dst: [u8]) -> i32 = "splatter_mac_ctl_take"
+    fn ctl_reply(src: [u8]) -> i32 = "splatter_mac_ctl_reply"
+    fn ctl_close() -> i32 = "splatter_mac_ctl_close"
+    fn ctl_send(path: [u8], req: [u8]) -> i64 = "splatter_mac_ctl_send"
+    fn ctl_send_take(mut dst: [u8]) -> i32 = "splatter_mac_ctl_send_take"
+    fn agent_available(cmd: [u8]) -> i32 = "splatter_mac_agent_available"
+    fn agent_start(cmd: [u8], model: [u8], cwd: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start"
+    fn agent_poll() -> i32 = "splatter_mac_agent_poll"
+    fn agent_status() -> i32 = "splatter_mac_agent_status"
+    fn agent_size() -> i64 = "splatter_mac_agent_size"
+    fn agent_take(mut dst: [u8]) -> i32 = "splatter_mac_agent_take"
+    fn agent_cancel() -> i32 = "splatter_mac_agent_cancel"
 }
 
 @derive(Eq, Show)
@@ -251,4 +265,82 @@ pub fn open_file(path: str) -> bool needs { SplatterMacSys } {
 /// Brings the settings window to the front. False until its window is on screen.
 pub fn focus_settings() -> bool needs { SplatterMacSys } {
     SplatterMacSys.focus_settings() == 0i32
+}
+
+@derive(Eq, Show)
+pub struct AgentLaunch {
+    pub cmd: str = ""
+    pub model: str = ""
+    pub cwd: str = ""
+    pub prompt: str
+}
+
+@derive(Eq, Show)
+pub struct AgentCompletion {
+    pub exit_code: i32
+    pub output: str
+}
+
+pub fn ctl_open(path: str) -> i32 needs { SplatterMacSys } {
+    if path.is_empty() { return -1i32 }
+    SplatterMacSys.ctl_open(path)
+}
+
+pub fn ctl_take_request() -> Option<str> needs { SplatterMacSys } {
+    let size = SplatterMacSys.ctl_size()
+    if size <= 0i64 || size > 1048576i64 { return .None }
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    let dst: [u8] = raw.slice_mut(0u64, size.to_u64())
+    if SplatterMacSys.ctl_take(mut dst) != 1i32 { return .None }
+    (try raw.to_str()).ok()
+}
+
+pub fn ctl_reply(reply: str) -> bool needs { SplatterMacSys } {
+    if reply.is_empty() { return false }
+    SplatterMacSys.ctl_reply(reply) == 1i32
+}
+
+pub fn ctl_close() needs { SplatterMacSys } {
+    let _ = SplatterMacSys.ctl_close()
+}
+
+pub fn ctl_send(path: str, req: str) -> Option<str> needs { SplatterMacSys } {
+    if path.is_empty() || req.is_empty() { return .None }
+    let size = SplatterMacSys.ctl_send(path, req)
+    if size <= 0i64 || size > 1048576i64 { return .None }
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    let dst: [u8] = raw.slice_mut(0u64, size.to_u64())
+    if SplatterMacSys.ctl_send_take(mut dst) != 1i32 { return .None }
+    (try raw.to_str()).ok()
+}
+
+pub fn agent_available(cmd: str) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.agent_available(cmd) == 1i32
+}
+
+pub fn agent_start(req: AgentLaunch) -> i32 needs { SplatterMacSys } {
+    if req.prompt.is_empty() { return -1i32 }
+    SplatterMacSys.agent_start(req.cmd, req.model, req.cwd, req.prompt)
+}
+
+pub fn agent_take_completion() -> Option<AgentCompletion> needs { SplatterMacSys } {
+    if SplatterMacSys.agent_poll() != 1i32 { return .None }
+    let exit_code = SplatterMacSys.agent_status()
+    let size = SplatterMacSys.agent_size()
+    if size <= 0i64 {
+        let empty = std.bytes.Bytes.new()
+        let dst: [u8] = empty.slice_mut(0u64, 0u64)
+        let _ = SplatterMacSys.agent_take(mut dst)
+        return .Some(AgentCompletion { exit_code, output: "" })
+    }
+    if size > 524288i64 { return .None }
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    let dst: [u8] = raw.slice_mut(0u64, size.to_u64())
+    if SplatterMacSys.agent_take(mut dst) != 1i32 { return .None }
+    let output = (try raw.to_str()).ok() ?? ""
+    .Some(AgentCompletion { exit_code, output })
+}
+
+pub fn agent_cancel() needs { SplatterMacSys } {
+    let _ = SplatterMacSys.agent_cancel()
 }

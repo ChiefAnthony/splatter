@@ -1,0 +1,118 @@
+namespace splatter
+
+test "detect_ai_intent recognizes ask, plugin, and self-modify prefixes" {
+    assert detect_ai_intent("").is_none()
+    assert detect_ai_intent("?").is_none()
+    assert detect_ai_intent("safari").is_none()
+
+    assert detect_ai_intent("? what is blood") == .Some(AiIntent { mode: .Ask, prompt: "what is blood" })
+    assert detect_ai_intent("?how fast is blood") == .Some(AiIntent { mode: .Ask, prompt: "how fast is blood" })
+    assert detect_ai_intent("ask explain liquid glass") == .Some(AiIntent { mode: .Ask, prompt: "explain liquid glass" })
+    assert detect_ai_intent("AI summarize git rebase") == .Some(AiIntent { mode: .Ask, prompt: "summarize git rebase" })
+
+    assert detect_ai_intent("create plugin uuid v7 generator") == .Some(AiIntent { mode: .CreatePlugin, prompt: "uuid v7 generator" })
+    assert detect_ai_intent("new plugin jwt decoder") == .Some(AiIntent { mode: .CreatePlugin, prompt: "jwt decoder" })
+    assert detect_ai_intent("plugin base64 encoder") == .Some(AiIntent { mode: .CreatePlugin, prompt: "base64 encoder" })
+
+    assert detect_ai_intent("modify splatter add json formatter") == .Some(AiIntent { mode: .ModifySelf, prompt: "add json formatter" })
+    assert detect_ai_intent("edit splatter show cpu count") == .Some(AiIntent { mode: .ModifySelf, prompt: "show cpu count" })
+}
+
+test "prompt builders include required paths and contracts" {
+    let ask = build_ask_prompt("why is the sky blue")
+    assert ask.contains("why is the sky blue")
+
+    let plugin = build_create_plugin_prompt("/tmp/plugins", "timestamp converter")
+    assert plugin.contains("/tmp/plugins")
+    assert plugin.contains("plugin.toml")
+    assert plugin.contains("splatter_query")
+    assert plugin.contains("timestamp converter")
+
+    let modify = build_modify_self_prompt("/tmp/splatter", "add vim navigation")
+    assert modify.contains("/tmp/splatter")
+    assert modify.contains("AGENTS.md")
+    assert modify.contains("splatter-dev")
+    assert modify.contains("add vim navigation")
+}
+
+test "wrap_ai_lines wraps long text cleanly and caps height" {
+    let lines = wrap_ai_lines("alpha beta gamma delta epsilon zeta", 12u64, 5u64)
+    assert lines.len() >= 3u64
+    for line in lines {
+        assert line.len() <= 12u64
+    }
+
+    let capped = wrap_ai_lines("line one\nline two\nline three\nline four", 20u64, 2u64)
+    assert capped.len() == 2u64
+    assert capped[1u64].ends_with("…")
+}
+
+test "panel Tab triggers Ask AI and first Escape exits AI before hiding" {
+    let cfg = SplatterConfig {}
+    let panel = new_panel_state(cfg)
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert panel.query == "? "
+
+    let _ = update_panel(mut panel, .SetQuery("explain rust lifetimes"))
+
+    let act = update_panel(mut panel, .QuickAskAi)
+    assert act == .Some(.RunAi { mode: "ask", prompt: "explain rust lifetimes" })
+
+    panel.ai = AiState {
+        active: true
+        mode: .Ask
+        status: .Done
+        prompt: "explain rust lifetimes"
+        answer: "Lifetimes track how long references stay valid."
+        error: ""
+        selected_action: 0u64
+    }
+    assert panel_height_for(panel) > PANEL_COMPACT_HEIGHT
+    assert update_panel(mut panel, .MoveDown).is_none()
+    assert panel.ai.selected_action == 1u64
+
+    let _ = update_panel(mut panel, .Dismiss)
+    assert !panel.ai.active
+    assert panel.visible
+
+    let _ = update_panel(mut panel, .Dismiss)
+    assert !panel.visible
+}
+
+test "clean_agent_output strips opencode banner lines and keeps answer text" {
+    let raw = "\n> build · model-name\nSPLATTER_OK\nsecond line\n"
+    assert clean_agent_output(raw) == "SPLATTER_OK\nsecond line"
+    assert clean_agent_output("plain reply") == "plain reply"
+}
+
+test "agent_bridge executes a subprocess non-blockingly and captures output" {
+    provide { SplatterMacSys, std.sys.Host } {
+        let fd = agent_start(AgentLaunch {
+            cmd: "/bin/echo"
+            model: ""
+            cwd: "/tmp"
+            prompt: "SPLATTER_OK"
+        })
+        assert fd >= 0i32
+        let deadline = std.sys.Clock.wall().ns + 2_000_000_000i64
+        let got: Option<AgentCompletion> = .None
+        while std.sys.Clock.wall().ns < deadline {
+            if agent_take_completion() is .Some(done) {
+                got = .Some(done)
+                break
+            }
+        }
+        let .Some(done) = got else { assert false; return }
+        assert done.exit_code == 0i32
+        assert done.output.contains("run --auto --format default --archived SPLATTER_OK")
+    }
+}
+
+test "AI intent surfaces at the top of launcher results" {
+    let core = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000)
+    let _ = handle_core_msg(mut core, .SetQuery("create plugin timestamp tool"), 1_000)
+    assert !core.panel.results.is_empty()
+    assert core.panel.results[0u64].item.action == .RunAi { mode: "create_plugin", prompt: "timestamp tool" }
+    assert item_kind(core.panel.results[0u64].item) == "opencode"
+    assert action_verb(core.panel.results[0u64].item) == "create"
+}

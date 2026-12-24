@@ -1,0 +1,535 @@
+namespace splatter
+
+@derive(Eq, Show)
+pub struct ControlRequest {
+    pub cmd: str
+    pub query: str = ""
+    pub index: i64 = -1i64
+    pub id: str = ""
+    pub path: str = ""
+    pub target: str = ""
+    pub key: str = ""
+    pub value: str = ""
+    pub prompt: str = ""
+    pub mode: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlResultItem {
+    pub index: u64
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub source: str
+    pub group: str
+    pub is_favorite: bool
+    pub is_running: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlPluginItem {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub keyword: str
+    pub commands: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlAiSnapshot {
+    pub active: bool
+    pub mode: str
+    pub status: str
+    pub prompt: str
+    pub answer: str
+    pub error: str
+    pub selected_action: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlConfigSnapshot {
+    pub liquid_glass: bool
+    pub compact_mode: bool
+    pub corner_radius: f32
+    pub glass_opacity: f32
+    pub max_results: u64
+    pub hotkey: str
+    pub plugins_dir: str
+    pub agent_cmd: str
+    pub agent_model: str
+    pub repo_dir: str
+    pub favorites_count: u64
+    pub hidden_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlStateSnapshot {
+    pub visible: bool
+    pub window_focused: bool
+    pub query: str
+    pub selected: u64
+    pub menu_open: bool
+    pub settings_open: bool
+    pub results: Vec<ControlResultItem>
+    pub plugins: Vec<ControlPluginItem>
+    pub plugin_errors: Vec<str>
+    pub ai: ControlAiSnapshot
+    pub config: ControlConfigSnapshot
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlResponse {
+    pub ok: bool
+    pub error: str = ""
+    pub path: str = ""
+    pub state: ControlStateSnapshot
+}
+
+@derive(Eq, Show)
+pub struct PendingScreenshot {
+    pub path: str
+    pub target: WinId
+}
+
+pub enum ControlDispatch {
+    Immediate(str)
+    Screenshot { path: str, target: WinId }
+}
+
+pub fn default_control_socket_path(home: str, env_override: Option<str>) -> str {
+    if env_override is .Some(path) {
+        let trimmed = path.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if home.is_empty() {
+        return "/tmp/splatter-control.sock"
+    }
+    std.path.join(home, ".local/share/splatter/control.sock")
+}
+
+pub fn parse_control_request(raw_json: str) -> Option<ControlRequest> {
+    let bytes: [u8] = raw_json
+    let c = std.json.Cursor.new(bytes)
+    let parsed: Result<ControlRequest, std.json.Bad> = try {
+        let cmd = c.str_or("cmd", "")?
+        if cmd.trim().is_empty() {
+            return .None
+        }
+        ControlRequest {
+            cmd: std.text.ascii_lower_str(cmd.trim())
+            query: c.str_or("query", "")?
+            index: c.i64_or("index", -1i64)?
+            id: c.str_or("id", "")?
+            path: c.str_or("path", "")?
+            target: c.str_or("target", "")?
+            key: c.str_or("key", "")?
+            value: c.str_or("value", "")?
+            prompt: c.str_or("prompt", "")?
+            mode: c.str_or("mode", "")?
+        }
+    }
+    parsed.ok()
+}
+
+priv fn source_name(src: ItemSource) -> str {
+    match src {
+        .App => "app"
+        .Builtin => "builtin"
+        .Plugin => "plugin"
+    }
+}
+
+priv fn result_group_name(g: ResultGroup) -> str {
+    match g {
+        .None => "none"
+        .Favorites => "favorites"
+        .Suggestions => "suggestions"
+        .Running => "running"
+        .Apps => "apps"
+        .Commands => "commands"
+        .Web => "web"
+        .Plugins => "plugins"
+    }
+}
+
+pub fn snapshot_runtime_state(rt: SplatterRuntime) -> ControlStateSnapshot {
+    let results: Vec<ControlResultItem> = []
+    for i in 0u64..rt.core.panel.results.len() {
+        if rt.core.panel.results.get_view(i) is .Some(r) {
+            results.push(ControlResultItem {
+                index: i
+                id: r.item.id.clone()
+                title: r.item.title.clone()
+                subtitle: r.item.subtitle.clone()
+                source: source_name(r.item.source)
+                group: result_group_name(r.group)
+                is_favorite: r.is_favorite
+                is_running: r.is_running
+            })
+        }
+    }
+    let plugins: Vec<ControlPluginItem> = []
+    for route in rt.plugins.routes {
+        plugins.push(ControlPluginItem {
+            id: route.manifest.id.clone()
+            name: route.manifest.name.clone()
+            description: route.manifest.description.clone()
+            keyword: route.manifest.keyword.clone()
+            commands: route.manifest.commands.clone()
+        })
+    }
+    let ai = rt.core.panel.ai
+    ControlStateSnapshot {
+        visible: rt.core.panel.visible
+        window_focused: rt.core.panel.window_focused
+        query: rt.core.panel.query.clone()
+        selected: rt.core.panel.selected
+        menu_open: rt.core.panel.menu_open
+        settings_open: rt.core.settings.open
+        results
+        plugins
+        plugin_errors: rt.plugins.errors.clone()
+        ai: ControlAiSnapshot {
+            active: ai.active
+            mode: ai_mode_name(ai.mode)
+            status: ai_status_name(ai.status)
+            prompt: ai.prompt.clone()
+            answer: ai.answer.clone()
+            error: ai.error.clone()
+            selected_action: ai.selected_action
+        }
+        config: ControlConfigSnapshot {
+            liquid_glass: rt.core.cfg.liquid_glass
+            compact_mode: rt.core.cfg.compact_mode
+            corner_radius: rt.core.cfg.corner_radius
+            glass_opacity: rt.core.cfg.glass_opacity
+            max_results: rt.core.cfg.max_results
+            hotkey: format_hotkey_spec(rt.core.cfg.hotkey)
+            plugins_dir: rt.core.cfg.plugins_dir.clone()
+            agent_cmd: rt.core.cfg.agent_cmd.clone()
+            agent_model: rt.core.cfg.agent_model.clone()
+            repo_dir: rt.core.cfg.repo_dir.clone()
+            favorites_count: rt.core.cfg.favorites.len()
+            hidden_count: rt.core.cfg.hidden_apps.len()
+        }
+    }
+}
+
+pub fn encode_control_response(ok: bool, error: str, path: str, rt: SplatterRuntime) -> str {
+    std.json.encode<ControlResponse>(ControlResponse {
+        ok
+        error: error.clone()
+        path: path.clone()
+        state: snapshot_runtime_state(rt)
+    })
+}
+
+priv fn parse_bool_str(val: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(val.trim())
+    if lower == "true" || lower == "1" || lower == "on" || lower == "yes" {
+        .Some(true)
+    } else if lower == "false" || lower == "0" || lower == "off" || lower == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: u64) -> Option<str> needs { std.sys.Fs } {
+    let k = std.text.ascii_lower_str(key.trim())
+    if k == "liquid_glass" {
+        let .Some(b) = parse_bool_str(value) else { return .Some("liquid_glass expects true or false") }
+        rt.core.cfg.liquid_glass = b
+        rt.needs_glass_sync = true
+    } else if k == "compact_mode" {
+        let .Some(b) = parse_bool_str(value) else { return .Some("compact_mode expects true or false") }
+        rt.core.cfg.compact_mode = b
+    } else if k == "corner_radius" {
+        let v = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return .Some("corner_radius expects a number") }
+        rt.core.cfg.corner_radius = std.num.clamp<f32>(v.to_f32(), 0.0, 24.0)
+        rt.needs_glass_sync = true
+    } else if k == "glass_opacity" {
+        let v = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return .Some("glass_opacity expects 0.0..1.0") }
+        rt.core.cfg.glass_opacity = ui.clamp01(v.to_f32())
+        rt.needs_glass_sync = true
+    } else if k == "max_results" {
+        let v = std.num.parse_u64(value.trim()) catch {
+            std.Malformed { .. } => return .Some("max_results expects a positive integer")
+            std.Overflow { .. } => return .Some("max_results out of range")
+        }
+        rt.core.cfg.max_results = std.num.clamp<u64>(v, 3u64, MAX_ROWS)
+    } else if k == "hotkey" {
+        let .Some(hk) = parse_hotkey_spec(value) else { return .Some("invalid hotkey spec") }
+        rt.core.cfg.hotkey = hk
+        rt.needs_hotkey_sync = true
+    } else if k == "plugins_dir" {
+        rt.core.cfg.plugins_dir = value.trim()
+    } else if k == "agent_cmd" {
+        rt.core.cfg.agent_cmd = value.trim()
+    } else if k == "agent_model" {
+        rt.core.cfg.agent_model = value.trim()
+    } else if k == "repo_dir" {
+        rt.core.cfg.repo_dir = value.trim()
+    } else {
+        return .Some("unknown config key: $key")
+    }
+    sync_panel_theme(mut rt.core)
+    rebuild_results(mut rt.core, now_ts)
+    if !rt.core.config_path.is_empty() {
+        let _ = save_config(rt.core.config_path, rt.core.cfg)
+    }
+    .None
+}
+
+pub fn execute_control_json(
+    mut rt: SplatterRuntime,
+    raw_json: str,
+    now_ts: u64,
+) -> ControlDispatch needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    let .Some(req) = parse_control_request(raw_json) else {
+        return .Immediate(encode_control_response(false, "invalid control request JSON", "", rt))
+    }
+    match req.cmd {
+        "state" => .Immediate(encode_control_response(true, "", "", rt))
+        "show" => {
+            step_runtime_msg(mut rt, .SummonPanel, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "hide" => {
+            rt.core.panel.visible = false
+            rt.core.panel.window_focused = false
+            rt.core.panel.menu_open = false
+            rt.plugins.cancel()
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "toggle" => {
+            step_runtime_msg(mut rt, .HotkeyPressed, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "query" => {
+            if !rt.core.panel.visible {
+                step_runtime_msg(mut rt, .SummonPanel, now_ts)
+            }
+            step_runtime_msg(mut rt, .SetQuery(req.query), now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "select" => {
+            if req.index < 0i64 {
+                return .Immediate(encode_control_response(false, "select requires non-negative index", "", rt))
+            }
+            let ix = req.index.to_u64()
+            if rt.core.panel.ai.active {
+                let n = ai_action_items(rt.core.panel.ai).len()
+                if n > 0u64 {
+                    rt.core.panel.ai.selected_action = std.num.min<u64>(ix, n - 1u64)
+                }
+            } else if !rt.core.panel.results.is_empty() {
+                rt.core.panel.selected = std.num.min<u64>(ix, rt.core.panel.results.len() - 1u64)
+            }
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "activate" => {
+            if req.index >= 0i64 {
+                if rt.core.panel.ai.active {
+                    step_runtime_msg(mut rt, .AiActionPick(req.index.to_u64()), now_ts)
+                } else {
+                    step_runtime_msg(mut rt, .ActivateIndex(req.index.to_u64()), now_ts)
+                }
+            } else {
+                step_runtime_msg(mut rt, .ActivateSelected, now_ts)
+            }
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "pin" => {
+            if !req.id.is_empty() {
+                dispatch_runtime_action(mut rt, .ToggleFavorite { item_id: req.id }, now_ts)
+            } else {
+                step_runtime_msg(mut rt, .ToggleFavoriteSelected, now_ts)
+            }
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "hide_item" | "hide-item" => {
+            if !req.id.is_empty() {
+                dispatch_runtime_action(mut rt, .HideItem { item_id: req.id }, now_ts)
+            } else {
+                step_runtime_msg(mut rt, .HideSelected, now_ts)
+            }
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "reset_hidden" | "reset-hidden" => {
+            dispatch_runtime_action(mut rt, .ResetHiddenItems, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "reload" => {
+            dispatch_runtime_action(mut rt, .ReloadIndex, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "open_settings" | "open-settings" => {
+            dispatch_runtime_action(mut rt, .OpenSettings, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "close_settings" | "close-settings" => {
+            step_runtime_msg(mut rt, .Settings(.Close), now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "toggle_menu" | "toggle-menu" => {
+            step_runtime_msg(mut rt, .ToggleMenu, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "set_config" | "set-config" => {
+            if apply_config_key(mut rt, req.key, req.value, now_ts) is .Some(err) {
+                .Immediate(encode_control_response(false, err, "", rt))
+            } else {
+                .Immediate(encode_control_response(true, "", "", rt))
+            }
+        }
+        "ask" | "create_plugin" | "create-plugin" | "modify" | "modify_self" => {
+            let prompt = req.prompt.trim()
+            if prompt.is_empty() {
+                return .Immediate(encode_control_response(false, "prompt is required", "", rt))
+            }
+            let mode = if !req.mode.is_empty() {
+                req.mode
+            } else if req.cmd == "create_plugin" || req.cmd == "create-plugin" {
+                "create_plugin"
+            } else if req.cmd == "modify" || req.cmd == "modify_self" {
+                "modify_self"
+            } else {
+                "ask"
+            }
+            if !rt.core.panel.visible {
+                step_runtime_msg(mut rt, .SummonPanel, now_ts)
+            }
+            dispatch_runtime_action(mut rt, .RunAi { mode, prompt }, now_ts)
+            let ok = !(rt.core.panel.ai.status is .Error)
+            let err = if ok { "" } else { rt.core.panel.ai.error.clone() }
+            .Immediate(encode_control_response(ok, err, "", rt))
+        }
+        "cancel_ai" | "cancel-ai" | "clear_ai" | "clear-ai" => {
+            agent_cancel()
+            rt.core.panel.ai = AiState {}
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        "screenshot" => {
+            let path = req.path.trim()
+            if path.is_empty() {
+                return .Immediate(encode_control_response(false, "screenshot requires path", "", rt))
+            }
+            let target: WinId = if std.text.ascii_lower_str(req.target.trim()) == "settings" {
+                .Settings
+            } else {
+                .Launcher
+            }
+            .Screenshot { path, target }
+        }
+        "quit" => {
+            dispatch_runtime_action(mut rt, .QuitApp, now_ts)
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
+        _ => .Immediate(encode_control_response(false, "unknown command: ${req.cmd}", "", rt))
+    }
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, s, std.json.PutStrOptions {})
+    buf.to_str() ?? "\"\""
+}
+
+priv fn join_args(args: [str], start: u64) -> str {
+    let out = ""
+    for i in start..args.len {
+        if i > start { out.push(" ") }
+        out.push(args[i])
+    }
+    out
+}
+
+pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
+    if args.len == 0u64 {
+        return .Ok("{\"cmd\":\"state\"}")
+    }
+    let cmd = std.text.ascii_lower_str(args[0].trim())
+    if cmd == "raw" {
+        if args.len < 2u64 { return .Err("usage: --ctl raw <json>") }
+        return .Ok(join_args(args, 1u64))
+    }
+    if cmd == "state" || cmd == "show" || cmd == "hide" || cmd == "toggle" ||
+       cmd == "reload" || cmd == "reset-hidden" || cmd == "reset_hidden" ||
+       cmd == "menu" || cmd == "toggle-menu" || cmd == "toggle_menu" ||
+       cmd == "cancel-ai" || cmd == "cancel_ai" || cmd == "clear-ai" || cmd == "clear_ai" ||
+       cmd == "quit" {
+        let mapped = if cmd == "menu" { "toggle_menu" } else { cmd }
+        return .Ok("{\"cmd\":${json_quote(mapped)}}")
+    }
+    if cmd == "settings" {
+        let sub = if args.len >= 2u64 { std.text.ascii_lower_str(args[1].trim()) } else { "open" }
+        let mapped = if sub == "close" { "close_settings" } else { "open_settings" }
+        return .Ok("{\"cmd\":${json_quote(mapped)}}")
+    }
+    if cmd == "query" {
+        let q = join_args(args, 1u64)
+        return .Ok("{\"cmd\":\"query\",\"query\":${json_quote(q)}}")
+    }
+    if cmd == "select" {
+        if args.len < 2u64 { return .Err("usage: --ctl select <index>") }
+        let ix = std.num.parse_i64(args[1].trim()) catch {
+            std.Malformed { .. } => return .Err("select index must be an integer")
+            std.Overflow { .. } => return .Err("select index out of range")
+        }
+        return .Ok("{\"cmd\":\"select\",\"index\":$ix}")
+    }
+    if cmd == "activate" {
+        if args.len >= 2u64 {
+            let ix = std.num.parse_i64(args[1].trim()) catch {
+                std.Malformed { .. } => return .Err("activate index must be an integer")
+                std.Overflow { .. } => return .Err("activate index out of range")
+            }
+            return .Ok("{\"cmd\":\"activate\",\"index\":$ix}")
+        }
+        return .Ok("{\"cmd\":\"activate\"}")
+    }
+    if cmd == "pin" {
+        let id = if args.len >= 2u64 { args[1] } else { "" }
+        return .Ok("{\"cmd\":\"pin\",\"id\":${json_quote(id)}}")
+    }
+    if cmd == "hide-item" || cmd == "hide_item" {
+        let id = if args.len >= 2u64 { args[1] } else { "" }
+        return .Ok("{\"cmd\":\"hide_item\",\"id\":${json_quote(id)}}")
+    }
+    if cmd == "set-config" || cmd == "set_config" {
+        if args.len < 3u64 { return .Err("usage: --ctl set-config <key> <value>") }
+        let key = args[1]
+        let value = join_args(args, 2u64)
+        return .Ok("{\"cmd\":\"set_config\",\"key\":${json_quote(key)},\"value\":${json_quote(value)}}")
+    }
+    if cmd == "screenshot" {
+        if args.len < 2u64 { return .Err("usage: --ctl screenshot <path> [launcher|settings]") }
+        let path = args[1]
+        let target = if args.len >= 3u64 { args[2] } else { "launcher" }
+        return .Ok("{\"cmd\":\"screenshot\",\"path\":${json_quote(path)},\"target\":${json_quote(target)}}")
+    }
+    if cmd == "ask" || cmd == "create-plugin" || cmd == "create_plugin" || cmd == "modify" || cmd == "modify_self" {
+        let prompt = join_args(args, 1u64)
+        if prompt.trim().is_empty() { return .Err("usage: --ctl $cmd <prompt>") }
+        return .Ok("{\"cmd\":${json_quote(cmd)},\"prompt\":${json_quote(prompt)}}")
+    }
+    .Err("unknown --ctl command: $cmd")
+}
+
+pub fn run_ctl_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, SplatterMacSys } {
+    let req = match build_ctl_request_from_args(args) {
+        .Ok(r) => r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("splatter --ctl: $msg")
+            return 2u8
+        }
+    }
+    let sock = default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK"))
+    let .Some(reply) = ctl_send(sock, req) else {
+        std.sys.Stdio.eprintln("splatter --ctl: cannot connect to $sock (is Splatter running?)")
+        return 1u8
+    }
+    let _ = try { std.sys.Stdio.write_out("$reply\n")?; true } catch { std.sys.IoError { .. } => false }
+    if reply.contains("\"ok\":true") { 0u8 } else { 1u8 }
+}

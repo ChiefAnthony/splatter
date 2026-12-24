@@ -11,6 +11,9 @@ test "TOML preserves all launcher preferences and escaped paths" {
         max_results: 21,
         hotkey: HotkeySpec { option: false, key_code: 40, shift: true, control: true },
         plugins_dir: "/Users/Jo/\"custom\"\\工具\nplugins",
+        agent_cmd: "/usr/local/bin/opencode",
+        agent_model: "openai/gpt-5",
+        repo_dir: "/tmp/splatter",
     }
     assert parse_config_toml(encode_config_toml(cfg)) == cfg
 }

@@ -1,0 +1,71 @@
+namespace splatter
+
+test "build_ctl_request_from_args encodes CLI commands into control JSON" {
+    assert build_ctl_request_from_args([]) == .Ok("{\"cmd\":\"state\"}")
+
+    let .Ok(q_json) = build_ctl_request_from_args(["query", "128", "*", "64"]) else { assert false; return }
+    let .Some(q_req) = parse_control_request(q_json) else { assert false; return }
+    assert q_req.cmd == "query"
+    assert q_req.query == "128 * 64"
+
+    let .Ok(cfg_json) = build_ctl_request_from_args(["set-config", "liquid_glass", "true"]) else { assert false; return }
+    let .Some(cfg_req) = parse_control_request(cfg_json) else { assert false; return }
+    assert cfg_req.cmd == "set_config"
+    assert cfg_req.key == "liquid_glass"
+    assert cfg_req.value == "true"
+
+    let .Ok(shot_json) = build_ctl_request_from_args(["screenshot", "/tmp/out.png", "settings"]) else { assert false; return }
+    let .Some(shot_req) = parse_control_request(shot_json) else { assert false; return }
+    assert shot_req.cmd == "screenshot"
+    assert shot_req.path == "/tmp/out.png"
+    assert shot_req.target == "settings"
+
+    let .Ok(ask_json) = build_ctl_request_from_args(["create-plugin", "uuid", "generator"]) else { assert false; return }
+    let .Some(ask_req) = parse_control_request(ask_json) else { assert false; return }
+    assert ask_req.cmd == "create-plugin"
+    assert ask_req.prompt == "uuid generator"
+
+    assert build_ctl_request_from_args(["unknown-cmd"]).is_err()
+}
+
+test "execute_control_json drives query, config, and screenshot dispatch" {
+    provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let core = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000)
+        let rt = SplatterRuntime {
+            home: ""
+            core
+            plugins: PluginClient {}
+            plugin_dirs: []
+        }
+
+        let d1 = execute_control_json(mut rt, "{\"cmd\":\"query\",\"query\":\"128 * 64\"}", 1_000)
+        assert d1 is .Immediate(body1) && body1.contains("\"ok\":true") && body1.contains("\"8192\"")
+
+        let d2 = execute_control_json(mut rt, "{\"cmd\":\"set_config\",\"key\":\"compact_mode\",\"value\":\"true\"}", 1_000)
+        assert d2 is .Immediate(body2) && body2.contains("\"ok\":true") && body2.contains("\"compact_mode\":true")
+        assert rt.core.cfg.compact_mode
+
+        let d3 = execute_control_json(mut rt, "{\"cmd\":\"screenshot\",\"path\":\"/tmp/test.png\"}", 1_000)
+        assert d3 is .Screenshot { path, target } && path == "/tmp/test.png" && target == .Launcher
+
+        let d4 = execute_control_json(mut rt, "{\"cmd\":\"unknown\"}", 1_000)
+        assert d4 is .Immediate(body4) && body4.contains("\"ok\":false")
+    }
+}
+
+test "default_control_socket_path respects override and home" {
+    assert default_control_socket_path("/tmp/h", .Some("/tmp/custom.sock")) == "/tmp/custom.sock"
+    assert default_control_socket_path("/tmp/h", .None) == "/tmp/h/.local/share/splatter/control.sock"
+}
+
+test "control socket opens cleanly and cleans up on close" {
+    provide { SplatterMacSys, std.sys.Host } {
+        let sock = "/tmp/splatter-ctl-test-${std.sys.Clock.wall().ns}.sock"
+        let fd = ctl_open(sock)
+        defer ctl_close()
+        assert fd >= 0i32
+        assert (std.sys.Fs.exists(sock) ?? false)
+        ctl_close()
+        assert !(std.sys.Fs.exists(sock) ?? true)
+    }
+}

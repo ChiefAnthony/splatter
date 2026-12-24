@@ -7,11 +7,16 @@ pub enum WinId {
 }
 
 pub struct SplatterRuntime {
+    pub home: str = ""
+    pub env_repo_dir: str = ""
     pub core: CoreApp
     pub plugins: PluginClient
     pub plugin_dirs: Vec<str>
     pub panel_origin: Option<ui.app.Point> = .None
     pub reopen_fd: i32 = -1i32
+    pub ctl_fd: i32 = -1i32
+    pub agent_fd: i32 = -1i32
+    pub pending_ctl_screenshot: Option<PendingScreenshot> = .None
     pub poll_watcher_due: bool = false
     pub styled_once: bool = false
     pub needs_glass_sync: bool = false
@@ -65,6 +70,7 @@ pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.
     plugins.discover(dirs.view_of())
     let panel_origin = centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT)
     SplatterRuntime {
+        home: home.clone()
         core
         plugins
         plugin_dirs: dirs
@@ -84,11 +90,65 @@ priv fn refresh_plugins_for_query(mut rt: SplatterRuntime) needs { SplatterMacSy
     rt.plugins.submit(rt.core, .Search { query })
 }
 
+priv fn start_ai_request(mut rt: SplatterRuntime, mode_name: str, prompt: str) needs { std.sys.Fs, SplatterMacSys } {
+    let trimmed = prompt.trim()
+    if trimmed.is_empty() { return }
+    let mode = parse_ai_mode(mode_name)
+    rt.core.panel.menu_open = false
+    rt.core.panel.ai = AiState {
+        active: true
+        mode
+        status: .Running
+        prompt: trimmed.clone()
+        answer: ""
+        error: ""
+        selected_action: 0u64
+    }
+    let env_opt: Option<str> = if rt.env_repo_dir.is_empty() { .None } else { .Some(rt.env_repo_dir.clone()) }
+    let (cwd, full_prompt) = match mode {
+        .Ask => ("", build_ask_prompt(trimmed))
+        .CreatePlugin => {
+            let pdir = user_plugins_dir(rt.home, rt.core.cfg)
+            let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            (pdir.clone(), build_create_plugin_prompt(pdir, trimmed))
+        }
+        .ModifySelf => {
+            let rdir = resolve_repo_dir(rt.core.cfg, env_opt)
+            if rdir.is_empty() {
+                rt.core.panel.ai.status = .Error
+                rt.core.panel.ai.error = "Set repo_dir in config.toml or SPLATTER_REPO_DIR to modify Splatter."
+                return
+            }
+            (rdir.clone(), build_modify_self_prompt(rdir, trimmed))
+        }
+    }
+    let fd = agent_start(AgentLaunch {
+        cmd: rt.core.cfg.agent_cmd.clone()
+        model: rt.core.cfg.agent_model.clone()
+        cwd
+        prompt: full_prompt
+    })
+    if fd < 0i32 {
+        rt.core.panel.ai.status = .Error
+        rt.core.panel.ai.error = if fd == -2i32 {
+            "opencode CLI not found. Install opencode or set agent_cmd in config.toml."
+        } else {
+            "Failed to launch opencode."
+        }
+        return
+    }
+    rt.agent_fd = fd
+}
+
 pub fn dispatch_runtime_action(
     mut rt: SplatterRuntime,
     action: Action,
     now_ts: u64,
 ) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    if action is .RunAi { mode, prompt } {
+        start_ai_request(mut rt, mode, prompt)
+        return
+    }
     if action is .RunPluginAction { plugin_id, action_id, payload } {
         if rt.plugins.pending.is_some() { return }
         record_item_use(mut rt.core, "plugin:$plugin_id:$action_id", now_ts)
@@ -99,6 +159,9 @@ pub fn dispatch_runtime_action(
         rt.plugins.cancel()
         rt.plugins.session += 1
         rt.core.plugin_items = []
+        rt.plugin_dirs = if SplatterMacSys.worker_available() == 1 {
+            resolve_plugin_dirs(rt.home, rt.core.cfg, bundle_plugins_dir())
+        } else { rt.plugin_dirs.clone() }
         rt.plugins.discover(rt.plugin_dirs.view_of())
     }
     if action is .OpenSettings {
@@ -151,6 +214,38 @@ pub fn step_runtime_msg(
     }
     if msg is .HotkeyPressed && rt.core.settings.recording {
         rt.core.settings.recording = false
+        return
+    }
+    if msg is .ControlReady {
+        if ctl_take_request() is .Some(raw) {
+            match execute_control_json(mut rt, raw, now_ts) {
+                .Immediate(reply) => {
+                    let _ = ctl_reply(reply)
+                }
+                .Screenshot { path, target } => {
+                    rt.pending_ctl_screenshot = .Some(PendingScreenshot { path, target })
+                }
+            }
+        }
+        return
+    }
+    if msg is .AgentReady {
+        if agent_take_completion() is .Some(done) {
+            let trimmed = clean_agent_output(done.output)
+            if done.exit_code == 0i32 {
+                rt.core.panel.ai.status = .Done
+                rt.core.panel.ai.answer = if trimmed.is_empty() { "Done." } else { trimmed }
+                rt.core.panel.ai.error = ""
+                rt.core.panel.ai.selected_action = 0u64
+                if rt.core.panel.ai.mode is .CreatePlugin {
+                    dispatch_runtime_action(mut rt, .ReloadIndex, now_ts)
+                }
+            } else {
+                rt.core.panel.ai.status = .Error
+                rt.core.panel.ai.error = if trimmed.is_empty() { "opencode exited with code ${done.exit_code}" } else { trimmed }
+                rt.core.panel.ai.selected_action = 0u64
+            }
+        }
         return
     }
     if msg is .PluginReady {
@@ -211,7 +306,11 @@ pub fn step_runtime_msg(
         let _ = activate_self()
     }
     if query_updated || opening { rt.core.plugin_items = [] }
+    let was_ai_running = rt.core.panel.ai.active && rt.core.panel.ai.status is .Running
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
+    if was_ai_running && !rt.core.panel.ai.active {
+        agent_cancel()
+    }
     if query_updated || opening {
         if opening && was_visible { rebuild_results(mut rt.core, now_ts) }
         refresh_plugins_for_query(mut rt)
@@ -291,6 +390,12 @@ pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMs
     if state.reopen_fd >= 0i32 {
         sh.fd(state.reopen_fd, .SummonPanel)
     }
+    if state.ctl_fd >= 0i32 {
+        sh.fd(state.ctl_fd, .ControlReady)
+    }
+    if state.agent_fd >= 0i32 {
+        sh.fd(state.agent_fd, .AgentReady)
+    }
     if state.plugins.fd >= 0 { sh.fd(state.plugins.fd, .PluginReady) }
     if state.core.settings.open {
         sh.window_with(.Settings, "Splatter Settings", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
@@ -343,9 +448,12 @@ pub fn draw_window(id: WinId, state: SplatterRuntime, mut v: ui.View<PanelMsg>) 
     }
 }
 
-pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
+pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
+    rt.env_repo_dir = std.sys.Env.var("SPLATTER_REPO_DIR") ?? ""
+    rt.ctl_fd = ctl_open(default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK")))
+    defer ctl_close()
     let watcher = open_app_watcher(rt.core.app_roots.view_of())
 
     let runner = ui.app.Runner.open<WinId, PanelMsg>()
@@ -461,6 +569,14 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
                 runner.invalidate(.Launcher)
             }
         }
+        if std.mem.replace(mut rt.pending_ctl_screenshot, .None) is .Some(shot) {
+            let captured = false
+            let _ = runner.with_window(shot.target, { mut win =>
+                captured = ui.Window.screenshot(win, shot.path)
+            })
+            let err = if captured { "" } else { "screenshot failed (window not open)" }
+            let _ = ctl_reply(encode_control_response(captured, err, if captured { shot.path } else { "" }, rt))
+        }
         if rt.core.should_quit {
             runner.request_quit()
             break
@@ -476,6 +592,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { SplatterMacSys, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let home = std.sys.Env.var("HOME") ?? ""
         let args = std.os.args()
+        if args.len() >= 1u64 && (args[0] == "--ctl" || args[0] == "ctl") {
+            let rest = args.slice(1u64, args.len())
+            return run_ctl_cli(home, rest.view_of())
+        }
         if args.len() == 2u64 && args[0] == "--snapshot" {
             return write_snapshots(home, args[1])
         }

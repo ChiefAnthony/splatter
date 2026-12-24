@@ -1,0 +1,479 @@
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+enum {
+    AGENT_MAX_OUTPUT = 512 * 1024,
+    AGENT_DEADLINE_MS = 180 * 1000
+};
+
+typedef struct {
+    uint8_t *bytes;
+    size_t len;
+    int32_t exit_code;
+    uint64_t gen;
+} AgentReply;
+
+static dispatch_queue_t g_agent_queue = NULL;
+static int g_agent_ready[2] = {-1, -1};
+static pthread_mutex_t g_agent_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_agent_gen = 0;
+static pid_t g_agent_pid = -1;
+static AgentReply g_agent_received = {0};
+static int g_agent_has_received = 0;
+
+static int64_t agent_now_ms(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+}
+
+static char *agent_copy_str(const uint8_t *ptr, size_t len) {
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    if (len > 0 && ptr) memcpy(out, ptr, len);
+    out[len] = '\0';
+    return out;
+}
+
+static int agent_is_exec(const char *path) {
+    struct stat st;
+    if (!path || path[0] == '\0') return 0;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode)) return 0;
+    return access(path, X_OK) == 0;
+}
+
+static int agent_search_path(const char *name, char resolved[PATH_MAX]) {
+    const char *path_env = getenv("PATH");
+    if (!path_env || !name || name[0] == '\0') return -1;
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+        if (dir_len > 0 && dir_len + 1 + strlen(name) < PATH_MAX) {
+            memcpy(resolved, p, dir_len);
+            resolved[dir_len] = '/';
+            strcpy(resolved + dir_len + 1, name);
+            if (agent_is_exec(resolved)) return 0;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return -1;
+}
+
+static int agent_resolve_bin(const char *override_cmd, char resolved[PATH_MAX]) {
+    if (override_cmd && override_cmd[0] != '\0') {
+        if (strchr(override_cmd, '/')) {
+            if (strlen(override_cmd) < PATH_MAX && agent_is_exec(override_cmd)) {
+                strcpy(resolved, override_cmd);
+                return 0;
+            }
+            return -1;
+        }
+        return agent_search_path(override_cmd, resolved);
+    }
+
+    const char *env_cmd = getenv("SPLATTER_AGENT_CMD");
+    if (env_cmd && env_cmd[0] != '\0') {
+        if (strchr(env_cmd, '/')) {
+            if (strlen(env_cmd) < PATH_MAX && agent_is_exec(env_cmd)) {
+                strcpy(resolved, env_cmd);
+                return 0;
+            }
+        } else if (agent_search_path(env_cmd, resolved) == 0) {
+            return 0;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int n = snprintf(resolved, PATH_MAX, "%s/.opencode/bin/opencode", home);
+        if (n > 0 && n < PATH_MAX && agent_is_exec(resolved)) return 0;
+    }
+
+    const char *fallbacks[] = {
+        "/opt/homebrew/bin/opencode",
+        "/usr/local/bin/opencode",
+        NULL
+    };
+    for (int i = 0; fallbacks[i]; i++) {
+        if (agent_is_exec(fallbacks[i])) {
+            strcpy(resolved, fallbacks[i]);
+            return 0;
+        }
+    }
+    return agent_search_path("opencode", resolved);
+}
+
+static char **agent_build_env(void) {
+    size_t count = 0;
+    while (environ && environ[count]) count++;
+    char **envp = calloc(count + 2, sizeof(char *));
+    if (!envp) return NULL;
+
+    const char *home = getenv("HOME");
+    char extra_path[PATH_MAX * 2];
+    if (home && home[0] != '\0') {
+        snprintf(extra_path, sizeof(extra_path), "%s/.opencode/bin:%s/.blood/bin:/opt/homebrew/bin:/usr/local/bin", home, home);
+    } else {
+        snprintf(extra_path, sizeof(extra_path), "/opt/homebrew/bin:/usr/local/bin");
+    }
+
+    size_t out_i = 0;
+    int saw_path = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(environ[i], "PATH=", 5) == 0) {
+            saw_path = 1;
+            const char *old_path = environ[i] + 5;
+            size_t total = 5 + strlen(extra_path) + 1 + strlen(old_path) + 1;
+            char *joined = malloc(total);
+            if (joined) {
+                snprintf(joined, total, "PATH=%s:%s", extra_path, old_path);
+                envp[out_i++] = joined;
+            }
+        } else {
+            char *dup = strdup(environ[i]);
+            if (dup) envp[out_i++] = dup;
+        }
+    }
+    if (!saw_path) {
+        size_t total = 5 + strlen(extra_path) + strlen(":/usr/bin:/bin:/usr/sbin:/sbin") + 1;
+        char *joined = malloc(total);
+        if (joined) {
+            snprintf(joined, total, "PATH=%s:/usr/bin:/bin:/usr/sbin:/sbin", extra_path);
+            envp[out_i++] = joined;
+        }
+    }
+    envp[out_i] = NULL;
+    return envp;
+}
+
+static void agent_free_env(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0; envp[i]; i++) free(envp[i]);
+    free(envp);
+}
+
+static size_t agent_strip_ansi(uint8_t *buf, size_t len) {
+    size_t r = 0;
+    size_t w = 0;
+    while (r < len) {
+        if (buf[r] == 0x1B && r + 1 < len && buf[r + 1] == '[') {
+            r += 2;
+            while (r < len && !(buf[r] >= 0x40 && buf[r] <= 0x7E)) r++;
+            if (r < len) r++;
+        } else if (buf[r] == '\r') {
+            r++;
+        } else {
+            buf[w++] = buf[r++];
+        }
+    }
+    return w;
+}
+
+static void agent_kill_active_locked(void) {
+    if (g_agent_pid > 0) {
+        kill(-g_agent_pid, SIGTERM);
+    }
+}
+
+int32_t splatter_mac_agent_available(const uint8_t *cmd_ptr, size_t cmd_len) {
+    char *cmd = agent_copy_str(cmd_ptr, cmd_len);
+    char resolved[PATH_MAX];
+    int ok = agent_resolve_bin(cmd, resolved) == 0 ? 1 : 0;
+    free(cmd);
+    return ok;
+}
+
+int32_t splatter_mac_agent_cancel(void) {
+    pthread_mutex_lock(&g_agent_mutex);
+    g_agent_gen += 1;
+    agent_kill_active_locked();
+    pthread_mutex_unlock(&g_agent_mutex);
+    return 1;
+}
+
+int32_t splatter_mac_agent_start(
+    const uint8_t *cmd_ptr, size_t cmd_len,
+    const uint8_t *model_ptr, size_t model_len,
+    const uint8_t *cwd_ptr, size_t cwd_len,
+    const uint8_t *prompt_ptr, size_t prompt_len
+) {
+    if (!prompt_ptr || prompt_len == 0) return -1;
+
+    char *cmd = agent_copy_str(cmd_ptr, cmd_len);
+    char resolved[PATH_MAX];
+    if (agent_resolve_bin(cmd, resolved) != 0) {
+        free(cmd);
+        return -2;
+    }
+    free(cmd);
+
+    char *bin = strdup(resolved);
+    char *model = agent_copy_str(model_ptr, model_len);
+    char *cwd = agent_copy_str(cwd_ptr, cwd_len);
+    char *prompt = agent_copy_str(prompt_ptr, prompt_len);
+    if (!bin || !model || !cwd || !prompt) {
+        free(bin);
+        free(model);
+        free(cwd);
+        free(prompt);
+        return -1;
+    }
+
+    if (!g_agent_queue) {
+        if (pipe(g_agent_ready) != 0) {
+            free(bin);
+            free(model);
+            free(cwd);
+            free(prompt);
+            return -1;
+        }
+        (void)fcntl(g_agent_ready[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(g_agent_ready[1], F_SETFD, FD_CLOEXEC);
+        g_agent_queue = dispatch_queue_create("org.blood-lang.splatter.agent", DISPATCH_QUEUE_SERIAL);
+    }
+
+    pthread_mutex_lock(&g_agent_mutex);
+    g_agent_gen += 1;
+    uint64_t my_gen = g_agent_gen;
+    agent_kill_active_locked();
+    pthread_mutex_unlock(&g_agent_mutex);
+
+    dispatch_async(g_agent_queue, ^{
+        AgentReply reply = {0};
+        reply.gen = my_gen;
+        reply.exit_code = -1;
+
+        pthread_mutex_lock(&g_agent_mutex);
+        int cancelled_early = (g_agent_gen != my_gen);
+        pthread_mutex_unlock(&g_agent_mutex);
+        if (cancelled_early) goto cleanup;
+
+        int out_pipe[2];
+        if (pipe(out_pipe) != 0) goto finish;
+        (void)fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+
+        posix_spawn_file_actions_t io;
+        posix_spawnattr_t attr;
+        if (posix_spawn_file_actions_init(&io) != 0) {
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            goto finish;
+        }
+        if (posix_spawnattr_init(&attr) != 0) {
+            posix_spawn_file_actions_destroy(&io);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            goto finish;
+        }
+
+        // Put opencode in its own process group so cancel terminates its child tools cleanly.
+        short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP;
+        (void)posix_spawnattr_setflags(&attr, flags);
+        (void)posix_spawnattr_setpgroup(&attr, 0);
+        (void)posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
+        (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDERR_FILENO);
+
+        if (cwd[0] != '\0') {
+            struct stat st;
+            if (stat(cwd, &st) == 0 && S_ISDIR(st.st_mode)) {
+                (void)posix_spawn_file_actions_addchdir_np(&io, cwd);
+            }
+        }
+
+        char *argv[12];
+        int argc = 0;
+        argv[argc++] = bin;
+        argv[argc++] = "run";
+        argv[argc++] = "--auto";
+        argv[argc++] = "--format";
+        argv[argc++] = "default";
+        argv[argc++] = "--archived";
+        if (model[0] != '\0') {
+            argv[argc++] = "--model";
+            argv[argc++] = model;
+        }
+        argv[argc++] = prompt;
+        argv[argc] = NULL;
+
+        char **envp = agent_build_env();
+        pid_t pid = -1;
+        int spawn_rc = posix_spawn(&pid, bin, &io, &attr, argv, envp ? envp : environ);
+        agent_free_env(envp);
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&io);
+        close(out_pipe[1]);
+
+        if (spawn_rc != 0) {
+            close(out_pipe[0]);
+            const char *msg = "failed to launch opencode";
+            reply.len = strlen(msg);
+            reply.bytes = malloc(reply.len);
+            if (reply.bytes) memcpy(reply.bytes, msg, reply.len);
+            goto finish;
+        }
+
+        pthread_mutex_lock(&g_agent_mutex);
+        g_agent_pid = pid;
+        if (g_agent_gen != my_gen) {
+            kill(-pid, SIGTERM);
+        }
+        pthread_mutex_unlock(&g_agent_mutex);
+
+        size_t cap = 4096;
+        reply.bytes = malloc(cap);
+        int64_t end_ms = agent_now_ms() + AGENT_DEADLINE_MS;
+        int timed_out = 0;
+
+        for (;;) {
+            pthread_mutex_lock(&g_agent_mutex);
+            int stale = (g_agent_gen != my_gen);
+            pthread_mutex_unlock(&g_agent_mutex);
+            if (stale) {
+                kill(-pid, SIGKILL);
+                break;
+            }
+            int64_t left = end_ms - agent_now_ms();
+            if (left <= 0) {
+                timed_out = 1;
+                kill(-pid, SIGKILL);
+                break;
+            }
+            struct pollfd pfd = {out_pipe[0], POLLIN, 0};
+            int wait_ms = left > 250 ? 250 : (int)left;
+            int n = poll(&pfd, 1, wait_ms);
+            if (n < 0 && errno == EINTR) continue;
+            if (n > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                uint8_t chunk[4096];
+                ssize_t got = read(out_pipe[0], chunk, sizeof(chunk));
+                if (got > 0 && reply.bytes && reply.len < AGENT_MAX_OUTPUT) {
+                    size_t take = (size_t)got;
+                    if (reply.len + take > AGENT_MAX_OUTPUT) {
+                        take = AGENT_MAX_OUTPUT - reply.len;
+                    }
+                    if (reply.len + take > cap) {
+                        while (cap < reply.len + take) cap *= 2;
+                        if (cap > AGENT_MAX_OUTPUT) cap = AGENT_MAX_OUTPUT;
+                        uint8_t *grown = realloc(reply.bytes, cap);
+                        if (grown) reply.bytes = grown;
+                    }
+                    if (reply.bytes && reply.len + take <= cap) {
+                        memcpy(reply.bytes + reply.len, chunk, take);
+                        reply.len += take;
+                    }
+                } else if (got == 0) {
+                    break;
+                }
+            }
+        }
+        close(out_pipe[0]);
+
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+        pthread_mutex_lock(&g_agent_mutex);
+        if (g_agent_pid == pid) g_agent_pid = -1;
+        pthread_mutex_unlock(&g_agent_mutex);
+
+        if (timed_out) {
+            reply.exit_code = 124;
+            free(reply.bytes);
+            const char *msg = "opencode timed out after 180s";
+            reply.len = strlen(msg);
+            reply.bytes = malloc(reply.len);
+            if (reply.bytes) memcpy(reply.bytes, msg, reply.len);
+        } else if (WIFEXITED(status)) {
+            reply.exit_code = WEXITSTATUS(status);
+        } else {
+            reply.exit_code = -1;
+        }
+
+        if (reply.bytes && reply.len > 0) {
+            reply.len = agent_strip_ansi(reply.bytes, reply.len);
+        }
+
+    finish:
+        pthread_mutex_lock(&g_agent_mutex);
+        int still_current = (g_agent_gen == my_gen);
+        pthread_mutex_unlock(&g_agent_mutex);
+
+        if (still_current && g_agent_ready[1] >= 0) {
+            ssize_t wn;
+            do { wn = write(g_agent_ready[1], &reply, sizeof(reply)); } while (wn < 0 && errno == EINTR);
+            if (wn != sizeof(reply)) free(reply.bytes);
+        } else {
+            free(reply.bytes);
+        }
+
+    cleanup:
+        free(bin);
+        free(model);
+        free(cwd);
+        free(prompt);
+    });
+
+    return g_agent_ready[0];
+}
+
+int32_t splatter_mac_agent_poll(void) {
+    if (g_agent_has_received) return 1;
+    if (g_agent_ready[0] < 0) return 0;
+    for (;;) {
+        struct pollfd pfd = {g_agent_ready[0], POLLIN, 0};
+        if (poll(&pfd, 1, 0) <= 0) return 0;
+        AgentReply next = {0};
+        ssize_t n;
+        do { n = read(g_agent_ready[0], &next, sizeof(next)); } while (n < 0 && errno == EINTR);
+        if (n != sizeof(next)) {
+            free(next.bytes);
+            return 0;
+        }
+        pthread_mutex_lock(&g_agent_mutex);
+        int current = (next.gen == g_agent_gen);
+        pthread_mutex_unlock(&g_agent_mutex);
+        if (!current) {
+            free(next.bytes);
+            continue;
+        }
+        g_agent_received = next;
+        g_agent_has_received = 1;
+        return 1;
+    }
+}
+
+int32_t splatter_mac_agent_status(void) {
+    return g_agent_has_received ? g_agent_received.exit_code : -1;
+}
+
+int64_t splatter_mac_agent_size(void) {
+    return g_agent_has_received ? (int64_t)g_agent_received.len : 0;
+}
+
+int32_t splatter_mac_agent_take(uint8_t *dst, size_t len) {
+    int ok = g_agent_has_received && len == g_agent_received.len;
+    if (ok && len > 0 && g_agent_received.bytes) {
+        memcpy(dst, g_agent_received.bytes, len);
+    }
+    free(g_agent_received.bytes);
+    g_agent_received = (AgentReply){0};
+    g_agent_has_received = 0;
+    return ok;
+}

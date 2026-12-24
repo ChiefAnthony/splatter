@@ -221,6 +221,23 @@ pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
         set_panel_results(mut app.panel, move out)
         return
     }
+    if detect_ai_intent(app.panel.query) is .Some(intent) {
+        let out: Vec<RankedItem> = [RankedItem {
+            item: ai_command_item(intent)
+            score: std.i64.MAX / 4i64
+            match_positions: []
+            group: .Commands
+        }]
+        let cap = if app.cfg.max_results > 0u64 { app.cfg.max_results - 1u64 } else { 0u64 }
+        let limit = std.num.min<u64>(ranked.len(), cap)
+        for i in 0u64..limit {
+            if ranked.get_cloned(i) is .Some(entry) {
+                out.push(entry)
+            }
+        }
+        set_panel_results(mut app.panel, move out)
+        return
+    }
     set_panel_results(mut app.panel, move ranked)
 }
 
@@ -317,6 +334,7 @@ pub fn execute_core_action(
             on_plugin_action(plugin_id, action_id, payload)
             hide_core_panel(mut app.panel)
         }
+        .RunAi { .. } => ()
         .QuitApp => {
             if !app.kv_dir.is_empty() {
                 let _ = save_all_frecency_to_kv(app.kv_dir, app.frecency)

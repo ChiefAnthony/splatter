@@ -16,6 +16,7 @@ pub struct PanelState {
     pub menu_open: bool = false
     pub menu_index: u64 = 0
     pub cmd_held: bool = false
+    pub ai: AiState = AiState {}
 }
 
 pub enum PanelMsg {
@@ -33,6 +34,8 @@ pub enum PanelMsg {
     QuickToggleCompact
     ToggleFavoriteSelected
     HideSelected
+    QuickAskAi
+    AiActionPick(u64)
     HotkeyPressed
     Blur
     Dismiss
@@ -40,6 +43,8 @@ pub enum PanelMsg {
     SummonPanel
     PollAppWatcher
     PluginReady
+    AgentReady
+    ControlReady
 }
 
 priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
@@ -103,12 +108,69 @@ priv fn update_menu(mut state: PanelState, msg: PanelMsg) -> Option<Option<Actio
     }
 }
 
+/// While the inline AI view is open, navigation, Return and Escape belong to it.
+priv fn update_ai(mut state: PanelState, msg: PanelMsg) -> Option<Option<Action>> {
+    let items = ai_action_items(state.ai)
+    let n = items.len()
+    match msg {
+        .MoveUp => {
+            if n > 0 {
+                state.ai.selected_action = if state.ai.selected_action == 0 { n - 1 } else { state.ai.selected_action - 1 }
+            }
+            .Some(.None)
+        }
+        .MoveDown => {
+            if n > 0 {
+                state.ai.selected_action = if state.ai.selected_action + 1 >= n { 0 } else { state.ai.selected_action + 1 }
+            }
+            .Some(.None)
+        }
+        .ActivateSelected => {
+            let .Some(pick) = items.get_cloned(state.ai.selected_action) else {
+                state.ai = AiState {}
+                return .Some(.None)
+            }
+            if pick.action is .Noop {
+                state.ai = AiState {}
+                return .Some(.None)
+            }
+            if pick.action is .ReloadIndex {
+                state.ai = AiState {}
+            }
+            .Some(.Some(pick.action))
+        }
+        .AiActionPick(ix) => {
+            let .Some(pick) = items.get_cloned(ix) else { return .Some(.None) }
+            if pick.action is .Noop {
+                state.ai = AiState {}
+                return .Some(.None)
+            }
+            if pick.action is .ReloadIndex {
+                state.ai = AiState {}
+            }
+            .Some(.Some(pick.action))
+        }
+        .Dismiss => {
+            state.ai = AiState {}
+            .Some(.None)
+        }
+        .QueryChanged(_) | .SetQuery(_) => {
+            state.ai = AiState {}
+            .None
+        }
+        _ => .None,
+    }
+}
+
 pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action> {
     if state.menu_open {
         if update_menu(mut state, msg) is .Some(handled) { return handled }
     }
+    if state.ai.active {
+        if update_ai(mut state, msg) is .Some(handled) { return handled }
+    }
     let closes_menu = match msg {
-        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
+        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .AgentReady | .ControlReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
         _ => true,
     }
     if closes_menu { state.menu_open = false }
@@ -177,6 +239,24 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
                 .None
             }
         }
+        .QuickAskAi => {
+            if state.ai.active && state.ai.status is .Running {
+                return .None
+            }
+            if detect_ai_intent(state.query) is .Some(intent) {
+                return .Some(.RunAi { mode: ai_mode_name(intent.mode), prompt: intent.prompt })
+            }
+            let q = state.query.trim()
+            if !q.is_empty() {
+                .Some(.RunAi { mode: "ask", prompt: q })
+            } else {
+                state.query = "? "
+                state.field.set("? ")
+                state.selected = 0
+                .None
+            }
+        }
+        .AiActionPick(_) | .AgentReady | .ControlReady => .None
         .HotkeyPressed => {
             let now_visible = !state.visible
             state.visible = now_visible
@@ -232,6 +312,11 @@ priv const MENU_HEAD_H: f32 = 48.0
 priv const MENU_ROW_H: f32 = 38.0
 priv const MENU_PAD: f32 = 8.0
 priv const MENU_BOTTOM: f32 = 48.0
+priv const AI_PROMPT_H: f32 = 24.0
+priv const AI_LINE_H: f32 = 22.0
+priv const AI_ACTION_GAP: f32 = 10.0
+priv const AI_MAX_COLS: u64 = 74u64
+priv const AI_MAX_LINES: u64 = 9u64
 pub const MAX_ROWS: u64 = 9u64
 
 /// One entry in the ⌘K menu for the selected result.
@@ -252,15 +337,25 @@ pub fn action_verb(item: CommandItem) -> str {
         .CopyText { .. } => "copy"
         .OpenUrl { .. } => "search"
         .LaunchApp { .. } => "open"
+        .RunAi { mode, .. } => if mode == "create_plugin" { "create" } else if mode == "modify_self" { "modify" } else { "ask" }
         _ => "run"
     }
 }
 
 pub fn menu_items(state: PanelState) -> Vec<MenuItem> {
+    if state.ai.active { return [] }
     let .Some(ranked) = state.results.get_cloned(state.selected) else { return [] }
     let item = ranked.item
     let out: Vec<MenuItem> = [MenuItem { label: action_verb(item), hint: "↵", action: item.action.clone() }]
-    if item.source is .Plugin || item.id == "builtin:calc" { return out }
+    let q = state.query.trim()
+    if !q.is_empty() && !(item.action is .RunAi { .. }) {
+        out.push(MenuItem {
+            label: "ask opencode"
+            hint: "⇥"
+            action: .RunAi { mode: "ask", prompt: q }
+        })
+    }
+    if item.source is .Plugin || item.id == "builtin:calc" || item.action is .RunAi { .. } { return out }
     out.push(MenuItem {
         label: if ranked.is_favorite { "remove from favorites" } else { "add to favorites" }
         hint: "⌘P"
@@ -297,14 +392,42 @@ priv fn row_count(state: PanelState) -> u64 {
     std.num.min<u64>(state.results.len(), MAX_ROWS)
 }
 
+priv fn ai_body_lines(ai: AiState) -> Vec<str> {
+    match ai.status {
+        .Running => {
+            let msg = match ai.mode {
+                .CreatePlugin => "writing plugin files in ~/.config/splatter/plugins..."
+                .ModifySelf => "updating splatter via opencode..."
+                .Ask => "thinking with opencode..."
+            }
+            [msg]
+        }
+        .Done => {
+            let lines = wrap_ai_lines(ai.answer, AI_MAX_COLS, AI_MAX_LINES)
+            if lines.is_empty() { ["done"] } else { lines }
+        }
+        .Error => {
+            let lines = wrap_ai_lines(ai.error, AI_MAX_COLS, AI_MAX_LINES)
+            if lines.is_empty() { ["opencode request failed"] } else { lines }
+        }
+        .Idle => []
+    }
+}
+
 /// True when the panel is just the search bar.
 pub fn is_collapsed(state: PanelState) -> bool {
-    state.compact_mode && state.query.trim().is_empty() && state.results.is_empty()
+    !state.ai.active && state.compact_mode && state.query.trim().is_empty() && state.results.is_empty()
 }
 
 /// Height that fits every visible row, so the list never scrolls and the selection is always on screen.
 pub fn panel_height_for(state: PanelState) -> f32 {
     if is_collapsed(state) { return PANEL_COMPACT_HEIGHT }
+    if state.ai.active {
+        let lines = ai_body_lines(state.ai)
+        let actions = ai_action_items(state.ai)
+        let body = LABEL_H + AI_PROMPT_H + lines.len().to_f32() * AI_LINE_H + AI_ACTION_GAP + actions.len().to_f32() * ROW_H
+        return SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H
+    }
     let body: f32 = 0.0
     let n = row_count(state)
     for i in 0..n {
@@ -330,6 +453,7 @@ priv fn bind_panel_keys(mut v: ui.View<PanelMsg>) {
     v.key(.Up, plain, .MoveUp)
     v.key(.Down, plain, .MoveDown)
     v.key(.Enter, plain, .ActivateSelected)
+    v.key(.Tab, plain, .QuickAskAi)
     v.key(.Escape, plain, .Dismiss)
     v.key(.Char { ch: 'k' }, cmd, .ToggleMenu)
     v.key(.Char { ch: ',' }, cmd, .OpenSettings)
@@ -340,6 +464,17 @@ priv fn bind_panel_keys(mut v: ui.View<PanelMsg>) {
         v.key(.Char { ch: '1' + i.to_u32() }, cmd, .ActivateIndex(i))
     }
     v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, plain, .HotkeyPressed)
+}
+
+priv fn search_ai_hint_label(query: str) -> str {
+    match detect_ai_intent(query) {
+        .Some(intent) => match intent.mode {
+            .CreatePlugin => "create"
+            .ModifySelf => "modify"
+            .Ask => "ask ai"
+        }
+        .None => "ask ai"
+    }
 }
 
 priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
@@ -372,6 +507,37 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
             font: .Some(ui.Font.sized(21.0, FACE_KINKY))
             style: field_style
         }) { move ch => .QueryChanged(move ch) }
+        if !state.ai.active {
+            let ghost_ink: Option<ui.Color> = .Some(ui.Color.from_rgb(BLOOD_MUTED_HEX, 0.72))
+            let ghost_words = v.style(ui.Style { color: ghost_ink, font: ui.Font.sized(13.0, FACE_KINKY) })
+            let ghost_key = v.style(ui.Style { color: ghost_ink, font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.row("ai_hint", ui.Box {
+                w: .Hug
+                h: .Fixed { pt: 28.0 }
+                gap: 7.0
+                align: .Center
+                pad: ui.Insets.xy(8.0, 0.0)
+                style: v.style(ui.Style { radius: 4.0, hover_bg: ink(BLOOD_HOVER_HEX) })
+            }) { mut v =>
+                v.text("label", search_ai_hint_label(state.query), ghost_words)
+                v.row("keycap", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: 22.0 }
+                    align: .Center
+                    justify: .Center
+                    pad: ui.Insets.xy(6.0, 0.0)
+                    style: v.style(ui.Style {
+                        radius: 4.0
+                        bg: .Some(ui.Color.from_rgb(BLOOD_HOVER_HEX, 0.45))
+                        border_w: 1.0
+                        border: .Some(ui.Color.from_rgb(BLOOD_BORDER_HEX, 0.9))
+                    })
+                }) { mut v =>
+                    v.text("key", "⇥", ghost_key)
+                }
+            }
+            v.on_click(.QuickAskAi)
+        }
     }
 }
 
@@ -408,7 +574,7 @@ priv fn fit_width(text: str, size: f32) -> f32 {
 pub fn item_kind(item: CommandItem) -> str {
     match item.source {
         .App => "application"
-        .Builtin => "command"
+        .Builtin => if item.action is .RunAi { .. } { "opencode" } else { "command" }
         .Plugin => if item.action is .OpenUrl { .. } { "web search" } else { fit_text(item.subtitle, 30) }
     }
 }
@@ -500,6 +666,61 @@ priv fn draw_row(state: PanelState, ranked: RankedItem, i: u64, mut v: ui.View<P
     v.on_click(.ActivateIndex(i))
 }
 
+priv fn ai_section_label(ai: AiState) -> str {
+    match ai.status {
+        .Running => "OPENCODE · WORKING"
+        .Error => "OPENCODE · ERROR"
+        .Done => match ai.mode {
+            .CreatePlugin => "OPENCODE · PLUGIN READY"
+            .ModifySelf => "OPENCODE · UPDATED"
+            .Ask => "OPENCODE"
+        }
+        .Idle => "OPENCODE"
+    }
+}
+
+priv fn draw_ai_view(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
+    let prompt_style = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
+    let body_hex = if state.ai.status is .Error { BLOOD_MATCH_HEX } else { BLOOD_BONE_HEX }
+    let body_style = v.style(text_style(body_hex, 15.0, FACE_KINKY))
+    v.row("ai_section", ui.Box { h: .Fixed { pt: LABEL_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 4.0 } }) { mut v =>
+        v.text("label", ai_section_label(state.ai), label)
+    }
+    v.row("ai_prompt", ui.Box { h: .Fixed { pt: AI_PROMPT_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.text("prompt", fit_text(state.ai.prompt, AI_MAX_COLS), prompt_style)
+    }
+    let lines = ai_body_lines(state.ai)
+    for i in 0..lines.len() {
+        if lines.get_view(i) is .Some(line) {
+            v.row("ai_line_$i", ui.Box { h: .Fixed { pt: AI_LINE_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("text", line, body_style)
+            }
+        }
+    }
+    v.spacer("ai_gap", .Fill, .Fixed { pt: AI_ACTION_GAP })
+    let actions = ai_action_items(state.ai)
+    for i in 0..actions.len() {
+        let .Some(entry) = actions.get_cloned(i) else { continue }
+        let stamped = i == state.ai.selected_action
+        let base = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
+        let quiet = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }
+        let words = v.style(text_style(base, 16.0, if stamped { FACE_HEAVY } else { FACE_KINKY }))
+        let hint_style = v.style(text_style(quiet, 13.0, ui.FACE_REGULAR))
+        v.stack_ix(i, ui.Box {
+            h: .Fixed { pt: ROW_H }
+            style: v.style(ui.Style { radius: 4.0, hover_bg: if stamped { .None } else { ink(BLOOD_HOVER_HEX) } })
+        }) { mut v =>
+            if stamped { stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row) }
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.text("label", entry.label, words)
+                v.text("hint", entry.hint, hint_style)
+            }
+        }
+        v.on_click(.AiActionPick(i))
+    }
+}
+
 priv fn draw_results(state: PanelState, mut v: ui.View<PanelMsg>) {
     let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
     let quiet = v.style(text_style(BLOOD_MUTED_HEX, 16.0, FACE_KINKY))
@@ -508,6 +729,10 @@ priv fn draw_results(state: PanelState, mut v: ui.View<PanelMsg>) {
         h: .Fill
         pad: ui.Insets { left: LIST_PAD_X, right: LIST_PAD_X, bottom: LIST_PAD_BOTTOM }
     }) { mut v =>
+        if state.ai.active {
+            draw_ai_view(state, mut v)
+            return
+        }
         let n = row_count(state)
         if n == 0 {
             v.row("empty", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
@@ -560,7 +785,12 @@ priv fn draw_footer(state: PanelState, mut v: ui.View<PanelMsg>) {
     }) { mut v =>
         footer_button(mut v, "settings", "settings", "⌘ ,", false, .OpenSettings)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        if state.results.get_view(state.selected) is .Some(ranked) {
+        if state.ai.active {
+            let actions = ai_action_items(state.ai)
+            if actions.get_cloned(state.ai.selected_action) is .Some(entry) {
+                footer_button(mut v, "ai_run", entry.label, if entry.hint.is_empty() { "↵" } else { entry.hint }, false, .AiActionPick(state.ai.selected_action))
+            }
+        } else if state.results.get_view(state.selected) is .Some(ranked) {
             footer_button(mut v, "run", action_verb(ranked.item), "↵", false, .ActivateIndex(state.selected))
             footer_button(mut v, "actions", "actions", "⌘K", state.menu_open, .ToggleMenu)
         }
