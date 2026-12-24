@@ -40,23 +40,36 @@ For a scratch note, type `note buy milk` and pick the "Save note" row. Splatter 
 
 Cmd+K lists what you can do with the selected result. For an app you can open it, add it to favorites or remove it, or hide it from results. The app survives that last one.
 
-## Ask AI and plugin authoring
+## Ask AI
 
-Splatter can pass a query to [OpenCode](https://opencode.ai) from the search bar.
+Splatter can send a question to [OpenCode](https://opencode.ai). You have to install OpenCode separately. Splatter runs it with `--auto`, so it can edit files and run commands without asking you first. That includes plain questions.
 
-- Type `? <question>`, `ask <question>`, or `ai <question>`, or press `Tab` on any query to ask OpenCode inline.
-- Type `create plugin <description>`, `new plugin <description>`, or `plugin <description>` to have OpenCode
-  write a Psychoscript plugin into `~/.config/splatter/plugins/` and reload plugins automatically.
-- Type `modify splatter <request>` or `edit splatter <request>` to have OpenCode modify your local Splatter
-  checkout using `AGENTS.md` and `.agents/skills/splatter-dev/SKILL.md`.
+<p>
+<img src="docs/images/ask.png" width="49%" alt="Two panels. The top one shows the question &quot;why is the sky blue&quot;, a red heartbeat trace, and rows for going back to search and cancelling the request. The bottom one shows the answer and a row to copy it.">
+<img src="docs/images/models.png" width="49%" alt="The model list with DeepSeek V4.1 Flash selected, and an effort row reading low, high and max with high selected.">
+</p>
 
-Optional `~/.config/splatter/config.toml` keys:
+Press Tab on an empty search bar, or type `?`, to enter ask mode. A red ASK stamp appears next to the logo. Type a question and press Return. If you have already typed something, Tab sends it as a question straight away. `ask <question>` and `ai <question>` work too. Backspace on an empty field leaves ask mode.
+
+While OpenCode works, the panel draws a heartbeat trace. You can leave and the request keeps running. Esc goes back to search, and Esc again hides the panel. A small heartbeat stays in the search bar and turns into a DONE or FAILED stamp when the request ends. Press Tab or click it to open the answer. Return copies the answer.
+
+Cmd+. cancels the request. Splatter runs one request at a time and stops it after 10 minutes.
+
+In ask mode, the right end of the search bar names the model and effort in use. Click it or press Shift+Tab to change them. Type to filter the models. Up and Down choose a model, Left and Right set the effort, Return applies both and Esc goes back. The list holds whatever models OpenCode has available. Splatter saves your choice in the config.
+
+These are the keys in `~/.config/splatter/config.toml`.
 
 ```toml
-agent_cmd = ""      # optional path to opencode binary
-agent_model = ""    # optional provider/model override
-repo_dir = ""       # optional path to your Splatter checkout for self-modification
+agent_cmd = ""      # path to opencode, if Splatter cannot find it
+agent_model = ""    # provider/model#effort, empty for OpenCode's default
+repo_dir = ""       # your Splatter checkout, for "modify splatter"
 ```
+
+### Write a plugin or change Splatter
+
+Type `create plugin <description>` to have OpenCode write a plugin into `~/.config/splatter/plugins/`. Splatter loads it when OpenCode is done. `new plugin` and `plugin` do the same.
+
+Type `modify splatter <request>` or `edit splatter <request>` to have OpenCode edit your local checkout of Splatter.
 
 ## Compact mode
 
@@ -93,14 +106,16 @@ To build, sign and smoke-test `build/Splatter.app` without installing it, run `.
 | Option+Space | show or hide the panel |
 | Up / Down | move the selection |
 | Return | open the selected result, or copy it |
-| Tab | ask OpenCode AI inline (or start a `? ` prompt when empty) |
+| Tab | enter ask mode, send the typed text as a question, or reopen a request |
+| Shift+Tab | choose the model and effort, in ask mode |
+| Cmd+. | cancel the running request |
 | Cmd+1 to Cmd+9 | open that row |
 | Cmd+K | list actions for the selected result |
 | Cmd+P | add or remove a favorite |
 | Cmd+Delete | hide an app from results |
 | Cmd+Shift+C | toggle compact mode |
 | Cmd+, | open Settings |
-| Esc | close |
+| Esc | go back, or hide the panel |
 
 ## Plugins
 
@@ -134,16 +149,25 @@ Splatter ships with Quick Search, Scratch Notes, Dev IDs & Converters and Text T
 
 ## Agent control
 
-A running Splatter instance exposes an owner-only local Unix socket at `~/.local/share/splatter/control.sock`
-or `$SPLATTER_CTL_SOCK`. Agents and scripts can inspect state, drive queries, reload plugins, change config,
-and capture live PNG screenshots with `./scripts/splatter-ctl` or `Splatter --ctl`:
+A running Splatter listens on a Unix socket at `~/.local/share/splatter/control.sock`, or at the path in `$SPLATTER_CTL_SOCK`. Only your user account can open it. There is no network listener.
 
-```sh
-./scripts/splatter-ctl state
-./scripts/splatter-ctl query "128 * 64"
-./scripts/splatter-ctl screenshot /tmp/splatter.png
-./scripts/splatter-ctl reload
-```
+Scripts and coding agents drive Splatter through `./scripts/splatter-ctl`. Each command prints JSON.
+
+| Command | Does |
+| --- | --- |
+| `state` | prints the query, results and settings |
+| `show`, `hide` | shows or hides the panel |
+| `query "128 * 64"` | types a query |
+| `select 0` | selects a row |
+| `activate` | runs the selected row |
+| `ask "what is blood?"` | asks OpenCode |
+| `create-plugin "unix timestamp converter"` | has OpenCode write a plugin |
+| `cancel-ai` | stops the request |
+| `set-config compact_mode true` | changes a setting |
+| `reload` | reloads apps and plugins |
+| `screenshot /tmp/splatter.png` | saves a picture of the panel |
+
+[AGENTS.md](AGENTS.md) has the notes for coding agents working on this repo.
 
 ## Development
 

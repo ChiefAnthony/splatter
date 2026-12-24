@@ -19,7 +19,7 @@ extern char **environ;
 
 enum {
     AGENT_MAX_OUTPUT = 512 * 1024,
-    AGENT_DEADLINE_MS = 180 * 1000
+    AGENT_DEADLINE_MS = 600 * 1000
 };
 
 typedef struct {
@@ -290,7 +290,10 @@ int32_t splatter_mac_agent_start(
         (void)posix_spawnattr_setpgroup(&attr, 0);
         (void)posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
-        (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDERR_FILENO);
+        // opencode logs its tool calls to stderr. Keep them out of the answer, for use if it fails.
+        FILE *log = tmpfile();
+        if (log) (void)posix_spawn_file_actions_adddup2(&io, fileno(log), STDERR_FILENO);
+        else (void)posix_spawn_file_actions_addopen(&io, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 
         if (cwd[0] != '\0') {
             struct stat st;
@@ -324,6 +327,7 @@ int32_t splatter_mac_agent_start(
 
         if (spawn_rc != 0) {
             close(out_pipe[0]);
+            if (log) fclose(log);
             const char *msg = "failed to launch opencode";
             reply.len = strlen(msg);
             reply.bytes = malloc(reply.len);
@@ -396,7 +400,7 @@ int32_t splatter_mac_agent_start(
         if (timed_out) {
             reply.exit_code = 124;
             free(reply.bytes);
-            const char *msg = "opencode timed out after 180s";
+            const char *msg = "opencode timed out after 10 minutes";
             reply.len = strlen(msg);
             reply.bytes = malloc(reply.len);
             if (reply.bytes) memcpy(reply.bytes, msg, reply.len);
@@ -405,6 +409,19 @@ int32_t splatter_mac_agent_start(
         } else {
             reply.exit_code = -1;
         }
+        if (log && !timed_out && reply.exit_code != 0) {
+            uint8_t tail[8192];
+            if (fseek(log, -(long)sizeof(tail), SEEK_END) != 0) rewind(log);
+            size_t got = fread(tail, 1, sizeof(tail), log);
+            uint8_t *grown = realloc(reply.bytes, reply.len + got + 1);
+            if (grown) {
+                if (reply.len > 0) grown[reply.len++] = '\n';
+                memcpy(grown + reply.len, tail, got);
+                reply.bytes = grown;
+                reply.len += got;
+            }
+        }
+        if (log) fclose(log);
 
         if (reply.bytes && reply.len > 0) {
             reply.len = agent_strip_ansi(reply.bytes, reply.len);

@@ -689,8 +689,10 @@ priv fn draw_model_button(state: PanelState, mut v: ui.View<PanelMsg>) {
         pad: ui.Insets.xy(8.0, 0.0)
         style: v.style(ui.Style { radius: 4.0, hover_bg: ink(BLOOD_HOVER_HEX) })
     }) { mut v =>
-        v.text("label", model_label(state.catalog, state.agent_model), words)
-        v.text("key", "⇧⇥", keys)
+        // A long question gets the room instead.
+        let name = if state.field.value.len() > 24u64 { "model" } else { model_label(state.catalog, state.agent_model) }
+        v.text("label", name, words)
+        if !(state.ai.active && state.ai.status is .Running) { v.text("key", "⇧⇥", keys) }
     }
     v.on_click(.PickModel)
 }
