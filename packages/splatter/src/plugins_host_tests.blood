@@ -1,0 +1,122 @@
+namespace splatter
+
+priv fn host_fixture() -> PluginManifest {
+    PluginManifest { id: "demo", name: "Demo", description: "" }
+}
+
+test "plugin TypeScript query returns namespaced copy commands" {
+    provide { std.sys.Clock.Live } {
+        let state = plugin_host_state_new()
+        let code = """
+interface Item { id: string; title: string; action: { kind: string; text: string } }
+function make(q: string): Item {
+    return {id:'one', title:q, action:{kind:'copy', text:q}};
+}
+return [make(splatter_query)];
+"""
+        let result = plugin_eval_source(host_fixture(), code, true, "typed", "", mut state)
+        assert result is .Ok(items) && items.len() == 1
+        if result is .Ok(rows) {
+            assert rows[0].id == "demo:one"
+            assert rows[0].source == ItemSource.Plugin
+            assert rows[0].title == "typed"
+            assert rows[0].action == Action.CopyText { text: "typed" }
+        }
+    }
+}
+
+test "plugin clipboard requires explicit read permission" {
+    provide { std.sys.Clock.Live } {
+        let manifest = host_fixture()
+        let state = plugin_host_state_new()
+        let code = "const t=splatter_read_clipboard(); return [{id:'clip',title:t,action:{kind:'copy',text:t}}];"
+        let denied = plugin_eval_source(manifest, code, false, "", "secret", mut state)
+        assert denied is .Err(message) && message.contains("PermissionDenied")
+        manifest.caps.clipboard_read = true
+        let allowed = plugin_eval_source(manifest, code, false, "", "secret", mut state)
+        assert allowed is .Ok(items) && items.len() == 1
+        if allowed is .Ok(rows) {
+            assert rows[0].title == "secret"
+            assert rows[0].action == Action.CopyText { text: "secret" }
+        }
+    }
+}
+
+test "plugin storage gates both operations and persists only granted writes" {
+    provide { std.sys.Clock.Live } {
+        let state = plugin_host_state_new()
+        let manifest = host_fixture()
+        let write = "splatter_storage_set('k','saved'); return [];"
+        let read = "const v=splatter_storage_get('k'); return [{id:'k',title:v,action:{kind:'copy',text:v}}];"
+        for code in [write.clone(), read.clone()] {
+            let denied = plugin_eval_source(manifest, code, false, "", "", mut state)
+            assert denied is .Err(message) && message.contains("PermissionDenied")
+        }
+        assert !state.storage_dirty
+        assert state.storage.len() == 0
+        manifest.caps.storage = true
+        assert plugin_eval_source(manifest, write, false, "", "", mut state).is_ok()
+        assert state.storage_dirty
+        let result = plugin_eval_source(manifest, read, false, "", "", mut state)
+        assert result is .Ok(items) && items.len() == 1 && items[0].title == "saved"
+    }
+}
+
+test "plugin execution limits stop infinite loops" {
+    provide { std.sys.Clock.Live } {
+        let state = plugin_host_state_new()
+        assert plugin_eval_source(host_fixture(), "while (true) {}", false, "", "", mut state).is_err()
+    }
+}
+
+test "plugin URLs require permission and an HTTP scheme" {
+    provide { std.sys.Clock.Live } {
+        let state = plugin_host_state_new()
+        let manifest = host_fixture()
+        let code = """
+return [
+    {id:'file',title:'File',action:{kind:'open_url',url:'file:///etc/passwd'}},
+    {id:'js',title:'JS',action:{kind:'open_url',url:'javascript:alert(1)'}},
+    {id:'web',title:'Web',action:{kind:'open_url',url:'https://blood-lang.org'}}
+];
+"""
+        let denied = plugin_eval_source(manifest, code, false, "", "", mut state)
+        assert denied is .Ok(filtered) && filtered.is_empty()
+        manifest.caps.open_url = true
+        let allowed = plugin_eval_source(manifest, code, false, "", "", mut state)
+        assert allowed is .Ok(items) && items.len() == 1
+        if allowed is .Ok(rows) {
+            assert rows[0].action == Action.OpenUrl { url: "https://blood-lang.org" }
+        }
+    }
+}
+
+test "compiled plugin dispatches query and validates direct and array actions" {
+    provide { std.sys.Clock.Live } {
+        let manifest = host_fixture()
+        let state = plugin_host_state_new()
+        let code = """
+if (splatter_mode === 'query') {
+    return [{id:'demo:x',title:splatter_query,action:{kind:'run',actionId:'link',payload:'https://blood-lang.org'}}];
+}
+if (splatter_action_id === 'link') return {kind:'open_url',url:splatter_payload};
+return [null, {id:'bad',title:'Bad',action:{kind:'copy'}},
+    {id:'ok',title:'Ok',action:{kind:'copy',text:splatter_payload}}];
+"""
+        let built = ps.compile_script(ps.Script { name: "demo.js", code: move code }, false, .None)
+        assert built.is_ok()
+        if built is .Ok(program) {
+            let query = plugin_eval_compiled(manifest, program, "find", "", mut state)
+            assert query is .Ok(items) && items.len() == 1 && items[0].id == "demo:x"
+            if query is .Ok(rows) {
+                assert rows[0].action == Action.RunPluginAction { plugin_id: "demo", action_id: "link", payload: "https://blood-lang.org" }
+            }
+            let denied = plugin_eval_action(manifest, program, "link", "https://blood-lang.org", "", mut state)
+            assert denied == .Ok(Action.Noop)
+            manifest.caps.open_url = true
+            assert plugin_eval_action(manifest, program, "link", "file:///etc/passwd", "", mut state) == .Ok(Action.Noop)
+            assert plugin_eval_action(manifest, program, "link", "http://example.org", "", mut state) == .Ok(Action.OpenUrl { url: "http://example.org" })
+            assert plugin_eval_action(manifest, program, "other", "value", "", mut state) == .Ok(Action.CopyText { text: "value" })
+        }
+    }
+}
