@@ -784,6 +784,7 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
             })
             if applied {
                 let _ = harden_floating_panel()
+                let _ = clip_panel_corners(rt.core.panel.corner_radius)
                 rt.ignore_policy_blur = true
                 let activated = activate_self()
                 rt.reopen_fd = install_reopen_pipe()
@@ -832,6 +833,8 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
                 let _ = runner.with_window(.Launcher, { mut win =>
                     let _ = ui.Window.set_glass(mut win, glass_knobs_for(rt.core.cfg))
                 })
+                let _ = harden_floating_panel()
+                let _ = clip_panel_corners(rt.core.panel.corner_radius)
                 rt.needs_glass_sync = false
             }
             if rt.needs_recenter && rt.core.panel.visible {

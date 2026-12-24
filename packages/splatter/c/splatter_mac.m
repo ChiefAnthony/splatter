@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -487,6 +488,34 @@ int32_t splatter_mac_centered_origin(double w, double h, double *out_xy, size_t 
     }
 }
 
+static void splatter_trim_panel_backing(NSWindow *win) {
+    if (!win || !win.contentView) return;
+    for (NSView *sub in win.contentView.subviews) {
+        if ([sub isKindOfClass:[NSVisualEffectView class]]) continue;
+        id layer = (id)sub.layer;
+        if (layer && [NSStringFromClass([layer class]) containsString:@"Metal"]) continue;
+        sub.hidden = YES;
+    }
+}
+
+int32_t splatter_mac_clip_panel_corners(double radius) {
+    @autoreleasepool {
+        if (!NSApp) return -1;
+        for (NSWindow *win in [NSApp windows]) {
+            if (![win isKindOfClass:[NSPanel class]] || !win.contentView) continue;
+            NSView *root = win.contentView;
+            CGFloat r = (isfinite(radius) && radius > 0.0) ? (CGFloat)radius : 0.0;
+            root.wantsLayer = YES;
+            root.layer.cornerRadius = r;
+            root.layer.cornerCurve = kCACornerCurveContinuous;
+            root.layer.masksToBounds = r > 0.0;
+            splatter_trim_panel_backing(win);
+            [win invalidateShadow];
+        }
+        return 0;
+    }
+}
+
 int32_t splatter_mac_harden_floating_panel(void) {
     @autoreleasepool {
         if (!NSApp) {
@@ -511,6 +540,7 @@ int32_t splatter_mac_harden_floating_panel(void) {
                 panel.level = NSPopUpMenuWindowLevel;
                 panel.collectionBehavior = behavior;
                 [panel setAccessibilitySubrole:NSAccessibilitySystemFloatingWindowSubrole];
+                splatter_trim_panel_backing(panel);
             }
         }
         return 0;
