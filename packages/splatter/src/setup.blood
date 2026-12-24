@@ -33,6 +33,7 @@ pub enum SetupMsg {
     BadKey
     Valve(u64)
     Hit
+    Free
 }
 
 @derive(Copy)
@@ -103,6 +104,12 @@ pub struct SetupState {
     pub muted: bool = false
     pub note: str = ""
     pub warn: bool = false
+    /// Whether macOS itself has the picked shortcut switched on.
+    pub taken: bool = false
+    pub checked: u64 = 0u64
+    /// The warning is about a macOS shortcut that System Settings can switch off.
+    pub jam: bool = false
+    priv sent: bool = false
     pub now: u64 = 0u64
     pub opened: u64 = 0u64
     pub landed: bool = false
@@ -137,6 +144,7 @@ pub struct SetupEffects {
     pub hotkey: bool = false
     pub login: bool = false
     pub clipboard: bool = false
+    pub settings: bool = false
     pub launch: bool = false
     pub close: bool = false
 }
@@ -236,18 +244,47 @@ priv fn SetupState.enter(mut s: SetupState, step: SetupStep) {
 
 /// What the picked shortcut runs into, if anything.
 priv fn SetupState.praise(mut s: SetupState) {
-    let spec = format_hotkey_spec(s.hotkey)
-    s.warn = spec == "cmd+space" || spec == "ctrl+space"
-    s.note = match spec {
-        "cmd+space" => "Spotlight has this one. Turn its shortcut off in System Settings, Keyboard."
-        "ctrl+space" => "macOS can use this to switch keyboard languages."
-        _ => "Good pick. Press other keys to change it."
+    s.jam = s.taken
+    s.warn = s.taken
+    s.note = if !s.taken {
+        "Good pick. Press other keys to change it."
+    } else if is_spotlight(s.hotkey) {
+        if s.sent { "Untick Show Spotlight search and it's yours." } else { "Spotlight already uses this one." }
+    } else if s.sent {
+        // Only Spotlight's page can be opened directly; the rest start from the full list.
+        if switches_keyboards(s.hotkey) { "Pick Input Sources, then untick it." } else { "Find it in the list and untick it." }
+    } else {
+        "macOS already uses this one."
     }
+}
+
+/// macOS steps through keyboard languages with these.
+priv fn switches_keyboards(hk: HotkeySpec) -> bool {
+    hk.key_code == HotkeySpec {}.key_code && hk.control && !hk.command && !hk.shift
+}
+
+pub fn is_spotlight(hk: HotkeySpec) -> bool { format_hotkey_spec(hk) == "cmd+space" }
+
+/// Takes the latest answer from macOS. True once a shortcut the user went to free is theirs.
+pub fn set_taken(mut s: SetupState, taken: bool) -> bool {
+    if taken == s.taken { return false }
+    s.taken = taken
+    let busy = mod_count(s.held) > 0u64 || (s.warn && !s.jam)
+    if !(s.step is .Bind) || busy { return false }
+    let freed = s.jam && s.sent && !taken
+    s.praise()
+    if freed {
+        s.sent = false
+        s.note = "${bind_name(s.hotkey)} is yours."
+        s.strike(false)
+    }
+    freed
 }
 
 priv fn SetupState.nope(mut s: SetupState, note: str) {
     s.sound("nope", 0.8)
     s.nope_at = s.now
+    s.jam = false
     s.held = ui.Mods {}
     s.warn = true
     if !note.is_empty() { s.note = note.clone() }
@@ -433,6 +470,14 @@ pub fn update_setup(mut s: SetupState, msg: SetupMsg, dt: f32) -> SetupEffects {
         .Tick => s.tick(dt, mut fx)
         .Close => fx.close = true
         .Mute => s.muted = !s.muted
+        .Free => {
+            if s.step is .Bind && s.jam {
+                s.sent = true
+                fx.settings = true
+                s.sound("tick", 0.5, 0.8, 200.0)
+                s.praise()
+            }
+        }
         .Hover(id) => {
             if s.hover != id { s.sound("tick", 0.25, 1.1, if id == 1u64 { 660.0 } else { 390.0 }) }
             s.hover = id
@@ -474,12 +519,13 @@ pub fn update_setup(mut s: SetupState, msg: SetupMsg, dt: f32) -> SetupEffects {
             if n < was { s.sound("keyup", 0.4, 0.9 + n.to_f32() * 0.1) }
             s.held = mods
             if s.step is .Bind {
-                if n == 0u64 { s.praise() } else { s.note = "Now add a key."; s.warn = false }
+                if n == 0u64 { s.praise() } else { s.note = "Now add a key."; s.warn = false; s.jam = false }
             }
         }
         .Record(hk) => {
             if s.step is .Bind {
                 fx.hotkey = hk != s.hotkey
+                if fx.hotkey { s.sent = false }
                 s.hotkey = hk
                 s.strike(false)
                 s.praise()
@@ -657,6 +703,21 @@ priv fn draw_key_pad(s: SetupState, mut v: ui.View<PanelMsg>, y: f32) {
     }
 }
 
+/// The warning, with the way out of it right beside it.
+priv fn draw_jam(s: SetupState, mut v: ui.View<PanelMsg>) {
+    v.row("jam", ui.Box { w: .Fill, h: .Fixed { pt: 362.0 }, gap: 16.0, align: .End, justify: .Center }) { mut v =>
+        v.row("note", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+            v.text("text", s.note, v.style(face(BLOOD_MATCH_HEX, 15.0, FACE_KINKY)))
+        }
+        v.row("fix", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+            stamped(mut v, "open", "Open setting", 132.0, 34.0, .Some(s.art.tag))
+        }
+        v.on_click(.Setup(.Free))
+        v.describe(0u8, "Open this shortcut in System Settings")
+        hoverable(mut v, 4u64)
+    }
+}
+
 priv fn draw_preset(mut v: ui.View<PanelMsg>, hk: HotkeySpec, on: bool, brush: ui.ImageId) {
     let words = cap_words(hk)
     let last = words.len() - 1u64
@@ -796,7 +857,11 @@ pub fn draw_setup(s: SetupState, mut v: ui.View<PanelMsg>) {
             .Bind => {
                 heading(mut v, "Pick your bind", "Hold the keys you want to open Splatter with.")
                 draw_key_pad(s, mut v, 140.0)
-                centered(mut v, "note", 326.0, s.note, face(if s.warn { BLOOD_MATCH_HEX } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY))
+                if s.jam {
+                    draw_jam(s, mut v)
+                } else {
+                    centered(mut v, "note", 326.0, s.note, face(if s.warn { BLOOD_MATCH_HEX } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY))
+                }
                 draw_presets(s, mut v)
             }
             .Access => {

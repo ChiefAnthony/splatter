@@ -379,6 +379,7 @@ pub fn execute_control_json(
             match req.query {
                 "next" => step_setup_msg(mut rt, .Next, now_ts)
                 "back" => step_setup_msg(mut rt, .Back, now_ts)
+                "free" => step_setup_msg(mut rt, .Free, now_ts)
                 "close" => step_setup_msg(mut rt, .Close, now_ts)
                 _ => start_setup(mut rt)
             }

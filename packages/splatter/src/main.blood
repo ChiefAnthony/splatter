@@ -473,12 +473,23 @@ pub fn step_setup_msg(mut rt: SplatterRuntime, msg: SetupMsg, now_ts: u64) needs
     if !rt.setup.open { return }
     let dt = std.f32.min(0.05, secs(rt.now_ns - rt.setup.now))
     if msg is .Tick { rt.setup.now = rt.now_ns }
+    if msg is .Record(hk) {
+        if hk != rt.setup.hotkey { rt.setup.taken = system_hotkey_on(hk) }
+    } else if rt.now_ns - rt.setup.checked >= 400_000_000u64 {
+        rt.setup.checked = rt.now_ns
+        if set_taken(mut rt.setup, system_hotkey_on(rt.setup.hotkey)) {
+            // Claim the key now that it is free, and come back in front of System Settings.
+            rt.needs_hotkey_sync = true
+            rt.needs_settings_focus = true
+        }
+    }
     let fx = update_setup(mut rt.setup, msg, dt)
     if fx.hotkey {
         rt.core.cfg.hotkey = rt.setup.hotkey
         rt.needs_hotkey_sync = true
     }
     if fx.clipboard { rt.core.cfg.plugin_clipboard = rt.setup.on[1u64] }
+    if fx.settings { let _ = open_shortcut_settings(is_spotlight(rt.setup.hotkey)) }
     if fx.login && !login_set(rt.setup.on[0u64]) { refuse_login(mut rt.setup) }
     for cue in rt.setup.sounds { sound_play(cue) }
     rt.setup.sounds = []

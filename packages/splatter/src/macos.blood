@@ -35,6 +35,8 @@ extern service SplatterMacSys {
     fn sound_play(name: [u8], volume: f64, rate: f64, pan: f64) -> i32 = "splatter_mac_sound_play"
     fn sound_close() -> i32 = "splatter_mac_sound_close"
     fn login_enabled() -> i32 = "splatter_mac_login_enabled"
+    fn system_hotkey_on(key_code: i32, mods: i32) -> i32 = "splatter_mac_system_hotkey_on"
+    fn open_shortcut_settings(spotlight: i32) -> i32 = "splatter_mac_open_shortcut_settings"
     fn login_set(on: i32) -> i32 = "splatter_mac_login_set"
     fn agent_available(cmd: [u8]) -> i32 = "splatter_mac_agent_available"
     fn agent_start(cmd: [u8], model: [u8], cwd: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start"
@@ -66,6 +68,20 @@ pub fn sound_play(cue: SoundCue) needs { SplatterMacSys } {
 
 pub fn sound_close() needs { SplatterMacSys } {
     let _ = SplatterMacSys.sound_close()
+}
+
+/// Whether macOS has this shortcut switched on for itself.
+pub fn system_hotkey_on(hk: HotkeySpec) -> bool needs { SplatterMacSys } {
+    let mods: i32 = 0i32
+    if hk.command { mods += 256i32 }
+    if hk.shift { mods += 512i32 }
+    if hk.option { mods += 2048i32 }
+    if hk.control { mods += 4096i32 }
+    SplatterMacSys.system_hotkey_on(hk.key_code.to_i32(), mods) == 1i32
+}
+
+pub fn open_shortcut_settings(spotlight: bool) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.open_shortcut_settings(if spotlight { 1i32 } else { 0i32 }) == 0i32
 }
 
 pub fn login_enabled() -> bool needs { SplatterMacSys } {

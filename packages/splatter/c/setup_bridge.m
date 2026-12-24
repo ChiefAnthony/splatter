@@ -1,4 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <Foundation/Foundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <math.h>
@@ -97,6 +99,34 @@ int32_t splatter_mac_sound_close(void) {
         }
     });
     return 0;
+}
+
+/// Whether macOS itself has this shortcut switched on. `mods` uses Carbon's modifier bits.
+int32_t splatter_mac_system_hotkey_on(int32_t key_code, int32_t mods) {
+    CFArrayRef keys = NULL;
+    if (CopySymbolicHotKeys(&keys) != noErr || !keys) {
+        return 0;
+    }
+    int32_t on = 0;
+    for (NSDictionary *key in (NSArray *)keys) {
+        if ([key[(NSString *)kHISymbolicHotKeyEnabled] boolValue] &&
+            [key[(NSString *)kHISymbolicHotKeyCode] intValue] == key_code &&
+            [key[(NSString *)kHISymbolicHotKeyModifiers] intValue] == mods) {
+            on = 1;
+            break;
+        }
+    }
+    CFRelease(keys);
+    return on;
+}
+
+/// Opens the keyboard shortcuts in System Settings, on Spotlight's own page when asked.
+int32_t splatter_mac_open_shortcut_settings(int32_t spotlight) {
+    @autoreleasepool {
+        NSString *page = spotlight ? @"Spotlight" : @"Shortcuts";
+        NSString *link = [@"x-apple.systempreferences:com.apple.Keyboard-Settings.extension?" stringByAppendingString:page];
+        return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:link]] ? 0 : -1;
+    }
 }
 
 int32_t splatter_mac_login_enabled(void) {

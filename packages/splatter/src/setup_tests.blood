@@ -58,11 +58,40 @@ test "recording a shortcut reports it once and warns about Spotlight" {
     let s = opened()
     advance(mut s, 1u64)
     let spotlight = HotkeySpec { option: false, command: true }
+    s.taken = true
     assert update_setup(mut s, .Record(spotlight), 0.0).hotkey
-    assert s.hotkey == spotlight && s.warn
+    assert s.hotkey == spotlight && s.warn && s.jam
     assert !update_setup(mut s, .Record(spotlight), 0.0).hotkey
     refuse_hotkey(mut s, spotlight, HotkeySpec {})
-    assert s.hotkey == HotkeySpec {} && s.warn
+    assert s.hotkey == HotkeySpec {} && s.warn && !s.jam
+    assert !set_taken(mut s, false)
+    assert s.warn
+}
+
+test "a shortcut macOS holds can be freed from setup" {
+    let s = opened()
+    let w = ui.Scene.open<PanelMsg>(256u64, SETUP_WIDTH, SETUP_HEIGHT)
+    advance(mut s, 1u64)
+    assert !update_setup(mut s, .Free, 0.0).settings
+    let spotlight = HotkeySpec { option: false, command: true }
+    s.taken = true
+    let _ = update_setup(mut s, .Record(spotlight), 0.0)
+    let asked = s.note.clone()
+    click(mut w, mut s, 510.0, 340.0)
+    assert s.note != asked && s.jam
+    assert update_setup(mut s, .Free, 0.0).settings
+    assert !set_taken(mut s, true)
+    assert set_taken(mut s, false)
+    assert !s.warn && !s.jam && s.hotkey == spotlight
+}
+
+test "a shortcut that frees itself clears the warning quietly" {
+    let s = opened()
+    advance(mut s, 1u64)
+    assert !set_taken(mut s, true)
+    assert s.jam
+    assert !set_taken(mut s, false)
+    assert !s.warn && !s.jam
 }
 
 test "a bare letter is refused and the shortcut stays" {
