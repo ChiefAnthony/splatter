@@ -1,0 +1,89 @@
+namespace splatter
+
+test "default config binds option+space hotkey" {
+    let cfg = SplatterConfig {}
+    assert cfg.hotkey.key_code == 49u32
+    assert cfg.hotkey.option == true
+    assert cfg.hotkey.command == false
+    assert cfg.hotkey.shift == false
+    assert cfg.hotkey.control == false
+    let mods = hotkey_mods(cfg.hotkey)
+    assert mods.opt && !mods.cmd && !mods.shift && !mods.ctrl
+}
+
+test "liquid glass material and toggle lifecycle" {
+    let cfg = SplatterConfig {}
+    assert cfg.liquid_glass == true
+    let knobs = glass_knobs_for(cfg)
+    assert knobs.tint_rgb == 0x3A0D16u32
+    assert knobs.glass_opacity == cfg.glass_opacity
+    assert knobs.frost_opacity == cfg.frost_opacity
+    assert knobs.tint_alpha == cfg.glass_tint_alpha
+    assert knobs.corner_radius == cfg.corner_radius
+    assert knobs.style is .Regular
+    assert knobs.appearance is .Dark
+    let next = toggle_liquid_glass(mut cfg)
+    assert !next && !cfg.liquid_glass
+    let disabled = glass_knobs_for(cfg)
+    let off = ui.GlassKnobs.off()
+    assert disabled.glass_opacity == off.glass_opacity
+    assert disabled.frost_opacity == off.frost_opacity
+    assert disabled.tint_alpha == off.tint_alpha
+    assert disabled.tint_rgb == off.tint_rgb
+    assert disabled.corner_radius == off.corner_radius
+}
+
+test "toml config and custom hotkey round-trip" {
+    let .Some(hk) = parse_hotkey_spec("cmd+shift+space") else { assert false; return }
+    assert hk.key_code == 49u32
+    assert hk.command
+    assert hk.shift
+    assert !hk.option
+    assert !hk.control
+    let cfg = SplatterConfig { liquid_glass: false, hotkey: hk }
+    let round_tripped = parse_config_toml(encode_config_toml(cfg))
+    assert round_tripped == cfg
+    assert !round_tripped.liquid_glass
+    assert round_tripped.hotkey == hk
+}
+
+test "core builtins expose expected titles actions and glass subtitles" {
+    for glass_on in [true, false] {
+        let items = core_builtins(glass_on)
+        let saw_toggle = false
+        let saw_reload = false
+        let saw_config = false
+        let saw_quit = false
+        let expected_subtitle = if glass_on { "Currently On" } else { "Currently Off" }
+        for item in items {
+            if item.title == "Toggle Liquid Glass" {
+                assert item.action is .ToggleGlass
+                assert item.subtitle.contains(expected_subtitle)
+                saw_toggle = true
+            }
+            if item.title == "Reload Applications" {
+                assert item.action is .ReloadIndex
+                saw_reload = true
+            }
+            if item.title == "Open Splatter Config" {
+                assert item.action is .OpenConfigDir
+                saw_config = true
+            }
+            if item.title == "Quit Splatter" {
+                assert item.action is .QuitApp
+                saw_quit = true
+            }
+        }
+        assert saw_toggle
+        assert saw_reload
+        assert saw_config
+        assert saw_quit
+    }
+}
+
+test "inline math evaluates arithmetic expression" {
+    let .Some(item) = eval_inline_math("(512 + 512) * 4") else { assert false; return }
+    assert item.title == "4096"
+    let expected: Action = .CopyText { text: "4096" }
+    assert item.action == expected
+}
