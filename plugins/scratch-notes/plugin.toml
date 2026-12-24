@@ -1,0 +1,9 @@
+id = "scratch-notes"
+name = "Scratch Notes"
+description = "Persistent quick notes stored in plugin storage"
+entry = "index.ts"
+keyword = "note"
+timeout_ms = 80
+
+[caps]
+storage = true
