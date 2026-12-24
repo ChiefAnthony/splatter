@@ -1,0 +1,71 @@
+namespace splatter
+
+@derive(Eq, Show)
+pub struct TextSegment {
+    pub text: str
+    pub matched: bool
+}
+
+priv struct Candidate {
+    index: u64
+    score: i64
+    positions: Vec<u64>
+}
+
+pub fn rank_catalog(query: str, items: [CommandItem], frecency_lookup: (str) -> i64, limit: u64) -> Vec<RankedItem> {
+    if limit == 0 { return [] }
+    let q = query.trim()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let best: Vec<Candidate> = []
+    for i in 0..items.len {
+        let score: i64 = 0
+        let positions: Vec<u64> = []
+        if !q.is_empty() {
+            let title = matcher.match_indices(q, items[i].title)
+            let keywords = matcher.score_only(q, items[i].keywords)
+            let subtitle = matcher.score_only(q, items[i].subtitle)
+            if title is .Some(hit) {
+                score = hit.score * 2 + 1000
+                positions = hit.positions.clone()
+            } else if keywords.is_none() && subtitle.is_none() {
+                continue
+            }
+            score += (keywords ?? 0) + (subtitle ?? 0)
+        }
+        score = score.saturating_add(frecency_lookup(items[i].id))
+        best.insert_top_k(Candidate { index: i, score, positions: move positions }, limit) { a, b =>
+            if a.score != b.score { a.score > b.score }
+            else if items[a.index].title != items[b.index].title { items[a.index].title < items[b.index].title }
+            else { items[a.index].id < items[b.index].id }
+        }
+    }
+    let results: Vec<RankedItem> = []
+    for entry in best {
+        results.push(RankedItem {
+            item: items[entry.index].clone(), score: entry.score, match_positions: entry.positions.clone()
+        })
+    }
+    results
+}
+
+pub fn split_highlighted_segments(title: str, positions: [u64]) -> Vec<TextSegment> {
+    if title.is_empty() { return [] }
+    if positions.len == 0 { return [TextSegment { text: title.clone(), matched: false }] }
+    let marked: Vec<u8> = []
+    marked.resize_u8(title.len(), 0)
+    for offset in positions {
+        if offset < title.len() { marked[title.floor_char_boundary(offset)] = 1 }
+    }
+    let segments: Vec<TextSegment> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < title.len() {
+        if marked[i] != marked[start] {
+            segments.push(TextSegment { text: title[start..i].clone(), matched: marked[start] == 1 })
+            start = i
+        }
+        i += std.text.decode_char(title, i).len
+    }
+    segments.push(TextSegment { text: title[start..title.len()].clone(), matched: marked[start] == 1 })
+    segments
+}

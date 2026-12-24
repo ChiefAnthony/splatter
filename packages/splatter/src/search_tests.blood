@@ -1,0 +1,101 @@
+namespace splatter
+
+test "blank search orders by frecency then title and id before limiting" {
+    let items = [
+        builtin("b", "Alpha", "", "", .Noop),
+        builtin("c", "Beta", "", "", .Noop),
+        builtin("a", "Alpha", "", "", .Noop),
+        builtin("d", "Zulu", "", "", .Noop)
+    ]
+    let hits = rank_catalog("  ", items, { id => if id == "d" { 5 } else { 0 } }, 3)
+    assert hits.len() == 3
+    assert hits[0].item.id == "d" && hits[0].score == 5
+    assert hits[1].item.id == "a"
+    assert hits[2].item.id == "b"
+    assert hits[0].match_positions.is_empty()
+    assert rank_catalog("a", items, { id => 0 }, 0).is_empty()
+}
+
+test "title matches lead metadata hits and retain highlight offsets" {
+    let items = [
+        builtin("k", "Browser", "", "safari", .Noop),
+        builtin("s", "Web", "Safari", "", .Noop),
+        builtin("t", "Safari", "", "", .Noop),
+        builtin("x", "Other", "", "", .Noop)
+    ]
+    let hits = rank_catalog(" safari ", items, { id => if id == "s" { 100 } else { 0 } }, 9)
+    assert hits.len() == 3
+    assert hits[0].item.id == "t"
+    assert hits[0].match_positions == [0, 1, 2, 3, 4, 5]
+    assert hits[1].item.id == "s" && hits[2].item.id == "k"
+    assert hits[1].match_positions.is_empty()
+}
+
+test "highlight groups runs and tolerates repeated unordered and invalid offsets" {
+    let parts = split_highlighted_segments("Safari", [4, 1, 0, 1, 6, std.u64.MAX])
+    assert parts == [
+        TextSegment { text: "Sa", matched: true },
+        TextSegment { text: "fa", matched: false },
+        TextSegment { text: "r", matched: true },
+        TextSegment { text: "i", matched: false }
+    ]
+    assert split_highlighted_segments("", [0]).is_empty()
+    assert split_highlighted_segments("Safari", []) == [TextSegment { text: "Safari", matched: false }]
+}
+
+test "fuzzy positions are byte offsets and highlights preserve Unicode scalars" {
+    let m = fuzzy.Matcher.new(.Smart)
+    let hit = m.match_indices("b", "Über")
+    assert hit.is_some()
+    if hit is .Some(found) {
+        assert found.positions == [2]
+        assert split_highlighted_segments("Über", found.positions) == [
+            TextSegment { text: "Ü", matched: false },
+            TextSegment { text: "b", matched: true },
+            TextSegment { text: "er", matched: false }
+        ]
+    }
+    assert split_highlighted_segments("Café", [4, 3]) == [
+        TextSegment { text: "Caf", matched: false },
+        TextSegment { text: "é", matched: true }
+    ]
+}
+
+test "core actions reflect the current glass setting" {
+    for on in [true, false] {
+        let items = core_builtins(on)
+        assert items.len() == 4
+        for item in items { assert item.source == .Builtin }
+        assert items[0].action == .ToggleGlass
+        assert items[1].action == .ReloadIndex
+        assert items[2].action == .OpenConfigDir
+        assert items[3].action == .QuitApp
+        if on { assert items[0].subtitle == "Currently On — switch to Opaque Blood" }
+        else { assert items[0].subtitle == "Currently Off — switch to Liquid Glass" }
+    }
+}
+
+priv fn expect_math(query: str, expected: str) {
+    let result = eval_inline_math(query)
+    assert result.is_some()
+    if result is .Some(item) {
+        assert item.title == expected
+        assert item.action == .CopyText { text: expected.clone() }
+    }
+}
+
+test "inline calculator respects precedence signs and left associativity" {
+    expect_math("128 * 64", "8192")
+    expect_math("= (10 + 5) / 2", "7.5")
+    expect_math("= 42", "42")
+    expect_math("100 % 7", "2")
+    expect_math("20 / 2 / 5", "2")
+    expect_math("-2 + +3 * 4", "10")
+    expect_math("0.1 + 0.2", "0.3")
+}
+
+test "calculator ignores ordinary queries invalid arithmetic and zero divisors" {
+    for query in ["10 / 0", "7 % (2 - 2)", "safari", "42", "", "=", "2+", "(1+2", "1 + 2x", "1..2 + 3"] {
+        assert eval_inline_math(query).is_none()
+    }
+}

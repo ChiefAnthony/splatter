@@ -1,0 +1,108 @@
+namespace splatter
+
+priv fn builtin(id: str, title: str, subtitle: str, keywords: str, move action: Action) -> CommandItem {
+    CommandItem {
+        id: id.clone(), title: title.clone(), subtitle: subtitle.clone(), keywords: keywords.clone(),
+        icon_path: "", source: .Builtin, action: move action
+    }
+}
+
+pub fn core_builtins(liquid_glass_on: bool) -> Vec<CommandItem> {
+    let state = if liquid_glass_on { "Currently On — switch to Opaque Blood" }
+        else { "Currently Off — switch to Liquid Glass" }
+    [
+        builtin("builtin:toggle_glass", "Toggle Liquid Glass", state,
+            "glass theme liquid blood opaque appearance ui", .ToggleGlass),
+        builtin("builtin:reload_index", "Reload Applications", "Rescan app roots and plugins",
+            "refresh reload rescan index apps plugins", .ReloadIndex),
+        builtin("builtin:open_config", "Open Splatter Config", "Open ~/.config/splatter",
+            "config settings toml preferences directory", .OpenConfigDir),
+        builtin("builtin:quit", "Quit Splatter", "Exit background launcher",
+            "quit exit close stop", .QuitApp)
+    ]
+}
+
+priv struct MathCursor {
+    at: u64 = 0
+    has_operator: bool = false
+}
+
+priv fn MathCursor.peek(mut p: MathCursor, expr: str) -> u8 {
+    while p.at < expr.len() {
+        let c = expr.byte(p.at)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return c }
+        p.at += 1
+    }
+    0
+}
+
+priv fn MathCursor.number(mut p: MathCursor, expr: str) -> Option<f64> {
+    let start = p.at
+    let dot = false
+    while p.at < expr.len() {
+        let c = expr.byte(p.at)
+        if c == '.' && !dot { dot = true }
+        else if c < '0' || c > '9' { break }
+        p.at += 1
+    }
+    if start == p.at { return .None }
+    let value = std.num.parse_f64(expr[start..p.at]) catch { _ => return .None }
+    if !value.is_finite() { return .None }
+    .Some(value)
+}
+
+priv fn MathCursor.parse(mut p: MathCursor, expr: str, minimum: u64, depth: u64) -> Option<f64> {
+    if depth > 64 { return .None }
+    let c = p.peek(expr)
+    let lhs: f64 = if c == '(' {
+        p.at += 1
+        let inner = p.parse(expr, 1, depth + 1)?
+        if p.peek(expr) != ')' { return .None }
+        p.at += 1
+        inner
+    } else if c == '-' || c == '+' {
+        p.at += 1
+        p.has_operator = true
+        let operand = p.parse(expr, 3, depth + 1)?
+        if c == '-' { -operand } else { operand }
+    } else {
+        p.number(expr)?
+    }
+    loop {
+        let op = p.peek(expr)
+        let precedence: u64 = match op {
+            '+' | '-' => 1,
+            '*' | '/' | '%' => 2,
+            _ => 0
+        }
+        if precedence < minimum { break }
+        p.has_operator = true
+        p.at += 1
+        let rhs = p.parse(expr, precedence + 1, depth + 1)?
+        if (op == '/' || op == '%') && rhs == 0.0 { return .None }
+        lhs = match op {
+            '+' => lhs + rhs,
+            '-' => lhs - rhs,
+            '*' => lhs * rhs,
+            '/' => lhs / rhs,
+            _ => lhs % rhs
+        }
+        if !lhs.is_finite() { return .None }
+    }
+    .Some(lhs)
+}
+
+pub fn eval_inline_math(query: str) -> Option<CommandItem> {
+    let q = query.trim()
+    let explicit = q.starts_with("=")
+    let expr = if explicit { q[1..q.len()].trim() } else { q.clone() }
+    let cursor = MathCursor {}
+    let value = cursor.parse(expr, 1, 0)?
+    if cursor.at != expr.len() || (!explicit && !cursor.has_operator) { return .None }
+    let text = ""
+    std.text.push_f64_trimmed(mut text, value, 12)
+    if value == 0.0 { text = "0" }
+    else if text == "0" || text == "-0" { text = std.text.fmt_f64_sci(value, 12) }
+    .Some(builtin("builtin:calc", text, "$expr — Copy result", "calc math calculator",
+        .CopyText { text: text.clone() }))
+}
