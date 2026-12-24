@@ -52,7 +52,7 @@ pub fn core_panel_spec_for(visible: bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .FloatingPanel {
             size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
-            focus: .NonActivating
+            focus: .Activating
             close: .Hide
             visible
         }

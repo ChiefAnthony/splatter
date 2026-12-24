@@ -7,6 +7,10 @@ extern service SplatterMacSys {
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
     fn read_clipboard(mut out_buf: [u8]) -> i64 = "splatter_mac_read_clipboard"
     fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
+    fn activate_self() -> i32 = "splatter_mac_activate_self"
+    fn restore_app(pid: i32) -> i32 = "splatter_mac_restore_app"
+    fn install_reopen_pipe() -> i32 = "splatter_mac_install_reopen_pipe"
+    fn drain_reopen_pipe(fd: i32) -> i32 = "splatter_mac_drain_reopen_pipe"
 }
 
 @derive(Eq, Show)
@@ -23,6 +27,28 @@ priv const ERR_OVERFLOW: i64 = -4i64
 
 pub fn frontmost_pid() -> i32 needs { SplatterMacSys } {
     SplatterMacSys.frontmost_pid()
+}
+
+pub fn activate_self() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.activate_self() == 0i32
+}
+
+pub fn restore_frontmost_app(pid: i32) -> bool needs { SplatterMacSys } {
+    if pid <= 0i32 {
+        return false
+    }
+    SplatterMacSys.restore_app(pid) == 0i32
+}
+
+pub fn install_reopen_pipe() -> i32 needs { SplatterMacSys } {
+    SplatterMacSys.install_reopen_pipe()
+}
+
+pub fn drain_reopen_pipe(fd: i32) -> bool needs { SplatterMacSys } {
+    if fd < 0i32 {
+        return false
+    }
+    SplatterMacSys.drain_reopen_pipe(fd) > 0i32
 }
 
 pub fn read_app_meta(bundle_path: str) -> Option<AppBundleMeta> needs { SplatterMacSys } {
