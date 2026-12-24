@@ -1,0 +1,245 @@
+namespace splatter
+
+pub const OC_TAG_INSTALL: i32 = 1i32
+pub const OC_TAG_LIST_INTEGRATIONS: i32 = 2i32
+pub const OC_TAG_OAUTH_START: i32 = 3i32
+pub const OC_TAG_OAUTH_POLL: i32 = 4i32
+pub const OC_TAG_OAUTH_COMPLETE: i32 = 5i32
+pub const OC_TAG_CONNECT_EXTERNAL: i32 = 6i32
+pub const OC_TAG_CONNECT_KEY: i32 = 7i32
+pub const OC_TAG_DELETE_CRED: i32 = 8i32
+
+@derive(Eq, Show)
+pub struct ProviderAuthMethod {
+    pub id: str
+    pub kind: str
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub struct ProviderConnection {
+    pub id: str
+    pub label: str
+    pub method: str
+}
+
+@derive(Eq, Show)
+pub struct ProviderIntegration {
+    pub id: str
+    pub name: str
+    pub methods: Vec<ProviderAuthMethod> = []
+    pub connections: Vec<ProviderConnection> = []
+}
+
+@derive(Eq, Show)
+pub struct OAuthAttempt {
+    pub integration_id: str
+    pub integration_name: str
+    pub attempt_id: str
+    pub url: str
+    pub instructions: str
+    pub mode: str
+}
+
+pub struct AiSettingsState {
+    pub installed: bool = false
+    pub installing: bool = false
+    pub loading: bool = false
+    pub busy_label: str = ""
+    pub note: str = ""
+    pub providers: Vec<ProviderIntegration> = []
+    pub pending_id: str = ""
+    pub pending_name: str = ""
+    pub active_oauth: Option<OAuthAttempt> = .None
+    pub oauth_code_field: ui.TextField = ui.TextField {}
+    pub key_target_id: str = ""
+    pub key_target_name: str = ""
+    pub key_field: ui.TextField = ui.TextField {}
+}
+
+priv fn featured_rank(id: str) -> u64 {
+    match id {
+        "claude-agent" => 1u64
+        "openai" => 2u64
+        "google-ai-plan" => 3u64
+        "opencode" => 4u64
+        "anthropic" => 5u64
+        "google" => 6u64
+        "github-copilot" => 7u64
+        _ => 100u64
+    }
+}
+
+priv fn read_method(c: std.json.Cursor) -> Option<ProviderAuthMethod> fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?
+    if kind.is_empty() { return .None }
+    let id = c.str_or("id", "")?
+    let label = c.str_or("label", kind)?
+    .Some(ProviderAuthMethod { id, kind, label })
+}
+
+priv fn read_connection(c: std.json.Cursor) -> Option<ProviderConnection> fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?
+    if kind != "credential" { return .None }
+    let id = c.str_or("id", "")?
+    if id.is_empty() { return .None }
+    let label = c.str_or("label", id)?
+    let method = c.str_or("method", "")?
+    .Some(ProviderConnection { id, label, method })
+}
+
+priv fn read_integration(c: std.json.Cursor) -> Option<ProviderIntegration> fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    if id.is_empty() || id.starts_with("mcp_") { return .None }
+    if c.opt_field("metadata")? is .Some(meta) {
+        if meta.str_or("source", "")? == "mcp" { return .None }
+    }
+    let name = c.str_or("name", id)?
+    let methods: Vec<ProviderAuthMethod> = []
+    if c.opt_field("methods")? is .Some(list) {
+        let at = list
+        while at.next_elem()? is .Some(one) {
+            if read_method(one)? is .Some(m) { methods.push(move m) }
+        }
+    }
+    let connections: Vec<ProviderConnection> = []
+    if c.opt_field("connections")? is .Some(list) {
+        let at = list
+        while at.next_elem()? is .Some(one) {
+            if read_connection(one)? is .Some(conn) { connections.push(move conn) }
+        }
+    }
+    .Some(ProviderIntegration { id, name, methods, connections })
+}
+
+pub fn parse_integrations(raw: str) -> Vec<ProviderIntegration> {
+    let parsed: Result<Vec<ProviderIntegration>, std.json.Bad> = try {
+        let bytes: [u8] = raw
+        let doc = std.json.Cursor.new(bytes)
+        let list = doc.field("data")?
+        let kept: Vec<ProviderIntegration> = []
+        let at = list
+        while at.next_elem()? is .Some(one) {
+            if read_integration(one)? is .Some(item) {
+                let rank = featured_rank(item.id)
+                if rank < 100u64 || !item.connections.is_empty() {
+                    kept.push(move item)
+                }
+            }
+        }
+        kept
+    }
+    let items = parsed.ok() ?? return []
+    items.sort_by { a, b =>
+        let ra = featured_rank(a.id)
+        let rb = featured_rank(b.id)
+        if ra != rb {
+            if ra < rb { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    items
+}
+
+pub fn primary_login_method(p: ProviderIntegration) -> Option<ProviderAuthMethod> {
+    for m in p.methods {
+        if m.kind == "oauth" && !m.id.contains("legacy") && !m.label.contains("legacy") {
+            return .Some(m.clone())
+        }
+    }
+    for m in p.methods {
+        if m.kind == "oauth" { return .Some(m.clone()) }
+    }
+    for m in p.methods {
+        if m.kind == "external" { return .Some(m.clone()) }
+    }
+    for m in p.methods {
+        if m.kind == "key" { return .Some(m.clone()) }
+    }
+    .None
+}
+
+pub fn has_key_method(p: ProviderIntegration) -> bool {
+    for m in p.methods {
+        if m.kind == "key" { return true }
+    }
+    false
+}
+
+pub fn parse_oauth_attempt(integration_id: str, integration_name: str, raw: str) -> Option<OAuthAttempt> {
+    let parsed: Result<Option<OAuthAttempt>, std.json.Bad> = try {
+        let bytes: [u8] = raw
+        let doc = std.json.Cursor.new(bytes)
+        let data = doc.field("data")?
+        let attempt_id = data.str_or("attemptID", "")?
+        if attempt_id.is_empty() { return .None }
+        let url = data.str_or("url", "")?
+        let instructions = data.str_or("instructions", "")?
+        let mode = data.str_or("mode", "auto")?
+        .Some(OAuthAttempt {
+            integration_id: integration_id.clone()
+            integration_name: integration_name.clone()
+            attempt_id
+            url
+            instructions
+            mode
+        })
+    }
+    (parsed.ok()) ?? .None
+}
+
+pub fn parse_oauth_status(raw: str) -> (str, str) {
+    let parsed: Result<(str, str), std.json.Bad> = try {
+        let bytes: [u8] = raw
+        let doc = std.json.Cursor.new(bytes)
+        let data = doc.field("data")?
+        let status = data.str_or("status", "")?
+        let message = data.str_or("message", "")?
+        (status, message)
+    }
+    parsed.ok() ?? ("", "")
+}
+
+priv fn auth_json_str(value: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, value, std.json.PutStrOptions {})
+    buf.to_str() ?? "\"\""
+}
+
+pub fn oauth_connect_body(method_id: str) -> str {
+    "{\"methodID\":${auth_json_str(method_id)}}"
+}
+
+pub fn oauth_complete_body(code: str) -> str {
+    if code.trim().is_empty() {
+        "{}"
+    } else {
+        "{\"code\":${auth_json_str(code.trim())}}"
+    }
+}
+
+pub fn external_connect_body(method_id: str) -> str {
+    "{\"methodID\":${auth_json_str(method_id)}}"
+}
+
+pub fn key_connect_body(api_key: str) -> str {
+    "{\"key\":${auth_json_str(api_key.trim())}}"
+}
+
+pub fn provider_status_text(p: ProviderIntegration) -> str {
+    if p.connections.is_empty() {
+        return "not connected"
+    }
+    let first = p.connections[0u64]
+    let n = p.connections.len()
+    if n == 1u64 {
+        "connected · ${fit_text(first.label, 28)}"
+    } else {
+        "connected · ${fit_text(first.label, 22)} +${n - 1u64}"
+    }
+}

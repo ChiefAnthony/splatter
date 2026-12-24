@@ -411,6 +411,7 @@ pub fn execute_control_json(
         }
         "cancel_ai" | "cancel-ai" | "clear_ai" | "clear-ai" => {
             agent_cancel()
+            rt.ai_queue = []
             rt.core.panel.ai = AiState {}
             .Immediate(encode_control_response(true, "", "", rt))
         }

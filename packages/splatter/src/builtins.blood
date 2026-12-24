@@ -10,6 +10,7 @@ priv fn builtin(id: str, title: str, keywords: str, icon: str, move action: Acti
 pub fn core_builtins() -> Vec<CommandItem> {
     [
         builtin("builtin:settings", "Splatter Settings", "settings preferences config glass theme appearance hotkey shortcut plugins", "slider.horizontal.3", .OpenSettings),
+        builtin("builtin:ai_settings", "AI Providers & Sign In", "ai auth login sign in opencode claude codex openai google anthropic providers models", "sparkles", .OpenAiSettings),
         builtin("builtin:toggle_compact", "Toggle Compact Mode", "compact minimal spotlight empty bar mode appearance ui", "rectangle.compress.vertical", .ToggleCompactMode),
         builtin("builtin:reset_hidden", "Reset Hidden Apps", "hidden unhide blacklist reset clutter apps", "eye", .ResetHiddenItems),
         builtin("builtin:reload_index", "Reload Applications", "refresh reload rescan index apps plugins", "arrow.clockwise", .ReloadIndex),

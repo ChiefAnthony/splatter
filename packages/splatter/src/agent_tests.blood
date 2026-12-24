@@ -132,7 +132,7 @@ test "a leading question mark becomes ask mode and leaves the field" {
     let _ = update_panel(mut panel, .QueryChanged(typed("why")))
     assert panel.query == "? why"
     assert panel.field.value == "why"
-    assert update_panel(mut panel, .QuickAskAi) == .Some(.RunAi { mode: "ask", prompt: "why" })
+    assert detect_ai_intent(panel.query) == .Some(AiIntent { mode: .Ask, prompt: "why" })
 
     let _ = update_panel(mut panel, .SetQuery("? "))
     let _ = update_panel(mut panel, .LeaveAsk)
@@ -147,4 +147,51 @@ test "ask mode lists only the question" {
     let _ = handle_core_msg(mut app, .SetQuery("? why"), 0u64)
     assert app.panel.results.len() == 1u64
     assert app.panel.results[0u64].item.title == "Ask AI: why"
+}
+
+test "Tab in ask mode returns to the search menu without sending" {
+    let panel = new_panel_state(SplatterConfig {})
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert is_asking(panel)
+    let _ = update_panel(mut panel, .QueryChanged(typed("whats the capital of france?")))
+    assert panel.query == "? whats the capital of france?"
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert !is_asking(panel)
+    assert panel.query == ""
+    assert panel.field.value == ""
+    assert panel.visible
+}
+
+test "Escape in ask mode goes back to search before hiding" {
+    let panel = new_panel_state(SplatterConfig {})
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    let _ = update_panel(mut panel, .QueryChanged(typed("whats the capital of france?")))
+    assert update_panel(mut panel, .Dismiss).is_none()
+    assert panel.visible
+    assert !is_asking(panel)
+    assert panel.query == ""
+    assert panel.field.value == ""
+    assert update_panel(mut panel, .Dismiss).is_none()
+    assert !panel.visible
+}
+
+test "Escape from a finished answer clears the question and returns to search" {
+    let panel = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut panel, .SetQuery("? whats the capital of france?"))
+    panel.ai = AiState {
+        active: true
+        mode: .Ask
+        status: .Done
+        prompt: "whats the capital of france?"
+        answer: "Paris is the capital of France."
+        error: ""
+        selected_action: 0u64
+    }
+    assert update_panel(mut panel, .Dismiss).is_none()
+    assert panel.visible
+    assert !panel.ai.active
+    assert panel.ai.status is .Idle
+    assert !is_asking(panel)
+    assert panel.query == ""
+    assert panel.field.value == ""
 }

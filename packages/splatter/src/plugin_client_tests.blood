@@ -60,6 +60,7 @@ test "plugin replies for an earlier query are discarded" {
 
 test "the launcher rejects actions a plugin may not request" {
     assert rows_after(.QuitApp, 0, "gh") == 0
+    assert rows_after(.OpenAiSettings, 0, "gh") == 0
     assert rows_after(.RunAi { mode: "ask", prompt: "hi" }, 0, "gh") == 0
     assert rows_after(.LaunchApp { bundle_path: "/x", bundle_id: "x" }, 0, "gh") == 0
     assert rows_after(.OpenUrl { url: "https://example.com" }, 0, "gh") == 0

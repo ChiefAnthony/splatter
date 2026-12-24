@@ -1,6 +1,6 @@
 cask "splatter" do
-  version "0.1.0"
-  sha256 "7030bfbfab9dae4e0ccff609f28b35a520f4fbd2ca02d1bd95e310366644c59f"
+  version "0.2.0"
+  sha256 "008ace0adc891ba961bce315bcdca5f59f4321c29150b6e1bef88df76167020a"
 
   url "https://github.com/ChiefAnthony/splatter/releases/download/v#{version}/Splatter-#{version}-macos-arm64.tar.gz"
   name "Splatter"
@@ -13,12 +13,11 @@ cask "splatter" do
   app "Splatter.app"
   binary "#{appdir}/Splatter.app/Contents/MacOS/splatter"
 
-  caveats <<~EOS
-    Splatter is currently ad-hoc signed. If macOS Gatekeeper blocks the first launch, run:
-      xattr -dr com.apple.quarantine "#{appdir}/Splatter.app"
-    Or install with:
-      brew install --cask --no-quarantine ChiefAnthony/splatter/splatter
-  EOS
+  postflight do
+    system_command "/usr/bin/xattr",
+                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Splatter.app"],
+                   sudo: false
+  end
 
   zap trash: [
     "~/.config/splatter",

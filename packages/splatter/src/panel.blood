@@ -55,6 +55,7 @@ pub enum PanelMsg {
     PollAppWatcher
     PluginReady
     AgentReady
+    OpenCodeReady
     ControlReady
 }
 
@@ -140,6 +141,10 @@ priv fn update_ai(mut state: PanelState, msg: PanelMsg) -> Option<Option<Action>
         }
         .ActivateSelected => .Some(pick_ai_action(mut state, state.ai.selected_action))
         .AiActionPick(ix) => .Some(pick_ai_action(mut state, ix))
+        .QuickAskAi => {
+            if !(state.ai.status is .Running) { leave_ai(mut state) }
+            .Some(.None)
+        }
         .Dismiss => {
             leave_ai(mut state)
             .Some(.None)
@@ -164,11 +169,11 @@ priv fn pick_ai_action(mut state: PanelState, ix: u64) -> Option<Action> {
 
 /// Goes back to the launcher. A request that is still running carries on in the background.
 priv fn leave_ai(mut state: PanelState) {
+    if prompt_in_field(state) { show_query(mut state, "") }
     if !(state.ai.status is .Running) {
         state.ai = AiState {}
         return
     }
-    if prompt_in_field(state) { show_query(mut state, "") }
     state.ai.active = false
 }
 
@@ -299,7 +304,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         if update_ai(mut state, msg) is .Some(handled) { return handled }
     }
     let closes_menu = match msg {
-        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .AgentReady | .ModelsReady | .Heartbeat | .ControlReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
+        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .AgentReady | .OpenCodeReady | .ModelsReady | .Heartbeat | .ControlReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
         _ => true,
     }
     if closes_menu { state.menu_open = false }
@@ -387,6 +392,10 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
                 reopen_ai(mut state)
                 return .None
             }
+            if is_asking(state) {
+                show_query(mut state, "")
+                return .None
+            }
             if detect_ai_intent(state.query) is .Some(intent) {
                 return .Some(.RunAi { mode: ai_mode_name(intent.mode), prompt: intent.prompt })
             }
@@ -413,7 +422,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             .None
         }
         .ModelRow(_) | .EffortStep(_) | .EffortPick(_) => .None
-        .AiActionPick(_) | .AgentReady | .ModelsReady | .Heartbeat | .ControlReady => .None
+        .AiActionPick(_) | .AgentReady | .OpenCodeReady | .ModelsReady | .Heartbeat | .ControlReady => .None
         .HotkeyPressed => {
             let now_visible = !state.visible
             state.visible = now_visible
@@ -432,8 +441,12 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             .None
         }
         .Dismiss => {
-            state.visible = false
-            state.window_focused = false
+            if is_asking(state) {
+                show_query(mut state, "")
+            } else {
+                state.visible = false
+                state.window_focused = false
+            }
             .None
         }
         .FocusChanged(focused) => {
@@ -556,6 +569,10 @@ priv fn row_count(state: PanelState) -> u64 {
 priv fn ai_body_lines(ai: AiState) -> Vec<str> {
     match ai.status {
         .Running => {
+            if !ai.answer.is_empty() {
+                let live = wrap_ai_lines(ai.answer, AI_MAX_COLS, AI_MAX_LINES)
+                if !live.is_empty() { return live }
+            }
             let msg = match ai.mode {
                 .CreatePlugin => "writing plugin files in ~/.config/splatter/plugins..."
                 .ModifySelf => "updating splatter via opencode..."

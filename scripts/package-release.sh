@@ -69,12 +69,11 @@ cask "splatter" do
   app "Splatter.app"
   binary "#{appdir}/Splatter.app/Contents/MacOS/splatter"
 
-  caveats <<~EOS
-    Splatter is currently ad-hoc signed. If macOS Gatekeeper blocks the first launch, run:
-      xattr -dr com.apple.quarantine "#{appdir}/Splatter.app"
-    Or install with:
-      brew install --cask --no-quarantine ChiefAnthony/splatter/splatter
-  EOS
+  postflight do
+    system_command "/usr/bin/xattr",
+                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Splatter.app"],
+                   sudo: false
+  end
 
   zap trash: [
     "~/.config/splatter",

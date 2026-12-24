@@ -70,13 +70,14 @@ test "fuzzy positions are byte offsets and highlights preserve Unicode scalars" 
 
 test "built-in commands lead with settings and leave the glass switch to the settings window" {
     let items = core_builtins()
-    assert items.len() == 5
+    assert items.len() == 6
     for item in items { assert item.source == .Builtin && item.subtitle.is_empty() }
     assert items[0].title == "Splatter Settings" && items[0].action == .OpenSettings
-    assert items[1].action == .ToggleCompactMode
-    assert items[2].action == .ResetHiddenItems
-    assert items[3].action == .ReloadIndex
-    assert items[4].action == .QuitApp
+    assert items[1].action == .OpenAiSettings
+    assert items[2].action == .ToggleCompactMode
+    assert items[3].action == .ResetHiddenItems
+    assert items[4].action == .ReloadIndex
+    assert items[5].action == .QuitApp
 }
 
 priv fn hit(id: str, source: ItemSource, action: Action) -> RankedItem {

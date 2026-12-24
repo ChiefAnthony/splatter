@@ -36,6 +36,8 @@ static uint64_t g_agent_gen = 0;
 static pid_t g_agent_pid = -1;
 static AgentReply g_agent_received = {0};
 static int g_agent_has_received = 0;
+static uint8_t *g_agent_live_bytes = NULL;
+static size_t g_agent_live_len = 0;
 
 static int64_t agent_now_ms(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
@@ -203,6 +205,9 @@ int32_t splatter_mac_agent_available(const uint8_t *cmd_ptr, size_t cmd_len) {
 int32_t splatter_mac_agent_cancel(void) {
     pthread_mutex_lock(&g_agent_mutex);
     g_agent_gen += 1;
+    free(g_agent_live_bytes);
+    g_agent_live_bytes = NULL;
+    g_agent_live_len = 0;
     agent_kill_active_locked();
     pthread_mutex_unlock(&g_agent_mutex);
     return 1;
@@ -252,6 +257,9 @@ int32_t splatter_mac_agent_start(
     pthread_mutex_lock(&g_agent_mutex);
     g_agent_gen += 1;
     uint64_t my_gen = g_agent_gen;
+    free(g_agent_live_bytes);
+    g_agent_live_bytes = NULL;
+    g_agent_live_len = 0;
     agent_kill_active_locked();
     pthread_mutex_unlock(&g_agent_mutex);
 
@@ -382,6 +390,20 @@ int32_t splatter_mac_agent_start(
                     if (reply.bytes && reply.len + take <= cap) {
                         memcpy(reply.bytes + reply.len, chunk, take);
                         reply.len += take;
+                        uint8_t *snap = malloc(reply.len);
+                        if (snap) {
+                            memcpy(snap, reply.bytes, reply.len);
+                            size_t clean_len = agent_strip_ansi(snap, reply.len);
+                            pthread_mutex_lock(&g_agent_mutex);
+                            if (g_agent_gen == my_gen) {
+                                free(g_agent_live_bytes);
+                                g_agent_live_bytes = snap;
+                                g_agent_live_len = clean_len;
+                                snap = NULL;
+                            }
+                            pthread_mutex_unlock(&g_agent_mutex);
+                            free(snap);
+                        }
                     }
                 } else if (got == 0) {
                     break;
@@ -430,6 +452,11 @@ int32_t splatter_mac_agent_start(
     finish:
         pthread_mutex_lock(&g_agent_mutex);
         int still_current = (g_agent_gen == my_gen);
+        if (still_current) {
+            free(g_agent_live_bytes);
+            g_agent_live_bytes = NULL;
+            g_agent_live_len = 0;
+        }
         pthread_mutex_unlock(&g_agent_mutex);
 
         if (still_current && g_agent_ready[1] >= 0) {
@@ -493,6 +520,23 @@ int32_t splatter_mac_agent_take(uint8_t *dst, size_t len) {
     g_agent_received = (AgentReply){0};
     g_agent_has_received = 0;
     return ok;
+}
+
+int64_t splatter_mac_agent_partial(uint8_t *dst, size_t cap) {
+    if (!dst || cap == 0) return -1;
+    pthread_mutex_lock(&g_agent_mutex);
+    if (!g_agent_live_bytes || g_agent_live_len == 0) {
+        pthread_mutex_unlock(&g_agent_mutex);
+        return 0;
+    }
+    if (g_agent_live_len > cap) {
+        pthread_mutex_unlock(&g_agent_mutex);
+        return -4;
+    }
+    size_t len = g_agent_live_len;
+    memcpy(dst, g_agent_live_bytes, len);
+    pthread_mutex_unlock(&g_agent_mutex);
+    return (int64_t)len;
 }
 
 enum { MODELS_MAX = 4 * 1024 * 1024, MODELS_DEADLINE_MS = 15 * 1000 };
@@ -600,5 +644,251 @@ int32_t splatter_mac_models_take(uint8_t *dst, size_t len) {
     if (ok) memcpy(dst, g_models.bytes, len);
     free(g_models.bytes);
     g_models = (AgentReply){0};
+    return ok;
+}
+
+enum {
+    OC_MAX_OUTPUT = 4 * 1024 * 1024,
+    OC_API_DEADLINE_MS = 30 * 1000,
+    OC_INSTALL_DEADLINE_MS = 240 * 1000
+};
+
+typedef struct {
+    uint8_t *bytes;
+    size_t len;
+    int32_t exit_code;
+    int32_t tag;
+} OcReply;
+
+static dispatch_queue_t g_oc_queue = NULL;
+static int g_oc_ready[2] = {-1, -1};
+static OcReply g_oc_received = {0};
+static int g_oc_has_received = 0;
+
+static int oc_ensure_queue(void) {
+    if (g_oc_queue) return 0;
+    if (pipe(g_oc_ready) != 0) return -1;
+    (void)fcntl(g_oc_ready[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(g_oc_ready[1], F_SETFD, FD_CLOEXEC);
+    g_oc_queue = dispatch_queue_create("org.blood-lang.splatter.opencode", DISPATCH_QUEUE_SERIAL);
+    return 0;
+}
+
+static OcReply oc_run_argv(int32_t tag, char *bin, char **argv, int64_t deadline_ms) {
+    OcReply reply = {0};
+    reply.tag = tag;
+    reply.exit_code = -1;
+
+    int out_pipe[2];
+    if (pipe(out_pipe) != 0) return reply;
+    (void)fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+
+    posix_spawn_file_actions_t io;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&io) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return reply;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&io);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return reply;
+    }
+
+    (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP);
+    (void)posix_spawnattr_setpgroup(&attr, 0);
+    (void)posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
+    FILE *err_log = tmpfile();
+    if (err_log) (void)posix_spawn_file_actions_adddup2(&io, fileno(err_log), STDERR_FILENO);
+    else (void)posix_spawn_file_actions_addopen(&io, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    char **envp = agent_build_env();
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, bin, &io, &attr, argv, envp ? envp : environ);
+    agent_free_env(envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&io);
+    close(out_pipe[1]);
+
+    if (rc != 0) {
+        close(out_pipe[0]);
+        if (err_log) fclose(err_log);
+        return reply;
+    }
+
+    size_t cap = 8192;
+    reply.bytes = malloc(cap);
+    int64_t end_ms = agent_now_ms() + deadline_ms;
+    int timed_out = 0;
+
+    for (;;) {
+        int64_t left = end_ms - agent_now_ms();
+        if (left <= 0) {
+            timed_out = 1;
+            kill(-pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfd = {out_pipe[0], POLLIN, 0};
+        int wait_ms = left > 250 ? 250 : (int)left;
+        int n = poll(&pfd, 1, wait_ms);
+        if (n < 0 && errno == EINTR) continue;
+        if (n > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+            uint8_t chunk[8192];
+            ssize_t got = read(out_pipe[0], chunk, sizeof(chunk));
+            if (got > 0 && reply.bytes && reply.len < OC_MAX_OUTPUT) {
+                size_t take = (size_t)got;
+                if (reply.len + take > OC_MAX_OUTPUT) take = OC_MAX_OUTPUT - reply.len;
+                if (reply.len + take > cap) {
+                    while (cap < reply.len + take) cap *= 2;
+                    if (cap > OC_MAX_OUTPUT) cap = OC_MAX_OUTPUT;
+                    uint8_t *grown = realloc(reply.bytes, cap);
+                    if (grown) reply.bytes = grown;
+                }
+                if (reply.bytes && reply.len + take <= cap) {
+                    memcpy(reply.bytes + reply.len, chunk, take);
+                    reply.len += take;
+                }
+            } else if (got == 0) {
+                break;
+            }
+        }
+    }
+    close(out_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) {
+        reply.exit_code = 124;
+    } else if (WIFEXITED(status)) {
+        reply.exit_code = WEXITSTATUS(status);
+    }
+
+    if (err_log && reply.exit_code != 0) {
+        uint8_t tail[4096];
+        if (fseek(err_log, -(long)sizeof(tail), SEEK_END) != 0) rewind(err_log);
+        size_t got = fread(tail, 1, sizeof(tail), err_log);
+        if (got > 0) {
+            uint8_t *grown = realloc(reply.bytes, reply.len + got + 1);
+            if (grown) {
+                if (reply.len > 0) grown[reply.len++] = '\n';
+                memcpy(grown + reply.len, tail, got);
+                reply.bytes = grown;
+                reply.len += got;
+            }
+        }
+    }
+    if (err_log) fclose(err_log);
+    if (reply.bytes && reply.len > 0) {
+        reply.len = agent_strip_ansi(reply.bytes, reply.len);
+    }
+    return reply;
+}
+
+int32_t splatter_mac_opencode_api(
+    int32_t tag,
+    const uint8_t *cmd_ptr, size_t cmd_len,
+    const uint8_t *method_ptr, size_t method_len,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *body_ptr, size_t body_len
+) {
+    char *cmd = agent_copy_str(cmd_ptr, cmd_len);
+    char resolved[PATH_MAX];
+    int found = agent_resolve_bin(cmd, resolved) == 0;
+    free(cmd);
+    if (!found) return -2;
+    if (oc_ensure_queue() != 0) return -1;
+
+    char *bin = strdup(resolved);
+    char *method = agent_copy_str(method_ptr, method_len);
+    char *path = agent_copy_str(path_ptr, path_len);
+    char *body = agent_copy_str(body_ptr, body_len);
+    if (!bin || !method || !path || !body) {
+        free(bin);
+        free(method);
+        free(path);
+        free(body);
+        return -1;
+    }
+
+    dispatch_async(g_oc_queue, ^{
+        char *argv[8];
+        int argc = 0;
+        argv[argc++] = bin;
+        argv[argc++] = "api";
+        argv[argc++] = method;
+        argv[argc++] = path;
+        if (body[0] != '\0') {
+            argv[argc++] = "--data";
+            argv[argc++] = body;
+        }
+        argv[argc] = NULL;
+
+        OcReply reply = oc_run_argv(tag, bin, argv, OC_API_DEADLINE_MS);
+        free(bin);
+        free(method);
+        free(path);
+        free(body);
+
+        ssize_t wn;
+        do { wn = write(g_oc_ready[1], &reply, sizeof(reply)); } while (wn < 0 && errno == EINTR);
+        if (wn != sizeof(reply)) free(reply.bytes);
+    });
+    return g_oc_ready[0];
+}
+
+int32_t splatter_mac_opencode_install(int32_t tag) {
+    if (oc_ensure_queue() != 0) return -1;
+    dispatch_async(g_oc_queue, ^{
+        char *script = "curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path && \"$HOME/.opencode/bin/opencode\" service start";
+        char *argv[] = {"/bin/bash", "-c", script, NULL};
+        OcReply reply = oc_run_argv(tag, "/bin/bash", argv, OC_INSTALL_DEADLINE_MS);
+        ssize_t wn;
+        do { wn = write(g_oc_ready[1], &reply, sizeof(reply)); } while (wn < 0 && errno == EINTR);
+        if (wn != sizeof(reply)) free(reply.bytes);
+    });
+    return g_oc_ready[0];
+}
+
+int32_t splatter_mac_opencode_poll(void) {
+    if (g_oc_has_received) return 1;
+    if (g_oc_ready[0] < 0) return 0;
+    struct pollfd pfd = {g_oc_ready[0], POLLIN, 0};
+    if (poll(&pfd, 1, 0) <= 0) return 0;
+    OcReply next = {0};
+    ssize_t n;
+    do { n = read(g_oc_ready[0], &next, sizeof(next)); } while (n < 0 && errno == EINTR);
+    if (n != sizeof(next)) {
+        free(next.bytes);
+        return 0;
+    }
+    g_oc_received = next;
+    g_oc_has_received = 1;
+    return 1;
+}
+
+int32_t splatter_mac_opencode_tag(void) {
+    return g_oc_has_received ? g_oc_received.tag : 0;
+}
+
+int32_t splatter_mac_opencode_status(void) {
+    return g_oc_has_received ? g_oc_received.exit_code : -1;
+}
+
+int64_t splatter_mac_opencode_size(void) {
+    return g_oc_has_received ? (int64_t)g_oc_received.len : 0;
+}
+
+int32_t splatter_mac_opencode_take(uint8_t *dst, size_t len) {
+    int ok = g_oc_has_received && len == g_oc_received.len;
+    if (ok && len > 0 && g_oc_received.bytes) {
+        memcpy(dst, g_oc_received.bytes, len);
+    }
+    free(g_oc_received.bytes);
+    g_oc_received = (OcReply){0};
+    g_oc_has_received = 0;
     return ok;
 }

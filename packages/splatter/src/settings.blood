@@ -11,6 +11,7 @@ pub enum SettingsTab {
     General
     Appearance
     Plugins
+    Ai
 }
 
 pub enum SettingsMsg {
@@ -27,6 +28,17 @@ pub enum SettingsMsg {
     ShowHidden
     ReloadIndex
     OpenConfig
+    InstallOpenCode
+    RefreshProviders
+    ConnectProvider(u64)
+    ConnectProviderKey(u64)
+    DisconnectProvider(u64)
+    OpenOAuthUrl
+    CancelAuthFlow
+    OAuthCodeChanged(ui.FieldChange)
+    SubmitOAuthCode
+    ApiKeyChanged(ui.FieldChange)
+    SubmitApiKey
 }
 
 pub struct SettingsState {
@@ -35,6 +47,7 @@ pub struct SettingsState {
     pub recording: bool = false
     pub note: str = ""
     pub art: BrandArt = BrandArt {}
+    pub ai: AiSettingsState = AiSettingsState {}
 }
 
 /// Host work a settings change asks for, done by the runtime after the state is updated.
@@ -47,6 +60,13 @@ pub struct SettingsEffects {
     pub hotkey: bool = false
     pub reload: bool = false
     pub open_config: bool = false
+    pub install_opencode: bool = false
+    pub refresh_providers: bool = false
+    pub connect_provider: i64 = -1i64
+    pub disconnect_provider: i64 = -1i64
+    pub open_oauth_url: bool = false
+    pub submit_oauth_code: bool = false
+    pub submit_api_key: bool = false
 }
 
 pub fn open_settings(mut s: SettingsState) {
@@ -77,7 +97,12 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
     app.settings.note = ""
     match msg {
         .Close => app.settings.open = false
-        .Show(tab) => app.settings.tab = tab
+        .Show(tab) => {
+            app.settings.tab = tab
+            if tab is .Ai {
+                fx.refresh_providers = true
+            }
+        }
         .Glass(on) => {
             fx.save = app.cfg.liquid_glass != on
             fx.glass = fx.save
@@ -117,6 +142,51 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
             fx.reload = true
         }
         .OpenConfig => fx.open_config = true
+        .InstallOpenCode => {
+            app.settings.ai.installing = true
+            app.settings.ai.note = "installing opencode headless engine..."
+            fx.install_opencode = true
+        }
+        .RefreshProviders => {
+            app.settings.ai.loading = true
+            app.settings.ai.note = ""
+            fx.refresh_providers = true
+        }
+        .ConnectProvider(ix) => {
+            app.settings.ai.note = ""
+            app.settings.ai.key_target_id = ""
+            app.settings.ai.key_target_name = ""
+            fx.connect_provider = ix.to_i64()
+        }
+        .ConnectProviderKey(ix) => {
+            if app.settings.ai.providers.get_cloned(ix) is .Some(p) {
+                app.settings.ai.active_oauth = .None
+                app.settings.ai.key_target_id = p.id
+                app.settings.ai.key_target_name = p.name
+                app.settings.ai.key_field.set("")
+                app.settings.ai.note = ""
+            }
+        }
+        .DisconnectProvider(ix) => {
+            app.settings.ai.note = ""
+            fx.disconnect_provider = ix.to_i64()
+        }
+        .OpenOAuthUrl => fx.open_oauth_url = true
+        .CancelAuthFlow => {
+            app.settings.ai.active_oauth = .None
+            app.settings.ai.key_target_id = ""
+            app.settings.ai.key_target_name = ""
+            app.settings.ai.busy_label = ""
+            app.settings.ai.note = ""
+        }
+        .OAuthCodeChanged(ch) => {
+            let _ = app.settings.ai.oauth_code_field.apply_change(ch)
+        }
+        .SubmitOAuthCode => fx.submit_oauth_code = true
+        .ApiKeyChanged(ch) => {
+            let _ = app.settings.ai.key_field.apply_change(ch)
+        }
+        .SubmitApiKey => fx.submit_api_key = true
     }
     sync_panel_theme(mut app)
     rebuild_results(mut app, now_ts)
@@ -125,6 +195,14 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
 
 pub fn recorder_id() -> ui.Id {
     ui.key("settings").child("body").child("shortcut").child("recorder")
+}
+
+pub fn api_key_field_id() -> ui.Id {
+    ui.key("settings").child("body").child("key_prompt").child("key_field")
+}
+
+pub fn oauth_code_field_id() -> ui.Id {
+    ui.key("settings").child("body").child("oauth_prompt").child("code_field")
 }
 
 priv fn setting_row(mut v: ui.View<PanelMsg>, key: str, label: str, control: (mut ui.View<PanelMsg>) -> ()) {
@@ -332,6 +410,139 @@ priv fn draw_plugins(routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
     }
 }
 
+priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
+    let head = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
+    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
+    let gold = v.style(text_style(BLOOD_GOLD_HEX, 13.0, FACE_KINKY))
+    let ai = app.settings.ai
+    let input_style = v.style(ui.Style {
+        bg: ink(BLOOD_HOVER_HEX)
+        hover_bg: ink(BLOOD_HOVER_HEX)
+        pressed_bg: ink(BLOOD_HOVER_HEX)
+        border_w: 1.0
+        border: ink(BLOOD_BORDER_HEX)
+        radius: 4.0
+        color: ink(BLOOD_BONE_HEX)
+        caret_ink: ink(BLOOD_CRIMSON_HEX)
+        font: ui.Font.sized(14.0, FACE_KINKY)
+    })
+
+    if !ai.installed {
+        v.text("engine_label", "OPENCODE HEADLESS ENGINE", head)
+        v.spacer("engine_gap", .Fill, .Fixed { pt: 10.0 })
+        v.text("engine_desc", "install opencode to sign into claude, codex, google, and more", quiet)
+        v.spacer("engine_btn_gap", .Fill, .Fixed { pt: 16.0 })
+        if ai.installing {
+            v.text("installing", "downloading opencode and starting headless server...", gold)
+        } else {
+            v.row("install_row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                chip(mut v, "install", "install opencode", true, .Settings(.InstallOpenCode))
+                chip(mut v, "recheck", "check again", false, .Settings(.RefreshProviders))
+            }
+        }
+        if !ai.note.is_empty() {
+            v.spacer("note_gap", .Fill, .Fixed { pt: 12.0 })
+            v.text("note", fit_text(ai.note, 68), quiet)
+        }
+        return
+    }
+
+    if ai.active_oauth is .Some(att) {
+        v.col("oauth_prompt", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.text("head", "SIGN IN · ${att.integration_name}", head)
+            if !att.instructions.is_empty() {
+                v.text("instructions", fit_text(att.instructions, 72), name)
+            } else {
+                v.text("instructions", "finish signing in from your browser", name)
+            }
+            if att.mode == "code" {
+                v.text_field("code_field", "paste authorization code", ai.oauth_code_field, ui.FieldSpec {
+                    h: .Fixed { pt: 36.0 }
+                    font: .Some(ui.Font.sized(14.0, FACE_KINKY))
+                    style: input_style
+                }) { move ch => .Settings(.OAuthCodeChanged(move ch)) }
+                v.on_key(.Enter, ui.Mods {}, .Settings(.SubmitOAuthCode))
+            }
+            v.row("oauth_actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if !att.url.is_empty() {
+                    chip(mut v, "open_url", "open browser", true, .Settings(.OpenOAuthUrl))
+                }
+                if att.mode == "code" {
+                    chip(mut v, "submit", "submit code", true, .Settings(.SubmitOAuthCode))
+                }
+                chip(mut v, "cancel", "cancel", false, .Settings(.CancelAuthFlow))
+            }
+            if !ai.note.is_empty() {
+                v.text("note", fit_text(ai.note, 68), quiet)
+            }
+        }
+        return
+    }
+
+    if !ai.key_target_id.is_empty() {
+        v.col("key_prompt", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.text("head", "API KEY · ${ai.key_target_name}", head)
+            v.text_field("key_field", "paste api key", ai.key_field, ui.FieldSpec {
+                h: .Fixed { pt: 36.0 }
+                font: .Some(ui.Font.sized(14.0, FACE_KINKY))
+                style: input_style
+            }) { move ch => .Settings(.ApiKeyChanged(move ch)) }
+            v.on_key(.Enter, ui.Mods {}, .Settings(.SubmitApiKey))
+            v.row("key_actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                chip(mut v, "save_key", "save key", true, .Settings(.SubmitApiKey))
+                chip(mut v, "cancel", "cancel", false, .Settings(.CancelAuthFlow))
+            }
+            if !ai.note.is_empty() {
+                v.text("note", fit_text(ai.note, 68), quiet)
+            }
+        }
+        return
+    }
+
+    v.row("ai_header", ui.Box { h: .Fixed { pt: 32.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.text("head", "PROVIDERS & ACCOUNTS", head)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        chip(mut v, "refresh", if ai.loading { "loading..." } else { "refresh" }, false, .Settings(.RefreshProviders))
+    }
+    if !ai.note.is_empty() {
+        v.spacer("note_gap", .Fill, .Fixed { pt: 6.0 })
+        v.text("note", fit_text(ai.note, 68), quiet)
+    }
+    v.spacer("list_gap", .Fill, .Fixed { pt: 8.0 })
+    if ai.providers.is_empty() {
+        v.text("empty", if ai.loading { "connecting to opencode headless server..." } else { "no providers loaded yet" }, quiet)
+        return
+    }
+    v.scroll("providers_list", ui.Box.fill()) { mut v =>
+        for i in 0..ai.providers.len() {
+            let p = ai.providers[i]
+            let connected = !p.connections.is_empty()
+            let primary = primary_login_method(p)
+            let can_key = has_key_method(p)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center }) { mut v =>
+                v.col("about", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("name", fit_text(p.name, 28), name)
+                    v.text("status", provider_status_text(p), if connected { gold } else { quiet })
+                }
+                if connected {
+                    chip(mut v, "signout", "sign out", false, .Settings(.DisconnectProvider(i)))
+                }
+                if primary is .Some(m) {
+                    if m.kind == "key" {
+                        chip(mut v, "key", "api key", !connected, .Settings(.ConnectProviderKey(i)))
+                    } else {
+                        chip(mut v, "signin", if connected { "add" } else { "sign in" }, !connected, .Settings(.ConnectProvider(i)))
+                        if !connected && can_key {
+                            chip(mut v, "key", "key", false, .Settings(.ConnectProviderKey(i)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current: SettingsTab, art: ui.ImageId) {
     brush_tab(mut v, name, tab == current, art, .Settings(.Show(tab)))
 }
@@ -364,7 +575,8 @@ pub fn draw_settings(app: CoreApp, routes: [PluginRoute], mut v: ui.View<PanelMs
     let title = v.style(text_style(0xF2F2F2u32, 15.0, FACE_NARROW))
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Settings(.Close))
     if !app.settings.recording {
-        v.key(.Escape, ui.Mods {}, .Settings(.Close))
+        let in_auth_prompt = app.settings.tab is .Ai && (app.settings.ai.active_oauth.is_some() || !app.settings.ai.key_target_id.is_empty())
+        v.key(.Escape, ui.Mods {}, if in_auth_prompt { .Settings(.CancelAuthFlow) } else { .Settings(.Close) })
     }
     v.col("settings", ui.Box.fill().with_style(shell)) { mut v =>
         v.row("title_bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -374,12 +586,14 @@ pub fn draw_settings(app: CoreApp, routes: [PluginRoute], mut v: ui.View<PanelMs
             draw_tab(mut v, "general", .General, app.settings.tab, app.settings.art.tab)
             draw_tab(mut v, "appearance", .Appearance, app.settings.tab, app.settings.art.tab)
             draw_tab(mut v, "plugins", .Plugins, app.settings.tab, app.settings.art.tab)
+            draw_tab(mut v, "ai", .Ai, app.settings.tab, app.settings.art.tab)
         }
         v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SETTINGS_PAD, top: 20.0, right: SETTINGS_PAD, bottom: 20.0 } }) { mut v =>
             match app.settings.tab {
                 .General => draw_general(app, mut v)
                 .Appearance => draw_appearance(app, mut v)
                 .Plugins => draw_plugins(routes, mut v)
+                .Ai => draw_ai_settings(app, mut v)
             }
         }
     }

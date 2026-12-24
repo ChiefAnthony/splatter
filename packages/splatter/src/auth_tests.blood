@@ -1,0 +1,93 @@
+namespace splatter
+
+test "parse_integrations orders featured providers and skips mcp entries" {
+    let raw = "{\"location\":\"local\",\"data\":[{\"id\":\"mcp_local\",\"name\":\"Local MCP\",\"metadata\":{\"source\":\"mcp\"},\"methods\":[],\"connections\":[{\"type\":\"credential\",\"id\":\"cred_mcp\",\"label\":\"MCP\",\"method\":\"oauth\"}]},{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"methods\":[{\"id\":\"key\",\"type\":\"key\",\"label\":\"API key\"}],\"connections\":[]},{\"id\":\"custom-connected\",\"name\":\"Cloudflare\",\"methods\":[],\"connections\":[{\"type\":\"credential\",\"id\":\"cred_cf\",\"label\":\"Cloudflare\",\"method\":\"oauth\"}]},{\"id\":\"custom-disconnected\",\"name\":\"Unused\",\"methods\":[{\"id\":\"key\",\"type\":\"key\",\"label\":\"API key\"}],\"connections\":[]},{\"id\":\"openai\",\"name\":\"OpenAI\",\"methods\":[{\"id\":\"key\",\"type\":\"key\",\"label\":\"API key\"},{\"id\":\"chatgpt-browser\",\"type\":\"oauth\",\"label\":\"ChatGPT Plus/Pro\"}],\"connections\":[{\"type\":\"credential\",\"id\":\"cred_oa\",\"label\":\"ChatGPT\",\"method\":\"oauth\"}]},{\"id\":\"claude-agent\",\"name\":\"Claude Agent\",\"methods\":[{\"id\":\"claude-login\",\"type\":\"external\",\"label\":\"Claude Agent\"}],\"connections\":[{\"type\":\"credential\",\"id\":\"cred_cl\",\"label\":\"Claude Agent\",\"method\":\"external\"}]}]}"
+    let items = parse_integrations(raw)
+    assert items.len() == 4u64
+    assert items[0u64].id == "claude-agent"
+    assert items[1u64].id == "openai"
+    assert items[2u64].id == "anthropic"
+    assert items[3u64].id == "custom-connected"
+}
+
+test "primary_login_method prefers oauth over external and api key" {
+    let openai = ProviderIntegration {
+        id: "openai"
+        name: "OpenAI"
+        methods: [
+            ProviderAuthMethod { id: "key", kind: "key", label: "API key" }
+            ProviderAuthMethod { id: "chatgpt-browser", kind: "oauth", label: "ChatGPT" }
+        ]
+    }
+    let m = primary_login_method(openai)
+    assert m is .Some(picked) && picked.id == "chatgpt-browser" && picked.kind == "oauth"
+    assert has_key_method(openai)
+
+    let claude = ProviderIntegration {
+        id: "claude-agent"
+        name: "Claude Agent"
+        methods: [ProviderAuthMethod { id: "claude-login", kind: "external", label: "Claude Agent" }]
+    }
+    let cm = primary_login_method(claude)
+    assert cm is .Some(picked) && picked.kind == "external"
+    assert !has_key_method(claude)
+}
+
+test "parse_oauth_attempt and parse_oauth_status decode opencode payloads" {
+    let start_raw = "{\"data\":{\"attemptID\":\"att_123\",\"url\":\"https://example.com/auth\",\"instructions\":\"Finish in browser\",\"mode\":\"auto\"}}"
+    let att = parse_oauth_attempt("openai", "OpenAI", start_raw)
+    assert att is .Some(a) && a.attempt_id == "att_123" && a.url == "https://example.com/auth" && a.mode == "auto"
+
+    let poll_raw = "{\"data\":{\"status\":\"complete\"}}"
+    let (status, msg) = parse_oauth_status(poll_raw)
+    assert status == "complete"
+    assert msg == ""
+
+    let fail_raw = "{\"data\":{\"status\":\"failed\",\"message\":\"cancelled\"}}"
+    let (fstatus, fmsg) = parse_oauth_status(fail_raw)
+    assert fstatus == "failed"
+    assert fmsg == "cancelled"
+}
+
+test "auth request body builders escape quotes cleanly" {
+    assert oauth_connect_body("chatgpt-browser") == "{\"methodID\":\"chatgpt-browser\"}"
+    assert oauth_complete_body("  abc\"123  ") == "{\"code\":\"abc\\\"123\"}"
+    assert external_connect_body("claude-login") == "{\"methodID\":\"claude-login\"}"
+    assert key_connect_body(" sk-test ") == "{\"key\":\"sk-test\"}"
+}
+
+test "provider_status_text summarizes connected accounts" {
+    let disconnected = ProviderIntegration { id: "anthropic", name: "Anthropic" }
+    assert provider_status_text(disconnected) == "not connected"
+
+    let one = ProviderIntegration {
+        id: "openai"
+        name: "OpenAI"
+        connections: [ProviderConnection { id: "c1", label: "ChatGPT", method: "oauth" }]
+    }
+    assert provider_status_text(one) == "connected · ChatGPT"
+
+    let two = ProviderIntegration {
+        id: "openai"
+        name: "OpenAI"
+        connections: [
+            ProviderConnection { id: "c1", label: "ChatGPT", method: "oauth" }
+            ProviderConnection { id: "c2", label: "Work Key", method: "key" }
+        ]
+    }
+    assert provider_status_text(two) == "connected · ChatGPT +1"
+}
+
+test "ai settings queries stay on the built-in command instead of triggering ask" {
+    assert detect_ai_intent("ai providers").is_none()
+    assert detect_ai_intent("AI settings").is_none()
+    assert detect_ai_intent("ai sign in").is_none()
+    assert detect_ai_intent("ai login").is_none()
+    assert detect_ai_intent("ai what is blood") is .Some(i) && i.prompt == "what is blood"
+}
+
+test "ask mode routes plugin creation and self-modification intents" {
+    assert detect_ai_intent("? create a plugin for timers") is .Some(i) && i.mode == .CreatePlugin && i.prompt == "for timers"
+    assert detect_ai_intent("? modify splatter add a footer badge") is .Some(i) && i.mode == .ModifySelf && i.prompt == "add a footer badge"
+    assert detect_ai_intent("? why is blood fast") is .Some(i) && i.mode == .Ask && i.prompt == "why is blood fast"
+}

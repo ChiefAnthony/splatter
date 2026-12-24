@@ -9,7 +9,8 @@
 - Web search with `g`, `gh`, `bl` and `mdn`
 - Scratch notes saved on your Mac
 - Favorites, and a way to hide apps you never open
-- Ask AI through OpenCode with your choice of model and effort
+- Ask AI through a managed headless OpenCode engine with streaming replies and model/effort selection
+- Sign into Claude Agent, OpenAI / ChatGPT, Google AI, OpenCode, Anthropic, Gemini, and GitHub Copilot inside Settings > AI
 - AI requests keep running after you close the panel
 - Have OpenCode write plugins with `create plugin <description>`
 - TypeScript plugins that run in a sandbox
@@ -33,17 +34,15 @@
 
 ## Install
 
-Requires macOS 15 or later on Apple Silicon. The AI features also need [OpenCode](https://opencode.ai), and web links open in Google Chrome.
+Requires macOS 15 or later on Apple Silicon. Web links open in Google Chrome. AI features use [OpenCode](https://opencode.ai); you can install its headless engine and sign into your providers directly from **Settings > AI** (`Cmd+,`).
 
 ### Homebrew
 
 ```sh
-brew tap ChiefAnthony/splatter
-brew trust ChiefAnthony/splatter
-brew install --cask --no-quarantine splatter
+brew install --cask ChiefAnthony/splatter/splatter
 ```
 
-Installs `Splatter.app` into `/Applications` and links the `splatter` CLI into your Homebrew `bin` directory.
+Homebrew asks you to confirm trusting the cask the first time. Installs `Splatter.app` into `/Applications` and links the `splatter` CLI into your Homebrew `bin` directory.
 
 ### Shell installer
 
@@ -55,7 +54,7 @@ Downloads the latest release, verifies its SHA-256 checksum, installs `Splatter.
 
 ### Direct download
 
-Download `Splatter-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ChiefAnthony/splatter/releases/latest) and drag `Splatter.app` into Applications. Because releases are ad-hoc signed, run `xattr -dr com.apple.quarantine /Applications/Splatter.app` if macOS Gatekeeper blocks the first launch.
+Download `Splatter-0.2.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ChiefAnthony/splatter/releases/latest) and drag `Splatter.app` into Applications. Because releases are ad-hoc signed, run `xattr -dr com.apple.quarantine /Applications/Splatter.app` if macOS Gatekeeper blocks the first launch.
 
 ### Build from source
 

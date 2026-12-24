@@ -13,6 +13,7 @@ pub enum Action {
     OpenUrl { url: str }
     CopyText { text: str }
     OpenSettings
+    OpenAiSettings
     ToggleCompactMode
     ToggleFavorite { item_id: str }
     HideItem { item_id: str }

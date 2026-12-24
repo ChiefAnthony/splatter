@@ -300,6 +300,11 @@ pub fn execute_core_action(
             open_settings(mut app.settings)
             hide_core_panel(mut app.panel)
         }
+        .OpenAiSettings => {
+            open_settings(mut app.settings)
+            app.settings.tab = .Ai
+            hide_core_panel(mut app.panel)
+        }
         .ToggleCompactMode => {
             let _ = toggle_compact_mode(mut app.cfg)
             sync_panel_theme(mut app)
