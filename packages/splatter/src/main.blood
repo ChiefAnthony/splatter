@@ -577,13 +577,19 @@ pub fn step_runtime_msg(
         let _ = activate_self()
     }
     if query_updated || opening { rt.core.plugin_items = [] }
+    let prev_query = rt.core.panel.query.clone()
     let was_asking = is_asking(rt.core.panel)
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
     if !was_asking && is_asking(rt.core.panel) {
         let fd = models_start(rt.core.cfg.agent_cmd)
         if fd >= 0i32 { rt.models_fd = fd }
     }
-    if query_updated || opening {
+    let query_changed = rt.core.panel.query != prev_query
+    if query_changed && !query_updated {
+        rt.core.plugin_items = []
+        rebuild_results(mut rt.core, now_ts)
+    }
+    if query_updated || query_changed || opening {
         if opening && was_visible { rebuild_results(mut rt.core, now_ts) }
         refresh_plugins_for_query(mut rt)
     }

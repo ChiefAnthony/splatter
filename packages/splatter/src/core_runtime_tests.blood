@@ -119,6 +119,34 @@ test "hotkey_mods maps flags and core_panel_spec builds floating panel" {
     }
 }
 
+test "leaving ask mode rebuilds picker results with the persisted text" {
+    let app = new_core_app_with(
+        SplatterConfig {},
+        "",
+        "",
+        [],
+        sample_apps(),
+        new_frecency_store(),
+        1_000u64,
+    )
+    let _ = handle_core_msg(mut app, .SetQuery("? safari"), 1_000u64)
+    assert app.panel.results.len() == 1u64
+    assert app.panel.results[0u64].item.title == "Ask AI: safari"
+
+    let _ = handle_core_msg(mut app, .QuickAskAi, 1_000u64)
+    assert !is_asking(app.panel)
+    assert app.panel.query == "safari"
+    assert app.panel.results.len() >= 1u64
+    assert app.panel.results[0u64].item.id != "builtin:ai:ask"
+
+    let _ = handle_core_msg(mut app, .SetQuery("? safari"), 1_000u64)
+    let _ = handle_core_msg(mut app, .Dismiss, 1_000u64)
+    assert app.panel.visible
+    assert !is_asking(app.panel)
+    assert app.panel.query == "safari"
+    assert app.panel.results[0u64].item.id != "builtin:ai:ask"
+}
+
 test "SummonPanel reveals hidden core panel and refreshes results" {
     let app = new_core_app_with(
         SplatterConfig {},
