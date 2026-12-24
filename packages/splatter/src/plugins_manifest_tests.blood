@@ -1,0 +1,132 @@
+namespace splatter
+
+priv fn parse_maybe(text: str) -> Option<PluginManifest> {
+    try {
+        .Some(parse_plugin_manifest(text)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn parse_error(text: str) -> Option<ManifestError> {
+    try {
+        let _ = parse_plugin_manifest(text)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "valid full manifest with caps and keyword" {
+    let src: str = "id = \"git-search\"\nname = \"Git Search\"\ndescription = \"Search commits\"\nentry = \"src/index.ts\"\nkeyword = \"git\"\ntimeout_ms = 250\nmax_heap_bytes = 1048576\n\n[caps]\nclipboard_read = true\nclipboard_write = true\nstorage = true\nopen_url = true\n"
+    if parse_maybe(src) is .Some(m) {
+        assert m.id == "git-search"
+        assert m.name == "Git Search"
+        assert m.description == "Search commits"
+        assert m.entry == "src/index.ts"
+        assert m.keyword == "git"
+        assert m.timeout_ms == 250u64
+        assert m.max_heap_bytes == 1048576u64
+        assert m.caps.clipboard_read
+        assert m.caps.clipboard_write
+        assert m.caps.storage
+        assert m.caps.open_url
+    } else {
+        assert false
+    }
+}
+
+test "minimal manifest applies deny-by-default and defaults" {
+    let src: str = "id = \"hello\"\n"
+    if parse_maybe(src) is .Some(m) {
+        assert m.id == "hello"
+        assert m.name == "hello"
+        assert m.description == ""
+        assert m.entry == "index.ts"
+        assert m.keyword == ""
+        assert m.timeout_ms == 80u64
+        assert m.max_heap_bytes == 8388608u64
+        assert !m.caps.clipboard_read
+        assert !m.caps.clipboard_write
+        assert !m.caps.storage
+        assert !m.caps.open_url
+    } else {
+        assert false
+    }
+}
+
+test "invalid toml returns InvalidToml" {
+    assert parse_error("id = ") == .Some(ManifestError.InvalidToml)
+}
+
+test "missing or empty id returns MissingId" {
+    assert parse_error("name = \"nope\"\n") == .Some(ManifestError.MissingId)
+    assert parse_error("id = \"\"\n") == .Some(ManifestError.MissingId)
+}
+
+test "invalid id characters return InvalidId" {
+    assert parse_error("id = \"Bad\"\n") == .Some(ManifestError.InvalidId)
+    assert parse_error("id = \"has space\"\n") == .Some(ManifestError.InvalidId)
+    assert parse_error("id = \"a/b\"\n") == .Some(ManifestError.InvalidId)
+    assert parse_error("id = \"a.b\"\n") == .Some(ManifestError.InvalidId)
+}
+
+test "entry path traversal is rejected" {
+    let cases: Vec<str> = ["../x.ts", "a/../b.ts", "/abs.ts", "a\\b.ts", "", "..", "foo/.."]
+    for c in cases {
+        let src: str = "id = \"ok\"\nentry = '$c'\n"
+        assert parse_error(src) == .Some(ManifestError.InvalidEntry)
+    }
+}
+
+test "nested and double-dot filename entries are accepted" {
+    if parse_maybe("id = \"ok\"\nentry = \"src/index.ts\"\n") is .Some(m) {
+        assert m.entry == "src/index.ts"
+    } else {
+        assert false
+    }
+    if parse_maybe("id = \"ok\"\nentry = \"foo..bar.ts\"\n") is .Some(m) {
+        assert m.entry == "foo..bar.ts"
+    } else {
+        assert false
+    }
+}
+
+test "timeout clamps and rejects negatives" {
+    assert parse_error("id = \"ok\"\ntimeout_ms = -1\n") == .Some(ManifestError.InvalidTimeout)
+    if parse_maybe("id = \"ok\"\ntimeout_ms = 0\n") is .Some(a) {
+        assert a.timeout_ms == 1u64
+    } else {
+        assert false
+    }
+    if parse_maybe("id = \"ok\"\ntimeout_ms = 5000\n") is .Some(b) {
+        assert b.timeout_ms == 2000u64
+    } else {
+        assert false
+    }
+}
+
+test "max heap clamps low and high" {
+    if parse_maybe("id = \"ok\"\nmax_heap_bytes = 10\n") is .Some(lo) {
+        assert lo.max_heap_bytes == 262144u64
+    } else {
+        assert false
+    }
+    if parse_maybe("id = \"ok\"\nmax_heap_bytes = 999999999\n") is .Some(hi) {
+        assert hi.max_heap_bytes == 67108864u64
+    } else {
+        assert false
+    }
+}
+
+test "caps deny by default when table or keys missing" {
+    let src: str = "id = \"ok\"\n[caps]\nstorage = true\n"
+    if parse_maybe(src) is .Some(m) {
+        assert !m.caps.clipboard_read
+        assert !m.caps.clipboard_write
+        assert m.caps.storage
+        assert !m.caps.open_url
+    } else {
+        assert false
+    }
+}
