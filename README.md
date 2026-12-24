@@ -33,7 +33,27 @@
 
 ## Install
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.21 and the Xcode command line tools. The AI features also need [OpenCode](https://opencode.ai), and web links open in Google Chrome.
+Requires macOS 15 or later on Apple Silicon. The AI features also need [OpenCode](https://opencode.ai), and web links open in Google Chrome.
+
+### Homebrew
+
+```sh
+brew install --cask --no-quarantine ChiefAnthony/splatter/splatter
+```
+
+### Shell installer
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ChiefAnthony/splatter/master/scripts/install.sh | sh
+```
+
+### Direct download
+
+Download `Splatter-0.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/ChiefAnthony/splatter/releases/latest) and drag `Splatter.app` into Applications. Because releases are ad-hoc signed, run `xattr -dr com.apple.quarantine /Applications/Splatter.app` if macOS Gatekeeper blocks the first launch.
+
+### Build from source
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.21 and the Xcode command line tools.
 
 ```sh
 git clone https://github.com/ChiefAnthony/splatter.git
