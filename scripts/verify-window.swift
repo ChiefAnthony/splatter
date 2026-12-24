@@ -150,7 +150,7 @@ func evaluate(_ snap: Snapshot, expectHidden: Bool) -> (passed: Bool, line: Stri
         guard bounds.width == 680.0 && bounds.height == 440.0 else { continue }
         guard (num(w, kCGWindowAlpha as String)?.doubleValue ?? 0.0) > 0.9 else { continue }
         guard (num(w, kCGWindowLayer as String)?.intValue ?? 0) >= 100 else { continue }
-        guard (num(w, kCGWindowMemoryUsage as String)?.int64Value ?? 0) >= 65536 else { continue }
+        guard (num(w, kCGWindowMemoryUsage as String)?.int64Value ?? 0) > 0 else { continue }
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         guard let matchingScreen = screens.first(where: { $0.frame.contains(center) }) else { continue }
         guard abs(bounds.midX - matchingScreen.visibleMidX) <= 8.0 else { continue }

@@ -9,6 +9,7 @@ extern service SplatterMacSys {
     fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
     fn activate_self() -> i32 = "splatter_mac_activate_self"
     fn harden_floating_panel() -> i32 = "splatter_mac_harden_floating_panel"
+    fn panel_is_key() -> i32 = "splatter_mac_panel_is_key"
     fn centered_origin(w: f64, h: f64, mut out_xy: [f64]) -> i32 = "splatter_mac_centered_origin"
     fn restore_app(pid: i32) -> i32 = "splatter_mac_restore_app"
     fn install_reopen_pipe() -> i32 = "splatter_mac_install_reopen_pipe"
@@ -37,6 +38,10 @@ pub fn activate_self() -> bool needs { SplatterMacSys } {
 
 pub fn harden_floating_panel() -> bool needs { SplatterMacSys } {
     SplatterMacSys.harden_floating_panel() == 0i32
+}
+
+pub fn panel_is_key() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.panel_is_key() > 0i32
 }
 
 pub fn centered_panel_origin(w: f32, h: f32) -> Option<ui.app.Point> needs { SplatterMacSys } {

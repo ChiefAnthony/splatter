@@ -16,6 +16,7 @@ pub struct SplatterRuntime {
     pub needs_glass_sync: bool = false
     pub needs_recenter: bool = false
     pub needs_activate: bool = false
+    pub ignore_policy_blur: bool = false
 }
 
 pub fn default_config() -> SplatterConfig {
@@ -113,7 +114,15 @@ pub fn step_runtime_msg(
 ) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
     if msg is .PollAppWatcher {
         rt.poll_watcher_due = true
+        rt.ignore_policy_blur = false
         return
+    }
+    if msg is .FocusChanged(focused) && !focused {
+        if rt.ignore_policy_blur || panel_is_key() {
+            rt.ignore_policy_blur = false
+            rt.needs_activate = true
+            return
+        }
     }
     let was_visible = rt.core.panel.visible
     let query_updated = match msg {
@@ -298,11 +307,12 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
             })
             if applied {
                 let _ = harden_floating_panel()
-                let _ = activate_self()
+                rt.ignore_policy_blur = true
+                let activated = activate_self()
                 rt.reopen_fd = install_reopen_pipe()
                 rt.styled_once = true
                 rt.needs_recenter = false
-                rt.needs_activate = false
+                rt.needs_activate = !activated
                 runner.wake_now()
             }
         } else {
@@ -327,9 +337,11 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
                 rt.needs_recenter = false
             }
             if rt.needs_activate && rt.core.panel.visible {
-                let _ = harden_floating_panel()
-                let _ = activate_self()
-                rt.needs_activate = false
+                if activate_self() {
+                    rt.needs_activate = false
+                } else {
+                    runner.wake_now()
+                }
             }
         }
         if rt.poll_watcher_due {

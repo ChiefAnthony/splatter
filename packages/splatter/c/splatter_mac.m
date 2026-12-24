@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -264,6 +265,33 @@ int32_t splatter_mac_centered_origin(double w, double h, double *out_xy, size_t 
     if (!out_xy || out_cap < 2 || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0) {
         return -1;
     }
+    if (!NSApp) {
+        CGDirectDisplayID main_id = CGMainDisplayID();
+        CGRect main_b = CGDisplayBounds(main_id);
+        if (main_b.size.width <= 0.0 || main_b.size.height <= 0.0) {
+            return -2;
+        }
+        CGDirectDisplayID target_id = main_id;
+        CGEventRef ev = CGEventCreate(NULL);
+        if (ev) {
+            CGPoint pt = CGEventGetLocation(ev);
+            CFRelease(ev);
+            CGDirectDisplayID hit = 0;
+            uint32_t count = 0;
+            if (CGGetDisplaysWithPoint(pt, 1, &hit, &count) == kCGErrorSuccess && count > 0) {
+                target_id = hit;
+            }
+        }
+        CGRect tb = CGDisplayBounds(target_id);
+        if (tb.size.width <= 0.0 || tb.size.height <= 0.0) {
+            return -3;
+        }
+        double appkit_y = main_b.size.height - (tb.origin.y + tb.size.height);
+        double vis_h = tb.size.height > 30.0 ? (tb.size.height - 30.0) : tb.size.height;
+        out_xy[0] = round(tb.origin.x + (tb.size.width - w) * 0.5);
+        out_xy[1] = round(appkit_y + (vis_h - h) * 0.68);
+        return 0;
+    }
     @autoreleasepool {
         NSArray<NSScreen *> *screens = [NSScreen screens];
         if (!screens || screens.count == 0) {
@@ -301,7 +329,9 @@ int32_t splatter_mac_harden_floating_panel(void) {
         if (!NSApp) {
             return -1;
         }
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
         NSWindowCollectionBehavior behavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorFullScreenAuxiliary |
@@ -324,20 +354,38 @@ int32_t splatter_mac_harden_floating_panel(void) {
     }
 }
 
+int32_t splatter_mac_panel_is_key(void) {
+    @autoreleasepool {
+        if (!NSApp || ![NSApp isActive]) {
+            return 0;
+        }
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]] && [win isVisible] && [win isKeyWindow]) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
 int32_t splatter_mac_activate_self(void) {
     @autoreleasepool {
         if (!NSApp) {
             return -1;
         }
         splatter_mac_harden_floating_panel();
-        [NSApp activateIgnoringOtherApps:YES];
+        int32_t activated_visible = 0;
         for (NSWindow *win in [NSApp windows]) {
             if ([win isKindOfClass:[NSPanel class]] && [win isVisible]) {
+                if (!activated_visible) {
+                    [NSApp activateIgnoringOtherApps:YES];
+                }
                 [win orderFrontRegardless];
                 [win makeKeyWindow];
+                activated_visible = 1;
             }
         }
-        return 0;
+        return activated_visible ? 0 : -2;
     }
 }
 
