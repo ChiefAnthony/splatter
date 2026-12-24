@@ -1,0 +1,114 @@
+namespace splatter
+
+test "encode_frecency and decode_frecency round-trip and reject bad lengths" {
+    let e: FrecencyEntry = FrecencyEntry { count: 7u64, last_ts: 1_700_000_000_123u64 }
+    let raw: Vec<u8> = encode_frecency(e)
+    assert raw.len() == 16u64
+    assert std.bytes.load_u64_le(raw.view_of(), 0u64) == 7u64
+    assert std.bytes.load_u64_le(raw.view_of(), 8u64) == 1_700_000_000_123u64
+    let decoded: Option<FrecencyEntry> = decode_frecency(raw.view_of())
+    if decoded is Option.Some(got) {
+        assert got == e
+    } else {
+        assert false
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert decode_frecency(empty.view_of()) is Option.None
+    let short: Vec<u8> = Vec.with_capacity<u8>(15u64)
+    for i in 0u64..15u64 { short.push(i.to_u8()) }
+    assert decode_frecency(short.view_of()) is Option.None
+    let long: Vec<u8> = Vec.with_capacity<u8>(17u64)
+    for i in 0u64..17u64 { long.push(i.to_u8()) }
+    assert decode_frecency(long.view_of()) is Option.None
+}
+
+test "record_use increments count and keeps timestamp monotonic" {
+    let store: FrecencyStore = new_frecency_store()
+    let first: FrecencyEntry = record_use(mut store, "app:notes", 1_000u64)
+    assert first.count == 1u64 && first.last_ts == 1_000u64
+    let second: FrecencyEntry = record_use(mut store, "app:notes", 2_500u64)
+    assert second.count == 2u64 && second.last_ts == 2_500u64
+    let older: FrecencyEntry = record_use(mut store, "app:notes", 1_200u64)
+    assert older.count == 3u64 && older.last_ts == 2_500u64
+    let other: FrecencyEntry = record_use(mut store, "app:safari", 900u64)
+    assert other.count == 1u64 && other.last_ts == 900u64
+    assert store.entries.len() == 2u64
+    if store.entries.lookup_str("app:notes") is Option.Some(cur) {
+        assert cur == older
+    } else {
+        assert false
+    }
+}
+
+test "frecency_boost decays across recency windows and caps overflow" {
+    let store: FrecencyStore = new_frecency_store()
+    let t0: u64 = 1_000_000u64
+    assert frecency_boost(store, "missing", t0) == 0i64
+    let _ = record_use(mut store, "recent", t0)
+    let _ = record_use(mut store, "recent", t0)
+    assert frecency_boost(store, "recent", t0) == 80i64
+    assert frecency_boost(store, "recent", t0 + 3_599u64) == 80i64
+    assert frecency_boost(store, "recent", t0 + 3_600u64) == 40i64
+    assert frecency_boost(store, "recent", t0 + 86_399u64) == 40i64
+    assert frecency_boost(store, "recent", t0 + 86_400u64) == 20i64
+    assert frecency_boost(store, "recent", t0 + 604_799u64) == 20i64
+    assert frecency_boost(store, "recent", t0 + 604_800u64) == 10i64
+    assert frecency_boost(store, "recent", t0 + 99_999_999u64) == 10i64
+    assert frecency_boost(store, "recent", t0 - 100u64) == 80i64
+    let _ = record_use(mut store, "single", t0)
+    assert frecency_boost(store, "single", t0) == 40i64
+    assert frecency_boost(store, "single", t0 + 3_600u64) == 20i64
+    assert frecency_boost(store, "single", t0 + 86_400u64) == 10i64
+    assert frecency_boost(store, "single", t0 + 604_800u64) == 5i64
+    store.entries.insert("zero", FrecencyEntry { count: 0u64, last_ts: t0 })
+    assert frecency_boost(store, "zero", t0) == 0i64
+    store.entries.insert("huge", FrecencyEntry { count: std.u64.MAX, last_ts: t0 })
+    assert frecency_boost(store, "huge", t0) == std.i64.MAX
+}
+
+test "frecency KV store persists across close and reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("splatter_kv_")?
+        let db_dir: str = std.r#test.TempDir.path(td)
+        let initial: FrecencyStore = load_frecency_from_kv(db_dir)
+        assert initial.entries.len() == 0u64
+        let e1: FrecencyEntry = FrecencyEntry { count: 3u64, last_ts: 42u64 }
+        let e2: FrecencyEntry = FrecencyEntry { count: 9u64, last_ts: 1_700_000_000u64 }
+        assert save_frecency_entry_to_kv(db_dir, "app:safari", e1)
+        assert save_frecency_entry_to_kv(db_dir, "app:notes", e2)
+        let loaded: FrecencyStore = load_frecency_from_kv(db_dir)
+        assert loaded.entries.len() == 2u64
+        if loaded.entries.lookup_str("app:safari") is Option.Some(got1) {
+            assert got1 == e1
+        } else {
+            assert false
+        }
+        if loaded.entries.lookup_str("app:notes") is Option.Some(got2) {
+            assert got2 == e2
+        } else {
+            assert false
+        }
+        let batch_store: FrecencyStore = new_frecency_store()
+        batch_store.entries.insert("app:mail", FrecencyEntry { count: 4u64, last_ts: 99u64 })
+        batch_store.entries.insert("app:safari", FrecencyEntry { count: 8u64, last_ts: 123u64 })
+        assert save_all_frecency_to_kv(db_dir, batch_store)
+        let reloaded: FrecencyStore = load_frecency_from_kv(db_dir)
+        assert reloaded.entries.len() == 3u64
+        if reloaded.entries.lookup_str("app:mail") is Option.Some(m) {
+            assert m.count == 4u64 && m.last_ts == 99u64
+        } else {
+            assert false
+        }
+        if reloaded.entries.lookup_str("app:safari") is Option.Some(s) {
+            assert s.count == 8u64 && s.last_ts == 123u64
+        } else {
+            assert false
+        }
+        if reloaded.entries.lookup_str("app:notes") is Option.Some(n) {
+            assert n == e2
+        } else {
+            assert false
+        }
+        std.r#test.TempDir.close(move td)?
+    }
+}
