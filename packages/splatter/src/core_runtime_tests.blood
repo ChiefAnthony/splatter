@@ -102,11 +102,20 @@ test "hotkey_mods maps flags and core_panel_spec builds floating panel" {
     let spec = core_panel_spec()
     match spec.kind {
         .FloatingPanel { size, focus, close, visible, .. } => {
-            assert size.w == 680.0
-            assert size.h == 440.0
-            assert focus is .NonActivating
+            assert focus is .Activating
+            assert size.w == PANEL_WIDTH
+            assert size.h == PANEL_HEIGHT
             assert close is .Hide
-            assert visible
+            assert visible == true
+        }
+        _ => assert false,
+    }
+    let hidden_spec = core_panel_spec_for(false)
+    match hidden_spec.kind {
+        .FloatingPanel { focus, close, visible, .. } => {
+            assert focus is .Activating
+            assert close is .Hide
+            assert visible == false
         }
         _ => assert false,
     }
