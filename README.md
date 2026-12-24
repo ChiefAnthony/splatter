@@ -42,8 +42,6 @@ Requires macOS 15 or later on Apple Silicon. Web links open in Google Chrome. AI
 brew install --cask ChiefAnthony/splatter/splatter
 ```
 
-Homebrew asks you to confirm trusting the cask the first time. Installs `Splatter.app` into `/Applications` and links the `splatter` CLI into your Homebrew `bin` directory.
-
 ### Shell installer
 
 ```sh
