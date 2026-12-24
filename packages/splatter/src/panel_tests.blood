@@ -1,0 +1,188 @@
+namespace splatter
+
+priv fn test_item(id: str, title: str, action: Action) -> CommandItem {
+    CommandItem {
+        id: id.clone()
+        title: title.clone()
+        subtitle: "subtitle"
+        keywords: ""
+        icon_path: ""
+        source: ItemSource.Builtin
+        action: action.clone()
+    }
+}
+
+priv fn test_ranked(id: str, title: str, action: Action) -> RankedItem {
+    RankedItem {
+        item: test_item(id, title, action)
+        score: 10
+        match_positions: []
+    }
+}
+
+priv fn three_results() -> Vec<RankedItem> {
+    let items: Vec<RankedItem> = [
+        test_ranked("a", "Alpha", .OpenUrl { url: "https://alpha.example" }),
+        test_ranked("b", "Beta", .CopyText { text: "copy me" }),
+        test_ranked("c", "Gamma", .ToggleGlass),
+    ]
+    items
+}
+
+test "new panel state mirrors config and starts visible with empty query" {
+    let cfg = SplatterConfig {
+        liquid_glass: false
+        corner_radius: 12.5
+        glass_tint_rgb: 0x112233u32
+        glass_tint_alpha: 0.5
+    }
+    let s = new_panel_state(cfg)
+    assert s.visible
+    assert !s.liquid_glass
+    assert s.corner_radius == 12.5
+    assert s.glass_tint_rgb == 0x112233u32
+    assert s.glass_tint_alpha == 0.5
+    assert s.selected == 0
+    assert s.query == ""
+    assert s.field.value == ""
+    assert s.results.len() == 0
+}
+
+test "MoveUp and MoveDown wrap around and no-op when empty" {
+    let empty = new_panel_state(SplatterConfig {})
+    let r1 = update_panel(mut empty, .MoveUp)
+    assert r1 is .None
+    let r2 = update_panel(mut empty, .MoveDown)
+    assert r2 is .None
+    assert empty.selected == 0
+
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    assert s.results.len() == 3
+    assert s.selected == 0
+    let _ = update_panel(mut s, .MoveUp)
+    assert s.selected == 2
+    let _ = update_panel(mut s, .MoveUp)
+    assert s.selected == 1
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 2
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 0
+}
+
+test "HotkeyPressed toggles visibility and resets selection when shown" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .SetQuery("al"))
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.visible
+    assert s.selected == 1
+
+    let _ = update_panel(mut s, .HotkeyPressed)
+    assert !s.visible
+
+    let _ = update_panel(mut s, .HotkeyPressed)
+    assert s.visible
+    assert s.selected == 0
+    assert s.field.selected() == "al"
+}
+
+test "Dismiss and Blur hide the panel" {
+    let s = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut s, .Dismiss)
+    assert !s.visible
+    let _ = update_panel(mut s, .HotkeyPressed)
+    assert s.visible
+    let _ = update_panel(mut s, .Blur)
+    assert !s.visible
+}
+
+test "ActivateSelected and ActivateIndex return in-bounds actions and None otherwise" {
+    let empty = new_panel_state(SplatterConfig {})
+    let none_selected = update_panel(mut empty, .ActivateSelected)
+    assert none_selected is .None
+    let none_index = update_panel(mut empty, .ActivateIndex(0u64))
+    assert none_index is .None
+
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+
+    let r0 = update_panel(mut s, .ActivateSelected)
+    let .Some(a0) = r0 else { assert false; return }
+    assert a0 == .OpenUrl { url: "https://alpha.example" }
+
+    let _ = update_panel(mut s, .MoveDown)
+    let r1 = update_panel(mut s, .ActivateSelected)
+    let .Some(a1) = r1 else { assert false; return }
+    assert a1 == .CopyText { text: "copy me" }
+
+    let r2 = update_panel(mut s, .ActivateIndex(2u64))
+    let .Some(a2) = r2 else { assert false; return }
+    assert a2 == .ToggleGlass
+
+    let r3 = update_panel(mut s, .ActivateIndex(3u64))
+    assert r3 is .None
+    let r4 = update_panel(mut s, .ActivateIndex(99u64))
+    assert r4 is .None
+}
+
+test "QuickToggleGlass returns ToggleGlass action" {
+    let s = new_panel_state(SplatterConfig {})
+    let r = update_panel(mut s, .QuickToggleGlass)
+    assert r is .Some(.ToggleGlass)
+}
+
+test "SetQuery updates query text and resets selection" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 1
+
+    let _ = update_panel(mut s, .SetQuery("gam"))
+    assert s.query == "gam"
+    assert s.field.value == "gam"
+    assert s.selected == 0
+
+    let _ = update_panel(mut s, .MoveDown)
+    let change = ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 3u64, caret: 3u64 }
+        text: "ma"
+    }
+    let _ = update_panel(mut s, .QueryChanged(move change))
+    assert s.query == "gamma"
+    assert s.field.value == "gamma"
+    assert s.selected == 0
+}
+
+test "set_panel_results clamps selected when result count shrinks" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .MoveUp)
+    assert s.selected == 2
+
+    let two: Vec<RankedItem> = [
+        test_ranked("a", "Alpha", .Noop),
+        test_ranked("b", "Beta", .Noop),
+    ]
+    set_panel_results(mut s, move two)
+    assert s.results.len() == 2
+    assert s.selected == 1
+
+    let none: Vec<RankedItem> = []
+    set_panel_results(mut s, move none)
+    assert s.results.len() == 0
+    assert s.selected == 0
+}
+
+priv fn panel_msg_is_app_ready<T: std.Clone + std.Storable>() -> bool { true }
+
+test "PanelMsg is Clone and Storable for ui.app and draw_panel builds a view" {
+    assert panel_msg_is_app_ready<PanelMsg>()
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let v = ui.View.empty<PanelMsg>(680.0, 440.0)
+    v.begin()
+    draw_panel(s, mut v)
+    assert v.node_count() > 0u64
+}
