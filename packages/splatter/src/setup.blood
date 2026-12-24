@@ -1,0 +1,833 @@
+/// First-run setup: pick a shortcut, open what you need, see Ask AI build plugins, then hit the shortcut for real.
+namespace splatter
+
+pub const SETUP_WIDTH: f32 = 780.0
+pub const SETUP_HEIGHT: f32 = 520.0
+priv const KEY_ROW_W: f32 = 350.0
+priv const WIPE_NS: u64 = 170_000_000u64
+priv const VALVE_NAMES: [str; 2] = ["Start at login", "Clipboard"]
+priv const VALVE_NOTES: [str; 2] = ["Splatter starts with your Mac.", "Plugins can read what you copy."]
+priv const ASK_LINES: [str; 3] = ["make a plugin that converts unix time", "make a plugin that flips a coin", "make a plugin that builds passwords"]
+priv const ASK_NAMES: [str; 3] = ["Unix time", "Coin flip", "Passwords"]
+
+@derive(Copy, Eq, Show)
+pub enum SetupStep {
+    Welcome
+    Bind
+    Access
+    Ask
+    Done
+}
+
+@derive(Copy)
+pub enum SetupMsg {
+    Tick
+    Next
+    Back
+    Close
+    Mute
+    Hover(u64)
+    Unhover(u64)
+    Held(ui.Mods)
+    Record(HotkeySpec)
+    BadKey
+    Valve(u64)
+    Hit
+}
+
+@derive(Copy)
+priv enum Cue {
+    Fall
+    Impact
+    Land
+    Go(SetupStep)
+    KeyDown(u64)
+    KeysUp
+    Launch
+    Flow(u64)
+    Type(u64)
+    Think
+    Grow
+    Alive
+    Beat
+}
+
+@derive(Copy)
+priv struct Timed { at: u64, cue: Cue }
+
+/// Plays the splash from one frame to another. `ease` above 1 starts fast, below 1 starts slow.
+@derive(Copy)
+priv struct Reel { from: f32, to: f32, start: u64, ns: u64, ease: f32 = 1.0 }
+
+@derive(Copy)
+priv struct Wipe { start: u64, next: Option<SetupStep> }
+
+@derive(Copy)
+pub struct Drop { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub size: i32 }
+
+pub struct SoundCue { pub name: str, pub volume: f32, pub rate: f32, pub pan: f32 }
+
+@derive(Copy)
+pub enum KeySize {
+    One
+    Mod
+    Space
+}
+
+/// One key as it stands now, in grid pixels.
+pub struct KeyCap {
+    pub label: str
+    pub size: KeySize
+    pub press: f32
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct SetupArt {
+    pub word: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub tag: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub tab: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub row: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub stage: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub veil: ui.ImageId = ui.ImageId { raw: 0u32 }
+}
+
+pub struct SetupState {
+    pub open: bool = false
+    pub step: SetupStep = .Welcome
+    pub hotkey: HotkeySpec = HotkeySpec {}
+    pub on: [bool; 2] = [false, false]
+    pub muted: bool = false
+    pub note: str = ""
+    pub warn: bool = false
+    pub now: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub landed: bool = false
+    pub landed_at: u64 = 0u64
+    pub frame: f32 = -1.0
+    pub drops: Vec<Drop> = []
+    pub turn: [f32; 2] = [0.0, 0.0]
+    pub flow: [f32; 2] = [0.0, 0.0]
+    pub rail: f32 = 0.0
+    pub typed: u64 = 0u64
+    pub grown: u64 = 0u64
+    pub grown_at: u64 = 0u64
+    pub thinking_at: u64 = 0u64
+    pub sounds: Vec<SoundCue> = []
+    pub wants_focus: bool = false
+    pub art: SetupArt = SetupArt {}
+    priv held: ui.Mods = ui.Mods {}
+    priv down: u64 = 0u64
+    priv press: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    priv nope_at: u64 = 0u64
+    priv hover: u64 = 0u64
+    priv asking: u64 = 0u64
+    priv reel: Option<Reel> = .None
+    priv wipe: Option<Wipe> = .None
+    priv cues: Vec<Timed> = []
+    priv seed: u64 = 0x9E3779B9u64
+}
+
+/// Work for the runtime once the state is updated.
+@derive(Copy, Eq, Show)
+pub struct SetupEffects {
+    pub hotkey: bool = false
+    pub login: bool = false
+    pub clipboard: bool = false
+    pub launch: bool = false
+    pub close: bool = false
+}
+
+pub fn secs(ns: u64) -> f32 { ns.to_f32() / 1_000_000_000.0 }
+
+pub fn step_index(step: SetupStep) -> i32 {
+    match step {
+        .Welcome | .Bind => 0i32
+        .Access => 1i32
+        .Ask | .Done => 2i32
+    }
+}
+
+pub fn step_name(step: SetupStep) -> str {
+    match step {
+        .Welcome => "welcome"
+        .Bind => "bind"
+        .Access => "access"
+        .Ask => "ask"
+        .Done => "done"
+    }
+}
+
+pub fn open_setup(mut s: SetupState, hotkey: HotkeySpec, login: bool, clipboard: bool, now: u64) {
+    let art = s.art
+    let muted = s.muted
+    s = SetupState { open: true, hotkey, on: [login, clipboard], art, muted, now, opened: now }
+    for i in 0u64..2u64 {
+        let set: f32 = if s.on[i] { 1.0 } else { 0.0 }
+        s.turn[i] = set
+        s.flow[i] = set
+    }
+    s.after(250u64, .Fall)
+}
+
+priv fn SetupState.after(mut s: SetupState, ms: u64, cue: Cue) {
+    s.cues.push(Timed { at: s.now + ms * 1_000_000u64, cue })
+}
+
+/// `x` is where on the window the sound comes from, so it plays on that side.
+priv fn SetupState.sound(mut s: SetupState, name: str, volume: f32, rate: f32 = 1.0, x: f32 = 390.0) {
+    if s.muted { return }
+    s.sounds.push(SoundCue { name: name.clone(), volume, rate, pan: std.f32.clamp((x - 390.0) / 480.0, -0.7, 0.7) })
+}
+
+priv fn SetupState.chance(mut s: SetupState) -> f32 {
+    s.seed = (s.seed * 1103515245u64 + 12345u64) % 2147483648u64
+    s.seed.to_f32() / 2147483648.0
+}
+
+priv fn SetupState.burst(mut s: SetupState, x: f32, y: f32, n: u64) {
+    for _i in 0u64..n {
+        let angle = -std.f32.PI * s.chance()
+        let speed = 40.0 + 210.0 * s.chance()
+        let roll = s.chance()
+        s.drops.push(Drop {
+            x, y, vx: std.f32.cos(angle) * speed, vy: std.f32.sin(angle) * speed - 30.0
+            size: if roll < 0.15 { 4i32 } else if roll < 0.5 { 2i32 } else { 1i32 }
+        })
+    }
+}
+
+priv fn SetupState.go(mut s: SetupState, next: SetupStep) {
+    s.wipe = .Some(Wipe { start: s.now, next: .Some(next) })
+}
+
+priv fn SetupState.enter(mut s: SetupState, step: SetupStep) {
+    s.step = step
+    s.cues = []
+    s.drops = []
+    s.held = ui.Mods {}
+    s.down = 0u64
+    s.nope_at = 0u64
+    s.typed = 0u64
+    s.grown = 0u64
+    s.asking = 0u64
+    s.thinking_at = 0u64
+    s.note = ""
+    s.warn = false
+    s.landed = step is .Welcome
+    s.reel = .None
+    s.wants_focus = true
+    match step {
+        .Welcome => s.frame = 58.0
+        .Bind => s.praise()
+        .Access => ()
+        .Ask => s.type_line()
+        .Done => {
+            s.frame = 84.0
+            s.sound("suck", 0.8, 0.8)
+            s.reel = .Some(Reel { from: 84.0, to: 0.0, start: s.now, ns: 700_000_000u64, ease: 0.67 })
+            s.after(790u64, .Alive)
+        }
+    }
+}
+
+/// What the picked shortcut runs into, if anything.
+priv fn SetupState.praise(mut s: SetupState) {
+    let spec = format_hotkey_spec(s.hotkey)
+    s.warn = spec == "cmd+space" || spec == "ctrl+space"
+    s.note = match spec {
+        "cmd+space" => "Spotlight has this one. Turn its shortcut off in System Settings, Keyboard."
+        "ctrl+space" => "macOS can use this to switch keyboard languages."
+        _ => "Good pick. Press other keys to change it."
+    }
+}
+
+priv fn SetupState.nope(mut s: SetupState, note: str) {
+    s.sound("nope", 0.8)
+    s.nope_at = s.now
+    s.held = ui.Mods {}
+    s.warn = true
+    if !note.is_empty() { s.note = note.clone() }
+}
+
+/// Puts the shortcut back after another app turned out to own the new one.
+pub fn refuse_hotkey(mut s: SetupState, wanted: HotkeySpec, old: HotkeySpec) {
+    s.hotkey = old
+    s.nope("Another app already uses ${bind_name(wanted)}.")
+}
+
+pub fn refuse_login(mut s: SetupState) {
+    s.on[0u64] = false
+    s.nope("macOS said no. Allow Splatter in System Settings, General, Login Items.")
+}
+
+priv fn SetupState.type_line(mut s: SetupState) {
+    s.typed = 0u64
+    let line = ASK_LINES[s.asking]
+    for k in 0u64..line.len() { s.after(120u64 + (k + 1u64) * 17u64, .Type(k + 1u64)) }
+    s.after(280u64 + line.len() * 17u64, .Think)
+}
+
+priv fn mod_count(m: ui.Mods) -> u64 {
+    let n: u64 = 0u64
+    for on in [m.ctrl, m.opt, m.shift, m.cmd] { if on { n += 1u64 } }
+    n
+}
+
+/// Slams the keys down one after another, then lets go.
+priv fn SetupState.strike(mut s: SetupState, launch: bool) {
+    let kept: Vec<Timed> = []
+    for t in s.cues {
+        let key = match t.cue { .KeyDown(_) | .KeysUp | .Launch => true, _ => false }
+        if !key { kept.push(t) }
+    }
+    s.cues = move kept
+    s.held = ui.Mods {}
+    s.down = 0u64
+    let n = mod_count(hotkey_mods(s.hotkey)) + 1u64
+    for i in 1u64..n + 1u64 { s.after(i * 55u64 - 35u64, .KeyDown(i)) }
+    if launch { s.after(n * 55u64 + 90u64, .Launch) }
+    s.after(n * 55u64 + 220u64, .KeysUp)
+}
+
+priv fn SetupState.play_cue(mut s: SetupState, cue: Cue, mut fx: SetupEffects) {
+    match cue {
+        .Fall => {
+            s.reel = .Some(Reel { from: 0.0, to: 12.0, start: s.now, ns: 300_000_000u64 })
+            s.after(300u64, .Impact)
+        }
+        .Impact => {
+            s.sound("impact", 0.8)
+            s.reel = .Some(Reel { from: 12.0, to: 58.0, start: s.now, ns: 1_300_000_000u64, ease: 2.2 })
+            s.after(480u64, .Land)
+        }
+        .Land => {
+            s.landed = true
+            s.landed_at = s.now
+            s.sound("stamp", 0.7)
+        }
+        .Go(step) => s.go(step)
+        .KeyDown(i) => {
+            s.down = i
+            s.sound("keydown", 0.8, 1.12 - i.to_f32() * 0.07, 200.0 + i.to_f32() * 110.0)
+            if i == mod_count(hotkey_mods(s.hotkey)) + 1u64 {
+                s.burst(250.0, if s.step is .Done { 172.0 } else { 122.0 }, 90u64)
+            }
+        }
+        .KeysUp => {
+            s.down = 0u64
+            s.sound("keyup", 0.5)
+        }
+        .Launch => {
+            s.sound("impact", 0.6, 1.25)
+            fx.launch = true
+            fx.close = true
+        }
+        .Flow(i) => {
+            if s.on[i] { s.sound("flow", 0.5, if s.on[0u64] && s.on[1u64] { 1.16 } else { 1.0 }, 260.0) }
+        }
+        .Type(n) => {
+            s.typed = n
+            let ch = ASK_LINES[s.asking].byte(n - 1u64)
+            if ch != ' ' { s.sound("tick", 0.3, 0.9 + (ch % 9u8).to_f32() * 0.05, 140.0 + n.to_f32() * 10.0) }
+        }
+        .Think => {
+            s.thinking_at = s.now
+            s.sound("beat", 0.7, 1.0 + s.asking.to_f32() * 0.08)
+            s.after(720u64, .Grow)
+        }
+        .Grow => {
+            s.thinking_at = 0u64
+            s.sound("stamp", 0.8, 0.9 + s.grown.to_f32() * 0.14)
+            s.burst(195.0, 119.0 + s.grown.to_f32() * 27.0, 70u64)
+            s.grown += 1u64
+            s.grown_at = s.now
+            if s.grown < 3u64 {
+                s.asking += 1u64
+                s.type_line_after(300u64)
+            }
+        }
+        .Alive => {
+            s.landed = true
+            s.landed_at = s.now
+            s.frame = -1.0
+            s.sound("beat", 0.9)
+            s.after(1000u64, .Beat)
+        }
+        .Beat => s.sound("beat", 0.7)
+    }
+}
+
+priv fn SetupState.type_line_after(mut s: SetupState, ms: u64) {
+    let now = s.now
+    s.now += ms * 1_000_000u64
+    let shown = s.typed
+    s.type_line()
+    s.typed = shown
+    s.now = now
+}
+
+priv fn slide(at: f32, to: f32, step: f32) -> f32 {
+    if at < to { std.f32.min(to, at + step) } else { std.f32.max(to, at - step) }
+}
+
+/// The wheel clicks five times on its way round.
+priv fn notch(turn: f32) -> u64 { (turn * 5.0 + 0.001).to_u64() }
+
+priv fn SetupState.tick(mut s: SetupState, dt: f32, mut fx: SetupEffects) {
+    let due: Vec<Cue> = []
+    let later: Vec<Timed> = []
+    for t in s.cues { if t.at <= s.now { due.push(t.cue) } else { later.push(t) } }
+    s.cues = move later
+    for cue in due { s.play_cue(cue, mut fx) }
+    if s.reel is .Some(r) {
+        let p = ui.clamp01(secs(s.now - r.start) / secs(r.ns))
+        s.frame = r.from + (r.to - r.from) * (1.0 - std.f32.pow(1.0 - p, r.ease))
+        if p >= 1.0 { s.reel = .None }
+    }
+    if s.wipe is .Some(w) {
+        let elapsed = s.now - w.start
+        if w.next is .Some(step) && elapsed >= WIPE_NS {
+            s.wipe = .Some(Wipe { start: w.start, next: .None })
+            s.enter(step)
+        }
+        if elapsed >= WIPE_NS * 2u64 { s.wipe = .None }
+    }
+    for i in 0u64..2u64 {
+        let was = notch(s.turn[i])
+        if s.on[i] {
+            s.turn[i] = slide(s.turn[i], 1.0, dt / 0.5)
+            if s.turn[i] > 0.45 { s.flow[i] = slide(s.flow[i], 1.0, dt / 0.35) }
+        } else {
+            s.turn[i] = slide(s.turn[i], 0.0, dt / 0.4)
+            s.flow[i] = slide(s.flow[i], 0.0, dt / 0.25)
+        }
+        let at = notch(s.turn[i])
+        if at != was {
+            let stop = at == 0u64 || at == 5u64
+            s.sound(if stop { "keydown" } else { "detent" }, 0.75, 0.82 + at.to_f32() * 0.07, 270.0)
+        }
+    }
+    s.rail = slide(s.rail, step_index(s.step).to_f32() * 0.5, dt / 0.35)
+    let held = mod_count(s.held)
+    for i in 0u64..5u64 {
+        let down = if held > 0u64 { i < held } else { i < s.down }
+        s.press[i] = slide(s.press[i], if down { 1.0 } else { 0.0 }, dt / 0.06)
+    }
+    let flying: Vec<Drop> = []
+    for d in s.drops {
+        let vy = d.vy + 420.0 * dt
+        let next = Drop { x: d.x + d.vx * dt, y: d.y + vy * dt, vy, ..d }
+        if next.y < 264.0 { flying.push(next) }
+    }
+    s.drops = move flying
+}
+
+/// Set `now` before calling.
+pub fn update_setup(mut s: SetupState, msg: SetupMsg, dt: f32) -> SetupEffects {
+    let fx = SetupEffects {}
+    match msg {
+        .Tick => s.tick(dt, mut fx)
+        .Close => fx.close = true
+        .Mute => s.muted = !s.muted
+        .Hover(id) => {
+            if s.hover != id { s.sound("tick", 0.25, 1.1, if id == 1u64 { 660.0 } else { 390.0 }) }
+            s.hover = id
+        }
+        .Unhover(id) => { if s.hover == id { s.hover = 0u64 } }
+        .Next => {
+            if s.wipe.is_some() { return fx }
+            match s.step {
+                .Welcome => {
+                    if !s.landed { return fx }
+                    s.landed = false
+                    s.sound("impact", 0.5, 0.75)
+                    s.reel = .Some(Reel { from: std.f32.max(58.0, s.frame), to: 84.0, start: s.now, ns: 520_000_000u64 })
+                    s.after(300u64, .Go(.Bind))
+                }
+                .Bind => { s.sound("stamp", 0.55, 0.92, 660.0); s.go(.Access) }
+                .Access => { s.sound("stamp", 0.55, 1.0, 660.0); s.go(.Ask) }
+                .Ask => { s.sound("stamp", 0.55, 1.08, 660.0); s.go(.Done) }
+                .Done => { if s.landed { s.strike(true) } }
+            }
+        }
+        .Back => {
+            if s.wipe.is_some() { return fx }
+            let prior: Option<SetupStep> = match s.step {
+                .Bind => .Some(.Welcome)
+                .Access => .Some(.Bind)
+                .Ask => .Some(.Access)
+                _ => .None
+            }
+            if prior is .Some(step) {
+                s.sound("tick", 0.5, 0.8, 120.0)
+                s.go(step)
+            }
+        }
+        .Held(mods) => {
+            let was = mod_count(s.held)
+            let n = mod_count(mods)
+            if n > was { s.sound("keydown", 0.7, 0.9 + n.to_f32() * 0.1, 200.0 + n.to_f32() * 80.0) }
+            if n < was { s.sound("keyup", 0.4, 0.9 + n.to_f32() * 0.1) }
+            s.held = mods
+            if s.step is .Bind {
+                if n == 0u64 { s.praise() } else { s.note = "Now add a key."; s.warn = false }
+            }
+        }
+        .Record(hk) => {
+            if s.step is .Bind {
+                fx.hotkey = hk != s.hotkey
+                s.hotkey = hk
+                s.strike(false)
+                s.praise()
+            } else if hk == s.hotkey {
+                s.strike(true)
+            } else {
+                s.nope("")
+            }
+        }
+        .BadKey => s.nope(if s.step is .Bind { "Add ⌘, ⌥ or ⌃ so it can work in every app." } else { "" })
+        .Valve(i) => {
+            if i >= 2u64 { return fx }
+            s.on[i] = !s.on[i]
+            s.note = ""
+            s.sound("keyup", 0.6, 0.9, 270.0)
+            if s.on[i] { s.after(260u64, .Flow(i)) }
+            if i == 0u64 { fx.login = true } else { fx.clipboard = true }
+        }
+        .Hit => {
+            match s.step {
+                .Bind => s.strike(false)
+                .Done => { if s.landed { s.strike(true) } }
+                _ => ()
+            }
+        }
+    }
+    fx
+}
+
+/// How far the wipe has come: up to 1 covers the window, up to 2 uncovers it.
+pub fn wipe_progress(s: SetupState) -> Option<f32> {
+    let .Some(w) = s.wipe else { return .None }
+    let p = secs(s.now - w.start) / secs(WIPE_NS)
+    if p >= 2.0 { .None } else { .Some(p) }
+}
+
+pub fn shake(s: SetupState) -> f32 {
+    if s.nope_at == 0u64 { return 0.0 }
+    let t = secs(s.now - s.nope_at) / 0.28
+    if t >= 1.0 { return 0.0 }
+    std.f32.round(std.f32.sin(t * std.f32.PI * 5.0) * 5.0 * (1.0 - t))
+}
+
+priv fn cap_words(hk: HotkeySpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if hk.control { out.push("⌃") }
+    if hk.option { out.push("⌥") }
+    if hk.shift { out.push("⇧") }
+    if hk.command { out.push("⌘") }
+    let bare = hotkey_label(HotkeySpec { key_code: hk.key_code, option: false, command: true })
+    out.push(bare["⌘".len()..bare.len()].clone())
+    out
+}
+
+/// The shortcut with its keys spaced out, such as "⌥ Space".
+pub fn bind_name(hk: HotkeySpec) -> str {
+    std.text.join(cap_words(hk), " ")
+}
+
+pub fn key_caps(s: SetupState) -> Vec<KeyCap> {
+    let holding = mod_count(s.held) > 0u64
+    let words = if holding {
+        let all = cap_words(HotkeySpec { control: s.held.ctrl, option: s.held.opt, shift: s.held.shift, command: s.held.cmd })
+        all[all.len() - 1u64] = "?"
+        move all
+    } else { cap_words(s.hotkey) }
+    let last = words.len() - 1u64
+    let caps: Vec<KeyCap> = []
+    let total: f32 = 0.0
+    for i in 0u64..words.len() {
+        let size: KeySize = if i < last { .Mod } else if words[i] == "Space" { .Space } else { .One }
+        let w: f32 = match size { .One => 56.0, .Mod => 74.0, .Space => 168.0 }
+        total += w
+        caps.push(KeyCap { label: words[i].clone(), size, press: s.press[std.num.min<u64>(i, 4u64)], w })
+    }
+    let scale = std.f32.min(1.0, KEY_ROW_W / total)
+    let x = std.f32.round((390.0 - total * scale) * 0.5)
+    let mid: f32 = if s.step is .Done { 173.0 } else { 113.0 }
+    for i in 0u64..caps.len() {
+        caps[i].x = x
+        caps[i].y = std.f32.round(mid - 32.0 * scale)
+        caps[i].scale = scale
+        x += caps[i].w * scale
+    }
+    caps
+}
+
+priv fn face(rgb: u32, size: f32, font: u8) -> ui.Style { text_style(rgb, size, font) }
+
+/// Places `body` at a fixed point of the window.
+@inline
+priv fn place(mut v: ui.View<PanelMsg>, key: str, x: f32, y: f32, body: |mut ui.View<PanelMsg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets { left: x, top: y } }) { mut v => body(mut v) }
+}
+
+priv fn hoverable(mut v: ui.View<PanelMsg>, id: u64) {
+    v.on_input { move ev =>
+        match ev.kind {
+            .Move => .Send(.Setup(.Hover(id)))
+            .Leave => .Send(.Setup(.Unhover(id)))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn stamp_button(s: SetupState, mut v: ui.View<PanelMsg>, key: str, label: str, w: f32, h: f32) {
+    let lift: f32 = if s.hover == 1u64 { 3.0 } else { 0.0 }
+    v.stack(key, ui.Box.fixed(w, h + 3.0)) { mut v =>
+        v.col("art", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 3.0 - lift } }) { mut v =>
+            stamp(mut v, "stamp", w, h, s.art.tag)
+        }
+        v.row("line", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h + 3.0 - lift }, align: .Center, justify: .Center, pad: ui.Insets { top: 3.0 - lift } }) { mut v =>
+            v.text("label", label, v.style(face(BLOOD_STAMP_INK_HEX, 17.0, FACE_HEAVY)))
+        }
+    }
+    v.on_click(.Setup(.Next))
+    hoverable(mut v, 1u64)
+}
+
+priv fn quiet_button(mut v: ui.View<PanelMsg>, key: str, label: str, move msg: SetupMsg) {
+    let words = v.style(ui.Style { hover_color: ink(BLOOD_BONE_HEX), ..face(BLOOD_MUTED_HEX, 15.0, FACE_KINKY) })
+    v.row(key, ui.Box { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+        v.text("label", label, words)
+    }
+    v.on_click(.Setup(msg))
+}
+
+priv fn heading(mut v: ui.View<PanelMsg>, title: str, line: str) {
+    place(mut v, "heading", 40.0, 40.0) { mut v =>
+        v.text("title", title, v.style(face(BLOOD_BONE_HEX, 30.0, FACE_HEAVY)))
+        v.text("line", line, v.style(face(BLOOD_DIM_HEX, 15.0, FACE_KINKY)))
+    }
+}
+
+priv fn centered(mut v: ui.View<PanelMsg>, key: str, y: f32, text: str, style: ui.Style) {
+    v.row(key, ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { top: y } }) { mut v =>
+        v.text("text", text, v.style(style))
+    }
+}
+
+pub fn setup_keys_id() -> ui.Id {
+    ui.key("setup").child("keys").child("pad")
+}
+
+priv fn draw_key_pad(s: SetupState, mut v: ui.View<PanelMsg>, y: f32) {
+    for cap in key_caps(s) {
+        let lift = 18.0 * cap.press * cap.scale
+        v.row("cap${cap.x}", ui.Box {
+            w: .Fixed { pt: (cap.x + shake(s) + cap.w * cap.scale) * 2.0 }
+            h: .Fixed { pt: cap.y * 2.0 + 58.0 * cap.scale + lift }
+            align: .End
+            justify: .Center
+            pad: ui.Insets { left: (cap.x + shake(s)) * 2.0 }
+        }) { mut v =>
+            v.text("label", cap.label, v.style(face(BLOOD_STAMP_INK_HEX, 30.0 * cap.scale, if cap.size is .Mod { ui.FACE_REGULAR } else { FACE_HEAVY })))
+        }
+    }
+    place(mut v, "keys", 0.0, y) { mut v =>
+        v.row("pad", ui.Box.fixed(SETUP_WIDTH, 172.0)) { mut v => v.spacer("fill", .Fill, .Fill) }
+        v.on_click(.Setup(.Hit))
+        v.on_input { move ev =>
+            match ev.kind {
+                .Mods => .Send(.Setup(.Held(ev.mods)))
+                .Key { key, repeat } => {
+                    if repeat { return .Take }
+                    if hotkey_from_key(key, ev.mods) is .Some(hk) { return .Send(.Setup(.Record(hk))) }
+                    match key {
+                        .Char { .. } | .Space => .Send(.Setup(.BadKey))
+                        _ => .Pass
+                    }
+                }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn draw_preset(mut v: ui.View<PanelMsg>, hk: HotkeySpec, on: bool, brush: ui.ImageId) {
+    let words = cap_words(hk)
+    let last = words.len() - 1u64
+    let w = 58.0 + last.to_f32() * 20.0
+    let tone = if on { BLOOD_BONE_HEX } else { BLOOD_MUTED_HEX }
+    v.stack(bind_name(hk), ui.Box.fixed(w, 44.0)) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+            for i in 0u64..words.len() {
+                v.text("word$i", words[i], v.style(face(tone, 15.0, if i == last { FACE_KINKY } else { ui.FACE_REGULAR })))
+            }
+        }
+        if on {
+            v.col("mark", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => stamp(mut v, "brush", w, 9.0, brush) }
+        }
+    }
+    v.on_click(.Setup(.Record(hk)))
+}
+
+priv fn draw_presets(s: SetupState, mut v: ui.View<PanelMsg>) {
+    let picks: [HotkeySpec; 3] = [HotkeySpec {}, HotkeySpec { option: false, shift: true, command: true }, HotkeySpec { option: false, command: true }]
+    v.row("presets", ui.Box { w: .Fill, h: .Fill, gap: 28.0, justify: .Center, pad: ui.Insets { top: 372.0 } }) { mut v =>
+        for hk in picks {
+            draw_preset(mut v, hk, hk == s.hotkey, s.art.tab)
+        }
+    }
+}
+
+/// A word on a red stamp, or on nothing when `art` is `.None`.
+priv fn stamped(mut v: ui.View<PanelMsg>, key: str, word: str, w: f32, h: f32, art: Option<ui.ImageId>) {
+    let tone = if art.is_some() { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }
+    v.stack(key, ui.Box.fixed(w, h)) { mut v =>
+        if art is .Some(id) { stamp(mut v, "stamp", w, h, id) }
+        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("label", word, v.style(face(tone, 14.0, FACE_HEAVY)))
+        }
+    }
+}
+
+priv fn draw_grown_words(mut v: ui.View<PanelMsg>, name: str, newest: bool) {
+    v.row("words", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        v.text("name", name, v.style(face(if newest { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }, 16.0, FACE_HEAVY)))
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        v.text("kind", "Plugin", v.style(face(if newest { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }, 13.0, FACE_KINKY)))
+    }
+}
+
+priv fn draw_valve_row(s: SetupState, i: u64, mut v: ui.View<PanelMsg>) {
+    let name = VALVE_NAMES[i]
+    let what = VALVE_NOTES[i]
+    let on = s.on[i]
+    place(mut v, "slot$i", 0.0, 142.0 + i.to_f32() * 128.0) { mut v =>
+        v.row("valve", ui.Box {
+            w: .Fixed { pt: SETUP_WIDTH }, h: .Fixed { pt: 104.0 }, align: .Center
+            pad: ui.Insets { left: 384.0, right: 40.0 }
+        }) { mut v =>
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("name", name, v.style(face(BLOOD_BONE_HEX, 18.0, FACE_HEAVY)))
+                v.text("what", what, v.style(face(BLOOD_MUTED_HEX, 13.0, FACE_KINKY)))
+            }
+            stamped(mut v, "tag", if on { "Open" } else { "Shut" }, 66.0, 30.0, if on { .Some(s.art.tag) } else { .None })
+        }
+        v.on_click(.Setup(.Valve(i)))
+        v.describe_switch(on)
+        hoverable(mut v, 2u64 + i)
+    }
+}
+
+priv fn draw_access(s: SetupState, mut v: ui.View<PanelMsg>) {
+    for i in 0u64..2u64 {
+        draw_valve_row(s, i, mut v)
+    }
+    centered(mut v, "note", 396.0, s.note, face(BLOOD_MATCH_HEX, 13.0, FACE_KINKY))
+}
+
+priv fn draw_grown_row(s: SetupState, i: u64, mut v: ui.View<PanelMsg>) {
+    let box_style = v.style(ui.Style { bg: ink(BLOOD_FOOTER_HEX), radius: 6.0 })
+    let newest = i + 1u64 == s.grown
+    let name = ASK_NAMES[i]
+    let fall: f32 = if newest { 18.0 * std.f32.max(0.0, 1.0 - secs(s.now - s.grown_at) / 0.12) } else { 0.0 }
+    place(mut v, "grown$i", 40.0, 214.0 + i.to_f32() * 54.0 - fall) { mut v =>
+        v.stack("row", ui.Box.fixed(700.0, 48.0)) { mut v =>
+            if newest {
+                stamp(mut v, "stamp", 700.0, 46.0, s.art.row)
+            } else {
+                v.rect("flat", ui.Box.fixed(700.0, 46.0).with_style(box_style))
+            }
+            draw_grown_words(mut v, name, newest)
+        }
+    }
+}
+
+priv fn draw_ask(s: SetupState, mut v: ui.View<PanelMsg>) {
+    let line = ASK_LINES[s.asking]
+    let typed = line[0u64..std.num.min<u64>(s.typed, line.len())].clone()
+    let lit = s.now / 550_000_000u64 % 2u64 == 0u64
+    let box_style = v.style(ui.Style { bg: ink(BLOOD_FOOTER_HEX), radius: 8.0 })
+    place(mut v, "field", 40.0, 124.0) { mut v =>
+        v.row("box", ui.Box { w: .Fixed { pt: 700.0 }, h: .Fixed { pt: 60.0 }, gap: 14.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: box_style }) { mut v =>
+            stamped(mut v, "ask", "ASK", 58.0, 28.0, .Some(s.art.tag))
+            v.row("line", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                v.text("typed", typed, v.style(face(BLOOD_BONE_HEX, 18.0, FACE_KINKY)))
+                v.rect("caret", ui.Box.fixed(2.0, 22.0).with_style(v.style(ui.Style { bg: ink(if lit { BLOOD_MATCH_HEX } else { BLOOD_FOOTER_HEX }) })))
+            }
+        }
+    }
+    for i in 0u64..s.grown {
+        draw_grown_row(s, i, mut v)
+    }
+    place(mut v, "fine_print", 40.0, 396.0) { mut v =>
+        v.text("line", "Uses OpenCode, which can edit files and run commands without asking.", v.style(face(BLOOD_MUTED_HEX, 13.0, FACE_KINKY)))
+    }
+}
+
+pub fn draw_setup(s: SetupState, mut v: ui.View<PanelMsg>) {
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Setup(.Close))
+    v.key(.Enter, ui.Mods {}, .Setup(.Next))
+    v.key(.Escape, ui.Mods {}, .Setup(.Back))
+    v.stack("setup", ui.Box.fill().with_style(v.style(ui.Style { bg: ink(SETUP_GROUND_HEX) }))) { mut v =>
+        if !s.art.stage.is_none() {
+            v.image("stage", ui.Size { w: SETUP_WIDTH, h: SETUP_HEIGHT }, s.art.stage)
+            v.decorative()
+        }
+        match s.step {
+            .Welcome => {
+                if s.landed {
+                    let slam = 1.0 + 0.5 * std.f32.max(0.0, 1.0 - secs(s.now - s.landed_at) / 0.13)
+                    place(mut v, "word", 38.0, 446.0 - 92.0 * slam) { mut v =>
+                        v.image("wordmark", ui.Size { w: 340.0 * slam, h: 100.0 * slam }, s.art.word)
+                        v.decorative()
+                    }
+                    place(mut v, "line", 40.0, 456.0) { mut v =>
+                        v.text("text", "A launcher for your Mac, written in Blood.", v.style(face(BLOOD_BONE_HEX, 15.0, FACE_KINKY)))
+                    }
+                    place(mut v, "start", 628.0, 432.0) { mut v => stamp_button(s, mut v, "button", "Start", 112.0, 48.0) }
+                }
+            }
+            .Bind => {
+                heading(mut v, "Pick your bind", "Hold the keys you want to open Splatter with.")
+                draw_key_pad(s, mut v, 140.0)
+                centered(mut v, "note", 326.0, s.note, face(if s.warn { BLOOD_MATCH_HEX } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY))
+                draw_presets(s, mut v)
+            }
+            .Access => {
+                heading(mut v, "Open what you need", "Turn a valve to allow it. Settings can shut it again.")
+                draw_access(s, mut v)
+            }
+            .Ask => {
+                heading(mut v, "It grows on request", "Ask for a feature. Splatter writes the plugin and adds it to itself.")
+                draw_ask(s, mut v)
+            }
+            .Done => {
+                if s.landed {
+                    centered(mut v, "title", 196.0, "It's alive. Hit it.", face(BLOOD_BONE_HEX, 30.0, FACE_HEAVY))
+                    draw_key_pad(s, mut v, 260.0)
+                }
+            }
+        }
+        if !(s.step is .Welcome) && !(s.step is .Done) {
+            place(mut v, "back", 40.0, 446.0) { mut v => quiet_button(mut v, "button", "Back", .Back) }
+            place(mut v, "next", 636.0, 443.0) { mut v =>
+                stamp_button(s, mut v, "button", if s.step is .Ask { "Finish" } else { "Next" }, 104.0, 44.0)
+            }
+        }
+        place(mut v, "mute", 696.0, 28.0) { mut v =>
+            v.row("button", ui.Box.fixed(44.0, 44.0)) { mut v => v.spacer("fill", .Fill, .Fill) }
+            v.on_click(.Setup(.Mute))
+            v.describe(0u8, if s.muted { "Turn sound on" } else { "Turn sound off" })
+        }
+        if wipe_progress(s).is_some() && !s.art.veil.is_none() {
+            v.image("veil", ui.Size { w: SETUP_WIDTH, h: SETUP_HEIGHT }, s.art.veil)
+            v.decorative()
+        }
+    }
+}

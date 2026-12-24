@@ -136,8 +136,10 @@ priv fn encode_toml_str_array(items: [str]) -> str {
 }
 
 pub fn parse_config_toml(text: str) -> SplatterConfig {
-    let doc = toml.parse(text) ?? return default_config()
     let cfg = default_config()
+    // A config from before setup existed, or one with a typo, belongs to someone who already uses Splatter.
+    cfg.onboarded = !text.trim().is_empty()
+    let doc = toml.parse(text) ?? return cfg
     cfg.liquid_glass = doc.get_bool("liquid_glass") ?? cfg.liquid_glass
     cfg.compact_mode = doc.get_bool("compact_mode") ?? cfg.compact_mode
     if doc.get_str("glass_tint_rgb") is .Some(hex) {
@@ -160,6 +162,8 @@ pub fn parse_config_toml(text: str) -> SplatterConfig {
     cfg.agent_model = doc.get_str("agent_model") ?? ""
     cfg.favorites = config_str_list(doc, "favorites")
     cfg.hidden_apps = config_str_list(doc, "hidden_apps")
+    cfg.plugin_clipboard = doc.get_bool("plugin_clipboard") ?? cfg.plugin_clipboard
+    cfg.onboarded = doc.get_bool("onboarded") ?? cfg.onboarded
     cfg
 }
 
@@ -184,6 +188,8 @@ pub fn encode_config_toml(cfg: SplatterConfig) -> str {
     out.push("agent_model = ${quote_toml_str(cfg.agent_model)}\n")
     out.push("favorites = ${encode_toml_str_array(cfg.favorites.view_of())}\n")
     out.push("hidden_apps = ${encode_toml_str_array(cfg.hidden_apps.view_of())}\n")
+    out.push("plugin_clipboard = ${cfg.plugin_clipboard}\n")
+    out.push("onboarded = ${cfg.onboarded}\n")
     out
 }
 

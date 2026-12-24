@@ -1,0 +1,178 @@
+namespace splatter
+
+priv const MS: u64 = 1_000_000u64
+
+priv fn run(mut s: SetupState, ms: u64) -> SetupEffects {
+    let seen = SetupEffects {}
+    for _i in 0u64..ms / 16u64 {
+        s.now += 16u64 * MS
+        let fx = update_setup(mut s, .Tick, 0.016)
+        seen.launch = seen.launch || fx.launch
+        seen.close = seen.close || fx.close
+    }
+    seen
+}
+
+priv fn opened() -> SetupState {
+    let s = SetupState {}
+    open_setup(mut s, HotkeySpec {}, false, false, 1000u64 * MS)
+    let _ = run(mut s, 2000u64)
+    s
+}
+
+priv fn advance(mut s: SetupState, times: u64) {
+    for _i in 0u64..times {
+        let _ = update_setup(mut s, .Next, 0.0)
+        let _ = run(mut s, 1000u64)
+    }
+}
+
+test "setup walks from the drop to the last screen and launches on the shortcut" {
+    let s = opened()
+    assert s.step == .Welcome && s.landed
+    advance(mut s, 1u64)
+    assert s.step == .Bind
+    advance(mut s, 1u64)
+    assert s.step == .Access
+    advance(mut s, 1u64)
+    assert s.step == .Ask
+    advance(mut s, 1u64)
+    assert s.step == .Done && s.landed
+    let _ = update_setup(mut s, .Hit, 0.0)
+    let fx = run(mut s, 400u64)
+    assert fx.launch && fx.close
+}
+
+test "setup goes back one screen at a time" {
+    let s = opened()
+    advance(mut s, 2u64)
+    let _ = update_setup(mut s, .Back, 0.0)
+    let _ = run(mut s, 500u64)
+    assert s.step == .Bind
+    let _ = update_setup(mut s, .Back, 0.0)
+    let _ = run(mut s, 500u64)
+    assert s.step == .Welcome
+}
+
+test "recording a shortcut reports it once and warns about Spotlight" {
+    let s = opened()
+    advance(mut s, 1u64)
+    let spotlight = HotkeySpec { option: false, command: true }
+    assert update_setup(mut s, .Record(spotlight), 0.0).hotkey
+    assert s.hotkey == spotlight && s.warn
+    assert !update_setup(mut s, .Record(spotlight), 0.0).hotkey
+    refuse_hotkey(mut s, spotlight, HotkeySpec {})
+    assert s.hotkey == HotkeySpec {} && s.warn
+}
+
+test "a bare letter is refused and the shortcut stays" {
+    let s = opened()
+    advance(mut s, 1u64)
+    let fx = update_setup(mut s, .BadKey, 0.0)
+    assert !fx.hotkey && s.warn && s.hotkey == HotkeySpec {}
+}
+
+test "the wrong keys on the last screen do not launch" {
+    let s = opened()
+    advance(mut s, 4u64)
+    let _ = update_setup(mut s, .Record(HotkeySpec { shift: true }), 0.0)
+    assert !run(mut s, 600u64).launch
+}
+
+test "valves ask for their own change and click as they turn" {
+    let s = opened()
+    advance(mut s, 2u64)
+    s.sounds = []
+    let fx = update_setup(mut s, .Valve(1u64), 0.0)
+    assert fx.clipboard && !fx.login && s.on[1u64]
+    let _ = run(mut s, 1200u64)
+    assert s.turn[1u64] == 1.0 && s.flow[1u64] == 1.0
+    let clicks: u64 = 0u64
+    for cue in s.sounds { if cue.name == "detent" { clicks += 1u64 } }
+    assert clicks == 4u64
+    assert update_setup(mut s, .Valve(0u64), 0.0).login
+    refuse_login(mut s)
+    assert !s.on[0u64] && !s.note.is_empty()
+}
+
+test "Ask AI adds three plugins and then rests" {
+    let s = opened()
+    advance(mut s, 3u64)
+    let _ = run(mut s, 9000u64)
+    assert s.grown == 3u64 && s.thinking_at == 0u64
+}
+
+test "muted setup makes no sound" {
+    let s = opened()
+    s.sounds = []
+    let _ = update_setup(mut s, .Mute, 0.0)
+    advance(mut s, 4u64)
+    assert s.sounds.is_empty()
+}
+
+test "keys fit the window however many are held" {
+    let s = opened()
+    advance(mut s, 1u64)
+    let _ = update_setup(mut s, .Record(HotkeySpec { command: true, control: true, shift: true }), 0.0)
+    let caps = key_caps(s)
+    assert caps.len() == 5u64
+    let last = caps[4u64]
+    assert caps[0u64].x >= 0.0 && last.x + last.w * last.scale <= 390.0
+}
+
+test "setup opens by itself only for a new config" {
+    assert !parse_config_toml("").onboarded
+    assert parse_config_toml("max_results = 5\n").onboarded
+    let cfg = SplatterConfig { onboarded: true, plugin_clipboard: false }
+    let back = parse_config_toml(encode_config_toml(cfg))
+    assert back.onboarded && !back.plugin_clipboard
+}
+
+priv fn send(mut w: ui.Scene<PanelMsg>, mut s: SetupState, ev: ui.Input) {
+    w.input_with(mut s, ev,
+        { s, mut v => draw_setup(s, mut v) },
+        { mut s, move msg, move cmds =>
+            if msg is .Setup(change) { let _ = update_setup(mut s, change, 0.0) }
+            cmds
+        })
+}
+
+priv fn click(mut w: ui.Scene<PanelMsg>, mut s: SetupState, x: f32, y: f32) {
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => draw_setup(s, mut v) })
+    send(mut w, mut s, .Move { x, y })
+    send(mut w, mut s, .Down { x, y })
+    send(mut w, mut s, .Up { x, y })
+}
+
+test "clicks and key presses reach every setup screen" {
+    let s = opened()
+    let w = ui.Scene.open<PanelMsg>(256u64, SETUP_WIDTH, SETUP_HEIGHT)
+    click(mut w, mut s, 684.0, 458.0)
+    let _ = run(mut s, 1000u64)
+    assert s.step == .Bind
+
+    click(mut w, mut s, 390.0, 395.0)
+    assert s.hotkey == HotkeySpec { option: false, shift: true, command: true }
+    send(mut w, mut s, .Focus { id: setup_keys_id() })
+    send(mut w, mut s, .Key { key: .Char { ch: 'j' }, mods: ui.Mods { ctrl: true } })
+    assert s.hotkey == HotkeySpec { option: false, control: true, key_code: 38u32 }
+    send(mut w, mut s, .Key { key: .Char { ch: 'j' } })
+    assert s.warn
+
+    click(mut w, mut s, 690.0, 468.0)
+    let _ = run(mut s, 1000u64)
+    assert s.step == .Access
+    click(mut w, mut s, 140.0, 322.0)
+    assert s.on == [false, true]
+    click(mut w, mut s, 700.0, 194.0)
+    assert s.on == [true, true]
+
+    click(mut w, mut s, 60.0, 468.0)
+    let _ = run(mut s, 1000u64)
+    assert s.step == .Bind
+    click(mut w, mut s, 718.0, 50.0)
+    assert s.muted
+}
