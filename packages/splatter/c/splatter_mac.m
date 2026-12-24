@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
 
 static int g_reopen_fds[2] = {-1, -1};
 
@@ -259,12 +260,83 @@ int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
     }
 }
 
+int32_t splatter_mac_centered_origin(double w, double h, double *out_xy, size_t out_cap) {
+    if (!out_xy || out_cap < 2 || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (!screens || screens.count == 0) {
+            return -2;
+        }
+        NSPoint mouse = [NSEvent mouseLocation];
+        NSScreen *target = nil;
+        for (NSScreen *scr in screens) {
+            if (NSMouseInRect(mouse, scr.frame, NO)) {
+                target = scr;
+                break;
+            }
+        }
+        if (!target) {
+            target = [NSScreen mainScreen];
+        }
+        if (!target) {
+            target = screens.firstObject;
+        }
+        if (!target) {
+            return -2;
+        }
+        NSRect vf = [target visibleFrame];
+        if (vf.size.width <= 0.0 || vf.size.height <= 0.0) {
+            return -3;
+        }
+        out_xy[0] = round(vf.origin.x + (vf.size.width - w) * 0.5);
+        out_xy[1] = round(vf.origin.y + (vf.size.height - h) * 0.68);
+        return 0;
+    }
+}
+
+int32_t splatter_mac_harden_floating_panel(void) {
+    @autoreleasepool {
+        if (!NSApp) {
+            return -1;
+        }
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSWindowCollectionBehavior behavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorIgnoresCycle;
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]]) {
+                NSPanel *panel = (NSPanel *)win;
+                panel.floatingPanel = YES;
+                panel.becomesKeyOnlyIfNeeded = NO;
+                panel.hidesOnDeactivate = NO;
+                panel.movable = NO;
+                panel.movableByWindowBackground = NO;
+                panel.level = NSPopUpMenuWindowLevel;
+                panel.collectionBehavior = behavior;
+                [panel setAccessibilitySubrole:NSAccessibilitySystemFloatingWindowSubrole];
+            }
+        }
+        return 0;
+    }
+}
+
 int32_t splatter_mac_activate_self(void) {
     @autoreleasepool {
         if (!NSApp) {
             return -1;
         }
+        splatter_mac_harden_floating_panel();
         [NSApp activateIgnoringOtherApps:YES];
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isKindOfClass:[NSPanel class]] && [win isVisible]) {
+                [win orderFrontRegardless];
+                [win makeKeyWindow];
+            }
+        }
         return 0;
     }
 }

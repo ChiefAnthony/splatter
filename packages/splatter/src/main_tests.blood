@@ -78,3 +78,50 @@ test "desktop shell turn 1 unfocused WindowInfo probe keeps launcher panel visib
         assert rt.core.panel.visible
     }
 }
+
+test "desktop shell FocusChanged true to false hides panel and SummonPanel reveals it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, SplatterMacSys, ui.desktop.Host.Memory } {
+        let core = new_core_app_with(
+            SplatterConfig {},
+            "",
+            "",
+            [],
+            [],
+            new_frecency_store(),
+            1_000u64,
+        )
+        let rt = SplatterRuntime {
+            core
+            plugins: PluginRegistry.new()
+            plugin_dirs: []
+            panel_origin: .Some(ui.app.Point.new(300.0, 220.0))
+            reopen_fd: 42i32
+            styled_once: true
+            needs_glass_sync: false
+            needs_recenter: false
+        }
+        let sh = ui.app.Shell.new<WinId, PanelMsg>()
+        desktop_shell(rt, mut sh)
+        assert sh.fd_len() == 1u64
+
+        let cmds1 = ui.Cmds.new<PanelMsg>()
+        desktop_update(mut rt, .FocusChanged(true), mut cmds1, 1_000u64)
+        assert rt.core.panel.visible
+        assert rt.core.panel.window_focused
+
+        let cmds2 = ui.Cmds.new<PanelMsg>()
+        desktop_update(mut rt, .FocusChanged(false), mut cmds2, 1_001u64)
+        assert !rt.core.panel.visible
+        assert !rt.core.panel.window_focused
+
+        let cmds3 = ui.Cmds.new<PanelMsg>()
+        rt.reopen_fd = -1i32
+        desktop_update(mut rt, .SummonPanel, mut cmds3, 1_002u64)
+        assert rt.core.panel.visible
+        assert rt.needs_recenter
+        assert rt.needs_activate
+
+        desktop_update(mut rt, .PollAppWatcher, mut cmds3, 1_003u64)
+        assert rt.poll_watcher_due
+    }
+}

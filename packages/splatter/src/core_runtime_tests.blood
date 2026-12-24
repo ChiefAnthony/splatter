@@ -101,8 +101,9 @@ test "hotkey_mods maps flags and core_panel_spec builds floating panel" {
     assert !mods.shift
     let spec = core_panel_spec()
     match spec.kind {
-        .FloatingPanel { size, focus, close, visible, .. } => {
-            assert focus is .Activating
+        .FloatingPanel { size, origin, focus, close, visible, .. } => {
+            assert focus is .NonActivating
+            assert origin is .None
             assert size.w == PANEL_WIDTH
             assert size.h == PANEL_HEIGHT
             assert close is .Hide
@@ -110,15 +111,44 @@ test "hotkey_mods maps flags and core_panel_spec builds floating panel" {
         }
         _ => assert false,
     }
+    let pt = ui.app.Point.new(360.0, 280.0)
+    let positioned_spec = core_panel_spec(.Some(pt))
+    match positioned_spec.kind {
+        .FloatingPanel { origin, focus, close, visible, .. } => {
+            assert focus is .NonActivating
+            assert origin == .Some(pt)
+            assert close is .Hide
+            assert visible == true
+        }
+        _ => assert false,
+    }
     let hidden_spec = core_panel_spec_for(false)
     match hidden_spec.kind {
-        .FloatingPanel { focus, close, visible, .. } => {
-            assert focus is .Activating
+        .FloatingPanel { origin, focus, close, visible, .. } => {
+            assert focus is .NonActivating
+            assert origin is .None
             assert close is .Hide
             assert visible == false
         }
         _ => assert false,
     }
+}
+
+test "SummonPanel reveals hidden core panel and refreshes results" {
+    let app = new_core_app_with(
+        SplatterConfig {},
+        "",
+        "",
+        [],
+        sample_apps(),
+        new_frecency_store(),
+        1_000u64,
+    )
+    let _ = handle_core_msg(mut app, .Dismiss, 1_000u64)
+    assert !app.panel.visible
+    let _ = handle_core_msg(mut app, .SummonPanel, 1_000u64)
+    assert app.panel.visible
+    assert app.panel.results.len() > 0u64
 }
 
 test "discover_apps_in_dirs finds symlinked Safari app on macOS" {
