@@ -297,11 +297,14 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
                 let row_style = if is_selected { selected_row_style } else { plain_row_style }
                 let item = ranked.item
                 let icon_path = item.icon_path.clone()
-                let kind = if icon_path.contains("/") { ui.IconKind.File } else { ui.IconKind.Symbol }
-                let icon_color: ui.Color = if is_selected {
-                    ui.Color.from_rgb(0xE8324Cu32, 1.0)
+                let is_file_icon = icon_path.contains("/")
+                let kind = if is_file_icon { ui.IconKind.File } else { ui.IconKind.Symbol }
+                let icon_tint: ui.IconTint = if is_file_icon {
+                    ui.IconTint.Native { alpha: 1.0 }
+                } else if is_selected {
+                    ui.IconTint.Color { color: ui.Color.from_rgb(0xE8324Cu32, 1.0) }
                 } else {
-                    ui.Color.from_rgb(0xF2F2F2u32, 1.0)
+                    ui.IconTint.Color { color: ui.Color.from_rgb(0xF2F2F2u32, 1.0) }
                 }
                 let spans = highlight_spans(item.title.clone(), ranked.match_positions.clone())
                 let hint: str = if is_selected {
@@ -322,7 +325,7 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
                     v.icon("row_icon", icon_path, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec {
                         kind: kind
                         pt_size: 15.0
-                        tint: ui.IconTint.Color { color: icon_color }
+                        tint: icon_tint
                     })
                     v.col("row_text", ui.Box {
                         w: ui.Sizing.Fill

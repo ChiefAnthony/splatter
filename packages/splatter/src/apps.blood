@@ -111,16 +111,14 @@ pub fn discover_apps_in_dirs(roots: [str]) -> Vec<CommandItem> needs { std.sys.F
         let entries = list_dir_or_empty(root)
         for entry in entries {
             let child_path = join_entry(root, entry.name)
-            if entry.kind is std.sys.FileKind.Dir {
-                if entry.name.ends_with(".app") {
-                    record_app(mut items, mut seen, child_path)
-                } else {
-                    let nested = list_dir_or_empty(child_path)
-                    for inner in nested {
-                        if inner.kind is std.sys.FileKind.Dir && inner.name.ends_with(".app") {
-                            let inner_path = join_entry(child_path, inner.name)
-                            record_app(mut items, mut seen, inner_path)
-                        }
+            if entry.name.ends_with(".app") && (entry.kind is std.sys.FileKind.Dir || entry.kind is std.sys.FileKind.Symlink) {
+                record_app(mut items, mut seen, child_path)
+            } else if entry.kind is std.sys.FileKind.Dir {
+                let nested = list_dir_or_empty(child_path)
+                for inner in nested {
+                    if inner.name.ends_with(".app") && (inner.kind is std.sys.FileKind.Dir || inner.kind is std.sys.FileKind.Symlink) {
+                        let inner_path = join_entry(child_path, inner.name)
+                        record_app(mut items, mut seen, inner_path)
                     }
                 }
             }

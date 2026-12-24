@@ -1,0 +1,251 @@
+namespace splatter
+
+pub const PANEL_WIDTH: f32 = 680.0
+pub const PANEL_HEIGHT: f32 = 440.0
+pub const HOTKEY_TOGGLE_ID: u32 = 1u32
+
+pub struct CoreApp {
+    pub cfg: SplatterConfig
+    pub config_path: str
+    pub kv_dir: str
+    pub app_roots: Vec<str>
+    pub app_items: Vec<CommandItem>
+    pub plugin_items: Vec<CommandItem>
+    pub frecency: FrecencyStore
+    pub panel: PanelState
+    pub should_quit: bool
+    pub prev_pid: i32
+}
+
+pub fn default_config_path(home: str) -> str {
+    if home.is_empty() {
+        return "config.toml"
+    }
+    std.path.join(home, ".config/splatter/config.toml")
+}
+
+pub fn default_kv_dir(home: str) -> str {
+    if home.is_empty() {
+        return "frecency"
+    }
+    std.path.join(home, ".local/share/splatter/frecency")
+}
+
+pub fn hotkey_mods(hk: HotkeySpec) -> ui.Mods {
+    ui.Mods {
+        cmd: hk.command
+        shift: hk.shift
+        opt: hk.option
+        ctrl: hk.control
+    }
+}
+
+pub fn unix_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return 0u64
+    }
+    (ts.ns / 1_000_000_000i64).to_u64()
+}
+
+pub fn core_panel_spec() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+            focus: .NonActivating
+            close: .Hide
+            visible: true
+        }
+        theme: .Dark
+    }
+}
+
+pub fn apply_window_style(app: CoreApp, mut win: ui.Window) needs { ui.WindowHost } {
+    let _ = ui.Window.set_glass(mut win, glass_knobs_for(app.cfg))
+    let _ = ui.Window.set_dock_icon_visible(mut win, false)
+    let _ = ui.Window.set_window_level(mut win, .PopUp)
+    let _ = ui.Window.register_hotkey(mut win, HOTKEY_TOGGLE_ID, app.cfg.hotkey.key_code, hotkey_mods(app.cfg.hotkey))
+}
+
+pub fn sync_panel_theme(mut app: CoreApp) {
+    app.panel.liquid_glass = app.cfg.liquid_glass
+    app.panel.corner_radius = app.cfg.corner_radius
+    app.panel.glass_tint_rgb = app.cfg.glass_tint_rgb
+    app.panel.glass_tint_alpha = app.cfg.glass_tint_alpha
+}
+
+pub fn new_core_app_with(
+    cfg: SplatterConfig,
+    config_path: str,
+    kv_dir: str,
+    app_roots: Vec<str>,
+    app_items: Vec<CommandItem>,
+    frecency: FrecencyStore,
+    now_ts: u64,
+) -> CoreApp {
+    let panel = new_panel_state(cfg)
+    let app = CoreApp {
+        cfg: cfg.clone()
+        config_path: config_path.clone()
+        kv_dir: kv_dir.clone()
+        app_roots: app_roots.clone()
+        app_items: app_items.clone()
+        plugin_items: []
+        frecency: frecency.clone()
+        panel
+        should_quit: false
+        prev_pid: -1i32
+    }
+    rebuild_results(mut app, now_ts)
+    app
+}
+
+pub fn new_core_app(home: str, now_ts: u64) -> CoreApp needs { std.sys.Fs, SplatterMacSys } {
+    let config_path = default_config_path(home)
+    let kv_dir = default_kv_dir(home)
+    let cfg = load_config(config_path)
+    let roots = default_app_roots(home)
+    let app_items = discover_apps_in_dirs(roots.view_of())
+    enrich_app_items(mut app_items, { path =>
+        match read_app_meta(path) {
+            .Some(meta) => .Some((meta.name, meta.bundle_id)),
+            .None => .None,
+        }
+    })
+    let frecency = load_frecency_from_kv(kv_dir)
+    new_core_app_with(cfg, config_path, kv_dir, roots, app_items, frecency, now_ts)
+}
+
+pub fn set_plugin_items(mut app: CoreApp, move items: Vec<CommandItem>, now_ts: u64) {
+    app.plugin_items = move items
+    rebuild_results(mut app, now_ts)
+}
+
+pub fn reload_apps(mut app: CoreApp, now_ts: u64) needs { std.sys.Fs, SplatterMacSys } {
+    let items = discover_apps_in_dirs(app.app_roots.view_of())
+    enrich_app_items(mut items, { path =>
+        match read_app_meta(path) {
+            .Some(meta) => .Some((meta.name, meta.bundle_id)),
+            .None => .None,
+        }
+    })
+    app.app_items = move items
+    rebuild_results(mut app, now_ts)
+}
+
+pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
+    let catalog: Vec<CommandItem> = core_builtins(app.cfg.liquid_glass)
+    for item in app.app_items {
+        catalog.push(item.clone())
+    }
+    for item in app.plugin_items {
+        catalog.push(item.clone())
+    }
+    let ranked = rank_catalog(
+        app.panel.query,
+        catalog.view_of(),
+        { id => frecency_boost(app.frecency, id, now_ts) },
+        app.cfg.max_results,
+    )
+    if eval_inline_math(app.panel.query) is .Some(calc_item) {
+        let out: Vec<RankedItem> = [RankedItem {
+            item: calc_item
+            score: std.i64.MAX / 4i64
+            match_positions: []
+        }]
+        let cap = if app.cfg.max_results > 0u64 { app.cfg.max_results - 1u64 } else { 0u64 }
+        let limit = std.num.min<u64>(ranked.len(), cap)
+        for i in 0u64..limit {
+            if ranked.get_cloned(i) is .Some(entry) {
+                out.push(entry)
+            }
+        }
+        set_panel_results(mut app.panel, move out)
+        return
+    }
+    set_panel_results(mut app.panel, move ranked)
+}
+
+pub fn toggle_core_glass(mut app: CoreApp, now_ts: u64) -> bool {
+    let enabled = toggle_liquid_glass(mut app.cfg)
+    sync_panel_theme(mut app)
+    rebuild_results(mut app, now_ts)
+    enabled
+}
+
+pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Option<Action> {
+    let refresh = match msg {
+        .QueryChanged(_) | .SetQuery(_) => true,
+        .HotkeyPressed => !app.panel.visible,
+        _ => false,
+    }
+    let action = update_panel(mut app.panel, move msg)
+    if refresh {
+        rebuild_results(mut app, now_ts)
+    }
+    if action is .Some(.ToggleGlass) {
+        let _ = toggle_core_glass(mut app, now_ts)
+        return .Some(.ToggleGlass)
+    }
+    action
+}
+
+pub fn record_item_use(mut app: CoreApp, item_id: str, now_ts: u64) needs { std.sys.Fs } {
+    let entry = record_use(mut app.frecency, item_id, now_ts)
+    if !app.kv_dir.is_empty() {
+        let _ = save_frecency_entry_to_kv(app.kv_dir, item_id, entry)
+    }
+}
+
+pub fn execute_core_action(
+    mut app: CoreApp,
+    action: Action,
+    now_ts: u64,
+    on_plugin_action: (str, str, str) -> (),
+) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    match action {
+        .LaunchApp { bundle_path, .. } => {
+            record_item_use(mut app, "app:$bundle_path", now_ts)
+            let _ = launch_app(bundle_path)
+            app.panel.visible = false
+        }
+        .CopyText { text } => {
+            let _ = clipboard_write(text)
+            app.panel.visible = false
+        }
+        .ToggleGlass => {
+            if !app.config_path.is_empty() {
+                let _ = save_config(app.config_path, app.cfg)
+            }
+        }
+        .ReloadIndex => {
+            reload_apps(mut app, now_ts)
+        }
+        .OpenConfigDir => {
+            let dir = std.path.parent(app.config_path) ?? app.config_path.clone()
+            if !dir.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+                let _ = try { ui.desktop.reveal_file(dir)? } catch { _ => () }
+            }
+            app.panel.visible = false
+        }
+        .OpenUrl { url } => {
+            let _ = try { ui.desktop.open_url(url)? } catch { _ => () }
+            app.panel.visible = false
+        }
+        .RunPluginAction { plugin_id, action_id, payload } => {
+            record_item_use(mut app, "plugin:$plugin_id:$action_id", now_ts)
+            on_plugin_action(plugin_id, action_id, payload)
+            app.panel.visible = false
+        }
+        .QuitApp => {
+            app.should_quit = true
+            app.panel.visible = false
+        }
+        .Noop => ()
+    }
+}
+
+pub fn draw_core_panel(app: CoreApp, mut v: ui.View<PanelMsg>) {
+    draw_panel(app.panel, mut v)
+}
