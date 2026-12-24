@@ -7,7 +7,7 @@ cask "splatter" do
   desc "Native macOS launcher written in Blood with Psychoscript plugins and OpenCode AI"
   homepage "https://github.com/ChiefAnthony/splatter"
 
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
   depends_on arch: :arm64
 
   app "Splatter.app"
