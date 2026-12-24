@@ -41,6 +41,7 @@ jobs:
 
       - name: Check and test workspace
         run: |
+          blood pkg fetch
           blood check
           blood test
           ./scripts/verify-worker.sh
@@ -61,13 +62,37 @@ jobs:
         run: ./scripts/package-release.sh "${{ steps.ver.outputs.version }}"
 
       - name: Publish GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          gh release create "${{ steps.ver.outputs.tag }}" \
-            "dist/Splatter-${{ steps.ver.outputs.version }}-macos-arm64.tar.gz" \
-            "dist/Splatter-${{ steps.ver.outputs.version }}-macos-arm64.dmg" \
+          # Replacing the files of a published release would break its Homebrew checksum.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already published, so its files stay as they are."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            "dist/Splatter-${VERSION}-macos-arm64.tar.gz" \
+            "dist/Splatter-${VERSION}-macos-arm64.dmg" \
             "dist/SHA256SUMS.txt" \
-            --title "Splatter ${{ steps.ver.outputs.tag }}" \
-            --generate-notes \
-            --clobber
+            --target "$GITHUB_SHA" \
+            --title "Splatter $TAG" \
+            --generate-notes
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Update the Homebrew cask
+        if: steps.publish.outputs.created == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          cp Casks/splatter.rb "$RUNNER_TEMP/splatter.rb"
+          git fetch origin master
+          git checkout --force -B master FETCH_HEAD
+          cp "$RUNNER_TEMP/splatter.rb" Casks/splatter.rb
+          git diff --quiet -- Casks/splatter.rb && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Point the Homebrew cask at v${VERSION}" -- Casks/splatter.rb
+          git push origin master
