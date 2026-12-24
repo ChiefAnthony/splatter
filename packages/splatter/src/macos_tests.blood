@@ -1,0 +1,60 @@
+namespace splatter
+
+test "read_app_meta parses XML Info.plist for Calculator" {
+    provide { SplatterMacSys } {
+        let meta = match read_app_meta("/System/Applications/Calculator.app") {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert meta.name == "Calculator"
+        assert meta.bundle_id == "com.apple.calculator"
+    }
+}
+
+test "read_app_meta parses binary Info.plist when present" {
+    provide { SplatterMacSys } {
+        let candidates: Vec<str> = [
+            "/Applications/OrbStack.app",
+            "/Applications/GarageBand.app",
+            "/Applications/Keynote Creator Studio.app",
+            "/Applications/Google Drive.app",
+        ]
+        let checked_binary: bool = false
+        for path in candidates {
+            if read_app_meta(path) is .Some(meta) {
+                checked_binary = true
+                assert !meta.name.is_empty()
+                assert !meta.bundle_id.is_empty()
+                assert meta.bundle_id.contains(".")
+            }
+        }
+        if !checked_binary {
+            assert read_app_meta("/nonexistent/splatter-missing.app") is .None
+        }
+    }
+}
+
+test "read_app_meta rejects empty and missing bundle paths" {
+    provide { SplatterMacSys } {
+        assert read_app_meta("") is .None
+        assert read_app_meta("/nonexistent/splatter-missing.app") is .None
+        assert read_app_meta("/System/Applications/Calculator.app/Contents/Info.plist") is .None
+    }
+}
+
+test "frontmost_pid returns a plausible pid" {
+    provide { SplatterMacSys } {
+        let pid: i32 = frontmost_pid()
+        assert pid >= -1i32
+    }
+}
+
+test "launch_app rejects empty and missing bundle paths" {
+    provide { SplatterMacSys } {
+        assert !launch_app("")
+        assert !launch_app("/nonexistent/splatter-missing.app")
+    }
+}

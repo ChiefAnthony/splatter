@@ -2,6 +2,37 @@
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
+#include <string.h>
+
+static CFStringRef splatter_copy_string(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (value && CFGetTypeID(value) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)value) > 0) {
+        return (CFStringRef)CFRetain(value);
+    }
+    return NULL;
+}
+
+static CFStringRef splatter_bundle_stem(const uint8_t *path, size_t len) {
+    while (len > 0 && path[len - 1] == '/') {
+        len -= 1;
+    }
+    size_t end = len;
+    while (len > 0 && path[len - 1] != '/') {
+        len -= 1;
+    }
+    size_t start = len;
+    size_t stem_len = end - start;
+    if (stem_len >= 4) {
+        const uint8_t *suffix = path + end - 4;
+        if (suffix[0] == '.' &&
+            (suffix[1] == 'a' || suffix[1] == 'A') &&
+            (suffix[2] == 'p' || suffix[2] == 'P') &&
+            (suffix[3] == 'p' || suffix[3] == 'P')) {
+            stem_len -= 4;
+        }
+    }
+    return CFStringCreateWithBytes(kCFAllocatorDefault, path + start, (CFIndex)stem_len, kCFStringEncodingUTF8, false);
+}
 
 int32_t splatter_mac_frontmost_pid(void) {
     @autoreleasepool {
@@ -10,5 +41,173 @@ int32_t splatter_mac_frontmost_pid(void) {
             return -1;
         }
         return (int32_t)[app processIdentifier];
+    }
+}
+
+int64_t splatter_mac_read_app_bundle(const uint8_t *path_ptr, size_t path_len, uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (!path_ptr || path_len == 0 || !out_buf || out_cap == 0) {
+            return -1;
+        }
+        if (memchr(path_ptr, 0, path_len) != NULL) {
+            return -1;
+        }
+        CFURLRef bundle_url = CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, path_ptr, (CFIndex)path_len, true);
+        if (!bundle_url) {
+            return -1;
+        }
+        CFURLRef plist_url = CFURLCreateCopyAppendingPathComponent(
+            kCFAllocatorDefault, bundle_url, CFSTR("Contents/Info.plist"), false);
+        if (!plist_url) {
+            CFRelease(bundle_url);
+            return -1;
+        }
+        NSData *data = [NSData dataWithContentsOfURL:(__bridge NSURL *)plist_url];
+        CFRelease(plist_url);
+        if (!data || data.length == 0) {
+            CFRelease(bundle_url);
+            return -2;
+        }
+        CFPropertyListRef plist = CFPropertyListCreateWithData(
+            kCFAllocatorDefault, (__bridge CFDataRef)data, kCFPropertyListImmutable, NULL, NULL);
+        CFRelease(bundle_url);
+        if (!plist) {
+            return -3;
+        }
+        if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+            CFRelease(plist);
+            return -3;
+        }
+        CFDictionaryRef dict = (CFDictionaryRef)plist;
+        CFStringRef display = splatter_copy_string(dict, CFSTR("CFBundleDisplayName"));
+        if (!display) {
+            display = splatter_copy_string(dict, CFSTR("CFBundleName"));
+        }
+        if (!display) {
+            display = splatter_bundle_stem(path_ptr, path_len);
+        }
+        CFStringRef bundle_id = splatter_copy_string(dict, CFSTR("CFBundleIdentifier"));
+        CFRelease(plist);
+        if (!display) {
+            if (bundle_id) {
+                CFRelease(bundle_id);
+            }
+            return -3;
+        }
+        CFStringRef line = CFStringCreateWithFormat(
+            kCFAllocatorDefault, NULL, CFSTR("%@\t%@"), display, bundle_id ? bundle_id : CFSTR(""));
+        CFRelease(display);
+        if (bundle_id) {
+            CFRelease(bundle_id);
+        }
+        if (!line) {
+            return -5;
+        }
+        CFIndex string_len = CFStringGetLength(line);
+        CFIndex used = 0;
+        CFStringGetBytes(line, CFRangeMake(0, string_len), kCFStringEncodingUTF8, 0, false, NULL, 0, &used);
+        if (used <= 0) {
+            CFRelease(line);
+            return -3;
+        }
+        if ((size_t)used > out_cap) {
+            CFRelease(line);
+            return -4;
+        }
+        CFIndex converted = 0;
+        CFStringGetBytes(line, CFRangeMake(0, string_len), kCFStringEncodingUTF8, 0, false,
+                         out_buf, used, &converted);
+        CFRelease(line);
+        if (converted != used) {
+            return -5;
+        }
+        return (int64_t)converted;
+    }
+}
+
+int32_t splatter_mac_launch_app(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        if (!path_ptr || path_len == 0 || memchr(path_ptr, 0, path_len) != NULL) {
+            return -1;
+        }
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault, path_ptr, (CFIndex)path_len, true);
+        if (!url) {
+            return -1;
+        }
+        CFStringRef fs_path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+        BOOL exists = fs_path && [[NSFileManager defaultManager] fileExistsAtPath:(__bridge NSString *)fs_path];
+        if (fs_path) {
+            CFRelease(fs_path);
+        }
+        if (!exists) {
+            CFRelease(url);
+            return -2;
+        }
+        NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+        if (!configuration) {
+            CFRelease(url);
+            return -3;
+        }
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:(__bridge NSURL *)url
+                                             configuration:configuration
+                                           completionHandler:^(NSRunningApplication *app, NSError *error) {
+            (void)app;
+            (void)error;
+        }];
+        CFRelease(url);
+        return 0;
+    }
+}
+
+int32_t splatter_mac_copy_text(const uint8_t *ptr, size_t len) {
+    @autoreleasepool {
+        if (!ptr) {
+            return -1;
+        }
+        CFStringRef text = CFStringCreateWithBytes(
+            kCFAllocatorDefault, ptr, (CFIndex)len, kCFStringEncodingUTF8, false);
+        if (!text) {
+            return -1;
+        }
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        if (!pasteboard) {
+            CFRelease(text);
+            return -2;
+        }
+        [pasteboard clearContents];
+        BOOL ok = [pasteboard setString:(__bridge NSString *)text forType:NSPasteboardTypeString];
+        CFRelease(text);
+        return ok ? 0 : -3;
+    }
+}
+
+int64_t splatter_mac_read_clipboard(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (!out_buf || out_cap == 0) {
+            return -1;
+        }
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        if (!pasteboard) {
+            return -2;
+        }
+        NSString *text = [pasteboard stringForType:NSPasteboardTypeString];
+        if (!text) {
+            return -3;
+        }
+        NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            return -1;
+        }
+        NSUInteger n = data.length;
+        if (n == 0) {
+            return -3;
+        }
+        if (n > (NSUInteger)out_cap) {
+            return -4;
+        }
+        memcpy(out_buf, data.bytes, n);
+        return (int64_t)n;
     }
 }
