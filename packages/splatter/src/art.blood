@@ -52,6 +52,15 @@ pub fn load_settings_art(mut win: ui.Window, dir: str) -> BrandArt needs { ui.Wi
     }
 }
 
+pub fn load_setup_art(mut win: ui.Window, dir: str) -> SetupArt needs { ui.WindowHost, std.sys.Fs } {
+    SetupArt {
+        word: upload_art(mut win, dir, "setup/wordmark")
+        tag: upload_art(mut win, dir, "stamp-tag")
+        tab: upload_art(mut win, dir, "stamp-tab")
+        row: upload_art(mut win, dir, "stamp-row")
+    }
+}
+
 /// Draws a texture, or a flat red block of the same size when the texture could not be loaded.
 pub fn stamp<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, id: ui.ImageId) {
     if id.is_none() {

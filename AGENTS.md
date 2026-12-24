@@ -52,5 +52,6 @@ Drive it with `./scripts/splatter-ctl`:
 ./scripts/splatter-ctl screenshot /tmp/splatter.png
 ./scripts/splatter-ctl ask "what is blood?"
 ./scripts/splatter-ctl create-plugin "unix timestamp converter"
+./scripts/splatter-ctl setup open
 ./scripts/splatter-ctl set-config liquid_glass true
 ```

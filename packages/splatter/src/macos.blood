@@ -30,6 +30,11 @@ extern service SplatterMacSys {
     fn ctl_close() -> i32 = "splatter_mac_ctl_close"
     fn ctl_send(path: [u8], req: [u8]) -> i64 = "splatter_mac_ctl_send"
     fn ctl_send_take(mut dst: [u8]) -> i32 = "splatter_mac_ctl_send_take"
+    fn sound_open(dir: [u8]) -> i32 = "splatter_mac_sound_open"
+    fn sound_play(name: [u8], volume: f64, rate: f64, pan: f64) -> i32 = "splatter_mac_sound_play"
+    fn sound_close() -> i32 = "splatter_mac_sound_close"
+    fn login_enabled() -> i32 = "splatter_mac_login_enabled"
+    fn login_set(on: i32) -> i32 = "splatter_mac_login_set"
     fn agent_available(cmd: [u8]) -> i32 = "splatter_mac_agent_available"
     fn agent_start(cmd: [u8], model: [u8], cwd: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start"
     fn agent_poll() -> i32 = "splatter_mac_agent_poll"
@@ -48,6 +53,27 @@ extern service SplatterMacSys {
     fn opencode_status() -> i32 = "splatter_mac_opencode_status"
     fn opencode_size() -> i64 = "splatter_mac_opencode_size"
     fn opencode_take(mut dst: [u8]) -> i32 = "splatter_mac_opencode_take"
+}
+
+pub fn sound_open(dir: str) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.sound_open(dir) == 0i32
+}
+
+pub fn sound_play(cue: SoundCue) needs { SplatterMacSys } {
+    let _ = SplatterMacSys.sound_play(cue.name, cue.volume.to_f64() * 0.8, cue.rate.to_f64(), cue.pan.to_f64())
+}
+
+pub fn sound_close() needs { SplatterMacSys } {
+    let _ = SplatterMacSys.sound_close()
+}
+
+pub fn login_enabled() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.login_enabled() == 1i32
+}
+
+/// False when macOS refused the change.
+pub fn login_set(on: bool) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.login_set(if on { 1i32 } else { 0i32 }) == 1i32
 }
 
 @derive(Eq, Show)

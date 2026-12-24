@@ -1,0 +1,288 @@
+/// The setup window's pixel layer: 1-bit sprites, spray, valves and wipes on a 390 by 260 grid, shown at twice that size.
+namespace splatter
+
+pub const GRID_W: u64 = 390u64
+pub const GRID_H: u64 = 260u64
+pub const SETUP_GROUND_HEX: u32 = 0x0B0A0Au32
+priv const PIPE_HEX: u32 = 0x6D675Fu32
+priv const RAIL_HEX: u32 = 0x4A4540u32
+priv const BAYER: [u64; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+/// A sheet of equal frames. Each byte is 1 where the pixel is lit.
+pub struct Sprite {
+    pub w: u64 = 0u64
+    pub h: u64 = 0u64
+    pub cols: u64 = 1u64
+    pub lit: Vec<u8> = []
+}
+
+pub struct SetupSprites {
+    pub splash: Sprite = Sprite {}
+    pub valve: Sprite = Sprite {}
+    pub key_one: Sprite = Sprite {}
+    pub key_mod: Sprite = Sprite {}
+    pub key_space: Sprite = Sprite {}
+}
+
+pub struct PixelGrid {
+    pub rgba: Vec<u8> = []
+    /// The same picture at twice the size, so the texture filter keeps pixel edges hard.
+    pub doubled: Vec<u8> = []
+}
+
+pub fn PixelGrid.double(mut g: PixelGrid) {
+    let n = GRID_W * GRID_H * 16u64
+    if g.doubled.len() != n {
+        let fresh: Vec<u8> = []
+        fresh.reserve(n)
+        for _i in 0u64..n { fresh.push(0u8) }
+        g.doubled = move fresh
+    }
+    let line = GRID_W * 8u64
+    for y in 0u64..GRID_H {
+        for x in 0u64..GRID_W {
+            let from = (y * GRID_W + x) * 4u64
+            let to = y * 2u64 * line + x * 8u64
+            for c in 0u64..4u64 {
+                let b = g.rgba[from + c]
+                g.doubled[to + c] = b
+                g.doubled[to + 4u64 + c] = b
+                g.doubled[to + line + c] = b
+                g.doubled[to + line + 4u64 + c] = b
+            }
+        }
+    }
+}
+
+priv fn load_sprite(dir: str, name: str, cols: u64, rows: u64) -> Sprite needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$dir/setup/$name.png") ?? return Sprite {}
+    let .Ok(pic) = try image.decode(bytes, image.Caps.default()) else { return Sprite {} }
+    let lit: Vec<u8> = []
+    let n = pic.pixels.len() / 4u64
+    lit.reserve(n)
+    for i in 0u64..n { lit.push(if pic.pixels[i * 4u64 + 3u64] > 127u8 { 1u8 } else { 0u8 }) }
+    Sprite { w: pic.w.to_u64() / cols, h: pic.h.to_u64() / rows, cols, lit: move lit }
+}
+
+pub fn load_setup_sprites(dir: str) -> SetupSprites needs { std.sys.Fs } {
+    SetupSprites {
+        splash: load_sprite(dir, "splash", 10u64, 9u64)
+        valve: load_sprite(dir, "valve", 2u64, 6u64)
+        key_one: load_sprite(dir, "key-one", 6u64, 1u64)
+        key_mod: load_sprite(dir, "key-mod", 6u64, 1u64)
+        key_space: load_sprite(dir, "key-space", 6u64, 1u64)
+    }
+}
+
+/// How bright a pixel must be to light up at this spot, from 0 to 1.
+priv fn threshold(x: u64, y: u64) -> f32 {
+    (BAYER[(y & 7u64) * 8u64 + (x & 7u64)].to_f32() + 0.5) / 64.0
+}
+
+priv fn PixelGrid.clear(mut g: PixelGrid, rgb: u32, alpha: u8) {
+    let n = GRID_W * GRID_H * 4u64
+    if g.rgba.len() != n {
+        let fresh: Vec<u8> = []
+        fresh.reserve(n)
+        for _i in 0u64..n { fresh.push(0u8) }
+        g.rgba = move fresh
+    }
+    let r = (rgb >> 16u32).to_u8()
+    let gr = ((rgb >> 8u32) & 0xFFu32).to_u8()
+    let b = (rgb & 0xFFu32).to_u8()
+    let i: u64 = 0u64
+    while i < n {
+        g.rgba[i] = r
+        g.rgba[i + 1u64] = gr
+        g.rgba[i + 2u64] = b
+        g.rgba[i + 3u64] = alpha
+        i += 4u64
+    }
+}
+
+priv fn PixelGrid.put(mut g: PixelGrid, x: i32, y: i32, rgb: u32) {
+    if x < 0i32 || y < 0i32 || x >= 390i32 || y >= 260i32 { return }
+    let i = (y.to_u64() * GRID_W + x.to_u64()) * 4u64
+    g.rgba[i] = (rgb >> 16u32).to_u8()
+    g.rgba[i + 1u64] = ((rgb >> 8u32) & 0xFFu32).to_u8()
+    g.rgba[i + 2u64] = (rgb & 0xFFu32).to_u8()
+    g.rgba[i + 3u64] = 255u8
+}
+
+priv fn PixelGrid.block(mut g: PixelGrid, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    for yy in 0i32..h {
+        for xx in 0i32..w { g.put(x + xx, y + yy, rgb) }
+    }
+}
+
+priv fn PixelGrid.blit(mut g: PixelGrid, s: Sprite, frame: u64, x: i32, y: i32, rgb: u32, scale: f32 = 1.0) {
+    if s.lit.is_empty() || scale <= 0.0 { return }
+    let ox = (frame % s.cols) * s.w
+    let oy = frame / s.cols * s.h
+    let sheet_w = s.w * s.cols
+    let w = (s.w.to_f32() * scale).to_u64()
+    let h = (s.h.to_f32() * scale).to_u64()
+    if (oy + s.h) * sheet_w > s.lit.len() { return }
+    for yy in 0u64..h {
+        let sy = std.num.min<u64>((yy.to_f32() / scale).to_u64(), s.h - 1u64)
+        for xx in 0u64..w {
+            let sx = std.num.min<u64>((xx.to_f32() / scale).to_u64(), s.w - 1u64)
+            if s.lit[(oy + sy) * sheet_w + ox + sx] == 1u8 { g.put(x + xx.to_i32(), y + yy.to_i32(), rgb) }
+        }
+    }
+}
+
+/// One column of the pulse, in pixels above (negative) or below the line.
+priv fn pulse_wave(x: i32) -> f32 {
+    let u = (x % 78i32).to_f32()
+    if u < 8.0 || u > 46.0 { return 0.0 }
+    if u < 16.0 { return std.f32.sin((u - 8.0) / 8.0 * std.f32.PI) * -4.0 }
+    if u < 20.0 { return 0.0 }
+    if u < 23.0 { return (u - 20.0) * 2.0 }
+    if u < 28.0 { return 6.0 - (u - 23.0) * 9.0 }
+    if u < 34.0 { return (u - 28.0) * 9.0 - 39.0 }
+    if u < 37.0 { return 15.0 - (u - 34.0) * 5.0 }
+    std.f32.sin((u - 37.0) / 9.0 * std.f32.PI) * -7.0
+}
+
+/// A trace drawn left to right behind a bone head. Older columns drop out in dither.
+priv fn draw_trace(mut g: PixelGrid, x0: i32, x1: i32, base: f32, head: f32, fade: f32, wave: i32 -> f32) {
+    let span = (x1 - x0).to_f32()
+    for x in x0..x1 {
+        let at = (x - x0).to_f32()
+        if head < at { continue }
+        let age = std.f32.rem_euclid(head - at, span)
+        if 1.6 * (1.0 - age / fade) < threshold(x.to_u64(), x.to_u64() / 8u64) { continue }
+        let a = base + wave(x)
+        let b = base + wave(x - 1i32)
+        let top = std.f32.round(std.f32.min(a, b)).to_i32()
+        let tall = std.num.max<i32>(1i32, std.f32.round(std.f32.max(a, b) - std.f32.min(a, b)).to_i32())
+        g.block(x, top, 1i32, tall, if age < 4.0 { BLOOD_BONE_HEX } else { BLOOD_STAMP_HEX })
+    }
+}
+
+priv fn think_wave(x: i32) -> f32 {
+    match x % 60i32 {
+        27i32 => -2.0
+        28i32 => -5.0
+        29i32 => -10.0
+        30i32 => 5.0
+        31i32 => 2.0
+        _ => 0.0
+    }
+}
+
+priv fn draw_valves(mut g: PixelGrid, s: SetupState, art: SetupSprites) {
+    let t = secs(s.now - s.opened)
+    for i in 0u64..2u64 {
+        let y = 71i32 + i.to_i32() * 64i32
+        let mid = y + 25i32
+        let flow = s.flow[i]
+        let turned = 1.0 - (1.0 - s.turn[i]) * (1.0 - s.turn[i])
+        let end = 106.0 + 52.0 * flow
+        if flow > 0.0 {
+            for yy in 0i32..14i32 {
+                let off = (yy - 7i32).to_f32()
+                for x in 106i32..end.to_i32() {
+                    let wave = std.f32.sin(x.to_f32() * 0.35 - t * 7.7 + off * 0.5) * 0.18
+                    let lift = if off + 2.0 < 0.0 { -(off + 2.0) } else { off + 2.0 }
+                    let glow = std.f32.min(1.0, (end - x.to_f32()) / 10.0) - lift * 0.035 + wave + 0.1
+                    if glow > threshold(x.to_u64(), yy.to_u64()) { g.put(x, mid - 7i32 + yy, BLOOD_STAMP_HEX) }
+                }
+            }
+            let run = std.f32.max(0.0, (flow - 0.7) / 0.3)
+            if run > 0.0 {
+                g.block(180i32, mid, 1i32, (26.0 * std.f32.min(1.0, run * 4.0)).to_i32(), BLOOD_STAMP_HEX)
+                g.block(180i32, mid + 26i32, (190.0 * run).to_i32(), 1i32, BLOOD_STAMP_HEX)
+            }
+        }
+        g.block(108i32, mid - 8i32, 47i32, 1i32, PIPE_HEX)
+        g.block(108i32, mid + 7i32, 47i32, 1i32, PIPE_HEX)
+        g.blit(art.valve, (turned * 35.9).to_u64() % 12u64, 0i32, y - 4i32, BLOOD_BONE_HEX)
+    }
+}
+
+priv fn draw_keys(mut g: PixelGrid, s: SetupState, art: SetupSprites) {
+    for cap in key_caps(s) {
+        let sheet = match cap.size {
+            .One => art.key_one
+            .Mod => art.key_mod
+            .Space => art.key_space
+        }
+        let tone = if cap.press > 0.5 { BLOOD_STAMP_HEX } else { BLOOD_BONE_HEX }
+        g.blit(sheet, std.f32.round(cap.press * 5.0).to_u64(), (cap.x + shake(s)).to_i32(), cap.y.to_i32(), tone, cap.scale)
+    }
+}
+
+/// The three steps as dots on a line, and the speaker that turns sound off.
+priv fn draw_chrome(mut g: PixelGrid, s: SetupState) {
+    g.block(354i32, 23i32, 2i32, 4i32, BLOOD_MUTED_HEX)
+    for i in 0i32..3i32 { g.block(356i32 + i, 22i32 - i, 1i32, 6i32 + i * 2i32, BLOOD_MUTED_HEX) }
+    if s.muted {
+        g.block(361i32, 24i32, 4i32, 1i32, BLOOD_MUTED_HEX)
+    } else {
+        g.block(361i32, 23i32, 1i32, 4i32, BLOOD_MUTED_HEX)
+        g.block(363i32, 21i32, 1i32, 8i32, BLOOD_MUTED_HEX)
+    }
+    if s.step is .Welcome || s.step is .Done { return }
+    let filled = 130.0 + s.rail * 130.0
+    g.block(130i32, 234i32, 130i32, 1i32, RAIL_HEX)
+    g.block(130i32, 234i32, (filled - 130.0).to_i32(), 1i32, BLOOD_CRIMSON_HEX)
+    for i in 0i32..3i32 {
+        let x = 130i32 + i * 65i32
+        let reached = x.to_f32() <= filled + 0.5
+        let here = i == step_index(s.step)
+        let r = if here && reached { 3i32 } else { 1i32 }
+        let tone = if reached { BLOOD_CRIMSON_HEX } else { PIPE_HEX }
+        g.block(x - r, 234i32 - r + 1i32, r * 2i32 + 1i32, r * 2i32 - 1i32, tone)
+        g.block(x - r + 1i32, 234i32 - r, r * 2i32 - 1i32, r * 2i32 + 1i32, tone)
+    }
+}
+
+pub fn paint_stage(mut g: PixelGrid, s: SetupState, art: SetupSprites) {
+    g.clear(SETUP_GROUND_HEX, 255u8)
+    if (s.step is .Welcome || s.step is .Done) && s.frame >= 0.0 {
+        g.blit(art.splash, std.f32.round(s.frame).to_u64(), 0i32, -22i32, BLOOD_BONE_HEX)
+    }
+    match s.step {
+        .Welcome => ()
+        .Bind => draw_keys(mut g, s, art)
+        .Access => draw_valves(mut g, s, art)
+        .Ask => {
+            if s.thinking_at > 0u64 {
+                let base = 119.0 + s.grown.to_f32() * 27.0
+                draw_trace(mut g, 20i32, 370i32, base, secs(s.now - s.thinking_at) * 560.0, 340.0, think_wave)
+            }
+        }
+        .Done => {
+            if s.landed {
+                draw_trace(mut g, 39i32, 351i32, 62.0, secs(s.now - s.landed_at) * 150.0, 300.0, pulse_wave)
+                draw_keys(mut g, s, art)
+            }
+        }
+    }
+    draw_chrome(mut g, s)
+    for d in s.drops { g.block(d.x.to_i32(), d.y.to_i32(), d.size, d.size, BLOOD_STAMP_HEX) }
+}
+
+/// Covers the window left to right in dither with a red edge, then uncovers it the same way.
+pub fn paint_veil(mut g: PixelGrid, covered: f32) {
+    let out = covered >= 1.0
+    let reach = (if out { covered - 1.0 } else { covered }) * 1.42
+    g.clear(SETUP_GROUND_HEX, 0u8)
+    for y in 0u64..GRID_H {
+        for x in 0u64..GRID_W {
+            let e = reach - threshold(x, y) * 0.4 - x.to_f32() / 390.0
+            if e > 0.0 && e < 0.05 {
+                g.put(x.to_i32(), y.to_i32(), BLOOD_STAMP_HEX)
+            } else if (e > 0.0) != out {
+                g.put(x.to_i32(), y.to_i32(), SETUP_GROUND_HEX)
+            }
+        }
+    }
+}

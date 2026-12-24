@@ -75,7 +75,7 @@ pub fn PluginClient.submit(mut client: PluginClient, core: CoreApp, move job: Pl
     }
     let .Some(request) = client.prepare(core, job) else { return }
     for route in request.routes {
-        if route.manifest.caps.clipboard_read {
+        if core.cfg.plugin_clipboard && route.manifest.caps.clipboard_read {
             request.clipboard = clipboard_read() ?? ""
             break
         }

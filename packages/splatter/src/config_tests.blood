@@ -19,9 +19,10 @@ test "TOML preserves all launcher preferences and escaped paths" {
 }
 
 test "invalid fields retain defaults without dropping valid settings" {
-    assert parse_config_toml("hotkey = [") == SplatterConfig {}
+    assert parse_config_toml("hotkey = [") == SplatterConfig { onboarded: true }
     let text = "liquid_glass = true\nglass_tint_rgb = 123456\nhotkey = 'oops'\nmax_results = -2\nglass_opacity = 2\nfrost_opacity = 'bad'\ncorner_radius = 8\n"
     assert parse_config_toml(text) == SplatterConfig {
+        onboarded: true
         liquid_glass: true, glass_tint_rgb: 123456, corner_radius: 8.0,
     }
 }

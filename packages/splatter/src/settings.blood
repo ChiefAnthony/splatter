@@ -27,6 +27,9 @@ pub enum SettingsMsg {
     Record(HotkeySpec)
     ShowHidden
     ReloadIndex
+    PluginClipboard
+    StartAtLogin
+    RunSetup
     OpenConfig
     InstallOpenCode
     RefreshProviders
@@ -47,6 +50,7 @@ pub struct SettingsState {
     pub recording: bool = false
     pub note: str = ""
     pub art: BrandArt = BrandArt {}
+    pub login: bool = false
     pub ai: AiSettingsState = AiSettingsState {}
 }
 
@@ -60,6 +64,8 @@ pub struct SettingsEffects {
     pub hotkey: bool = false
     pub reload: bool = false
     pub open_config: bool = false
+    pub login: bool = false
+    pub setup: bool = false
     pub install_opencode: bool = false
     pub refresh_providers: bool = false
     pub connect_provider: i64 = -1i64
@@ -140,6 +146,18 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
         .ReloadIndex => {
             app.settings.note = "apps and plugins reloaded"
             fx.reload = true
+        }
+        .PluginClipboard => {
+            app.cfg.plugin_clipboard = !app.cfg.plugin_clipboard
+            fx.save = true
+        }
+        .StartAtLogin => {
+            app.settings.login = !app.settings.login
+            fx.login = true
+        }
+        .RunSetup => {
+            app.settings.open = false
+            fx.setup = true
         }
         .OpenConfig => fx.open_config = true
         .InstallOpenCode => {
@@ -292,7 +310,7 @@ priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool,
     v.on_click(move msg)
 }
 
-priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>) {
+priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>, move msg: PanelMsg) {
     let track = v.style(ui.Style { bg: ink(if on { BLOOD_CRIMSON_HEX } else { BLOOD_TRACK_HEX }), radius: 4.0 })
     let knob = v.style(ui.Style { bg: ink(BLOOD_BONE_HEX), radius: 2.0 })
     v.col("switch", ui.Box {
@@ -303,7 +321,7 @@ priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>) {
     }) { mut v =>
         v.rect("knob", ui.Box.fixed(18.0, 18.0).with_style(knob))
     }
-    v.on_click(.Settings(.ToggleCompact))
+    v.on_click(move msg)
     v.describe_switch(on)
 }
 
@@ -345,7 +363,7 @@ priv fn draw_appearance(app: CoreApp, mut v: ui.View<PanelMsg>) {
         readout(mut v, "${std.f32.round(app.cfg.corner_radius).to_u64()}px")
     }
     setting_row(mut v, "compact", "compact mode") { mut v =>
-        draw_switch(app.cfg.compact_mode, mut v)
+        draw_switch(app.cfg.compact_mode, mut v, .Settings(.ToggleCompact))
     }
 }
 
@@ -370,10 +388,17 @@ priv fn draw_general(app: CoreApp, mut v: ui.View<PanelMsg>) {
             chip(mut v, "show", "show all again", false, .Settings(.ShowHidden))
         }
     }
+    setting_row(mut v, "login", "start at login") { mut v =>
+        draw_switch(app.settings.login, mut v, .Settings(.StartAtLogin))
+    }
+    setting_row(mut v, "clipboard", "clipboard for plugins") { mut v =>
+        draw_switch(app.cfg.plugin_clipboard, mut v, .Settings(.PluginClipboard))
+    }
     setting_row(mut v, "index", "app index") { mut v =>
         chip(mut v, "reload", "reload", false, .Settings(.ReloadIndex))
     }
     setting_row(mut v, "config", "config file") { mut v =>
+        chip(mut v, "setup", "run setup again", false, .Settings(.RunSetup))
         chip(mut v, "open", "open config.toml", false, .Settings(.OpenConfig))
     }
     if !app.settings.note.is_empty() {

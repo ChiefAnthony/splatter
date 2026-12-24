@@ -4,6 +4,7 @@ namespace splatter
 pub enum WinId {
     Launcher
     Settings
+    Setup
 }
 
 pub struct SplatterRuntime {
@@ -31,6 +32,12 @@ pub struct SplatterRuntime {
     pub config_dirty: bool = false
     pub registered_hotkey: HotkeySpec = HotkeySpec {}
     pub ai_queue: Vec<AiRequest> = []
+    pub now_ns: u64 = 0u64
+    pub setup: SetupState = SetupState {}
+    pub setup_sprites: SetupSprites = SetupSprites {}
+    pub setup_styled: bool = false
+    pub setup_stage: PixelGrid = PixelGrid {}
+    pub setup_veil: PixelGrid = PixelGrid {}
 }
 
 pub fn default_config() -> SplatterConfig {
@@ -195,6 +202,7 @@ pub fn dispatch_runtime_action(
     }
     if action is .OpenSettings || action is .OpenAiSettings {
         rt.needs_settings_focus = true
+        rt.core.settings.login = login_enabled()
     }
     execute_core_action(mut rt.core, action, now_ts, { _, _, _ => () })
     if action is .OpenAiSettings || (action is .OpenSettings && rt.core.settings.tab is .Ai) {
@@ -335,6 +343,11 @@ pub fn step_settings_msg(
     if fx.glass { rt.needs_glass_sync = true }
     if fx.hotkey { rt.needs_hotkey_sync = true }
     if fx.reload { dispatch_runtime_action(mut rt, .ReloadIndex, now_ts) }
+    if fx.login && !login_set(rt.core.settings.login) {
+        rt.core.settings.login = !rt.core.settings.login
+        rt.core.settings.note = "allow Splatter in System Settings, General, Login Items"
+    }
+    if fx.setup { start_setup(mut rt) }
     if fx.save_later { rt.config_dirty = true }
     if fx.save || (rt.config_dirty && !rt.core.settings.open) { write_config(mut rt) }
     if fx.open_config {
@@ -449,6 +462,41 @@ pub fn step_settings_msg(
     }
 }
 
+/// Opens setup from the start. The first time, the clipboard stays shut until it is turned on.
+pub fn start_setup(mut rt: SplatterRuntime) needs { SplatterMacSys } {
+    if !rt.core.cfg.onboarded { rt.core.cfg.plugin_clipboard = false }
+    rt.core.panel.visible = false
+    open_setup(mut rt.setup, rt.core.cfg.hotkey, login_enabled(), rt.core.cfg.plugin_clipboard, rt.now_ns)
+    rt.setup_styled = false
+    rt.needs_settings_focus = true
+}
+
+priv fn close_setup(mut rt: SplatterRuntime) needs { std.sys.Fs, SplatterMacSys } {
+    let art = rt.setup.art
+    rt.setup = SetupState { art, muted: rt.setup.muted }
+    rt.setup_sprites = SetupSprites {}
+    rt.core.cfg.onboarded = true
+    write_config(mut rt)
+    sound_close()
+}
+
+pub fn step_setup_msg(mut rt: SplatterRuntime, msg: SetupMsg, now_ts: u64) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    if !rt.setup.open { return }
+    let dt = std.f32.min(0.05, secs(rt.now_ns - rt.setup.now))
+    if msg is .Tick { rt.setup.now = rt.now_ns }
+    let fx = update_setup(mut rt.setup, msg, dt)
+    if fx.hotkey {
+        rt.core.cfg.hotkey = rt.setup.hotkey
+        rt.needs_hotkey_sync = true
+    }
+    if fx.clipboard { rt.core.cfg.plugin_clipboard = rt.setup.on[1u64] }
+    if fx.login && !login_set(rt.setup.on[0u64]) { refuse_login(mut rt.setup) }
+    for cue in rt.setup.sounds { sound_play(cue) }
+    rt.setup.sounds = []
+    if fx.close { close_setup(mut rt) }
+    if fx.launch { step_runtime_msg(mut rt, .SummonPanel, now_ts) }
+}
+
 pub fn step_runtime_msg(
     mut rt: SplatterRuntime,
     move msg: PanelMsg,
@@ -456,6 +504,14 @@ pub fn step_runtime_msg(
 ) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
     if msg is .Settings(change) {
         step_settings_msg(mut rt, change, now_ts)
+        return
+    }
+    if msg is .Setup(change) {
+        step_setup_msg(mut rt, change, now_ts)
+        return
+    }
+    if msg is .HotkeyPressed && rt.setup.open {
+        step_setup_msg(mut rt, .Hit, now_ts)
         return
     }
     if msg is .HotkeyPressed && rt.core.settings.recording {
@@ -694,6 +750,11 @@ pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMs
         sh.window_with(.Settings, "Splatter Settings", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
         sh.on_close(.Settings(.Close))
     }
+    if state.setup.open {
+        sh.window_with(.Setup, "Set up Splatter", ui.app.WindowSpec.standard(SETUP_WIDTH, SETUP_HEIGHT))
+        sh.on_close(.Setup(.Close))
+        sh.every("setup", std.time.millis(16), .Setup(.Tick))
+    }
     sh.every("app_watch", std.time.seconds(2), .PollAppWatcher)
 }
 
@@ -727,6 +788,10 @@ pub fn desktop_update(
     if state.core.panel.visible && (!was_visible || focus_gained || is_summon) {
         cmds.focus(query_field_id())
     }
+    if state.setup.open && state.setup.wants_focus {
+        state.setup.wants_focus = false
+        if state.setup.step is .Bind || state.setup.step is .Done { cmds.focus(setup_keys_id()) }
+    }
     if state.core.should_quit {
         cmds.quit()
     }
@@ -748,7 +813,25 @@ pub fn draw_window(id: WinId, state: SplatterRuntime, mut v: ui.View<PanelMsg>) 
     match id {
         .Launcher => draw_core_panel(state.core, mut v)
         .Settings => draw_settings(state.core, state.plugins.routes, mut v)
+        .Setup => draw_setup(state.setup, mut v)
     }
+}
+
+/// Repaints the setup window's pixel layer into its texture.
+pub fn paint_setup(mut rt: SplatterRuntime, mut win: ui.Window) needs { ui.WindowHost } {
+    paint_stage(mut rt.setup_stage, rt.setup, rt.setup_sprites)
+    rt.setup_stage.double()
+    rt.setup.art.stage = win.replace_image(rt.setup.art.stage, rt.setup_stage.doubled.view_of(), GRID_W * 2u64, GRID_H * 2u64)
+    if wipe_progress(rt.setup) is .Some(p) {
+        paint_veil(mut rt.setup_veil, p)
+        rt.setup_veil.double()
+        rt.setup.art.veil = win.replace_image(rt.setup.art.veil, rt.setup_veil.doubled.view_of(), GRID_W * 2u64, GRID_H * 2u64)
+    }
+}
+
+pub fn load_setup(mut rt: SplatterRuntime, mut win: ui.Window, assets: str) needs { ui.WindowHost, std.sys.Fs } {
+    rt.setup.art = load_setup_art(mut win, assets)
+    rt.setup_sprites = load_setup_sprites(assets)
 }
 
 pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
@@ -757,6 +840,8 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     rt.env_repo_dir = std.sys.Env.var("SPLATTER_REPO_DIR") ?? ""
     rt.ctl_fd = ctl_open(default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK")))
     defer ctl_close()
+    rt.now_ns = std.sys.Clock.now()
+    if !rt.core.cfg.onboarded { start_setup(mut rt) }
     let watcher = open_app_watcher(rt.core.app_roots.view_of())
 
     let runner = ui.app.Runner.open<WinId, PanelMsg>()
@@ -774,9 +859,19 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
         { id, state, mut v => draw_window(id, state, mut v) },
         { mut state, move msg, mut cmds =>
             let ts = unix_epoch_secs()
+            state.now_ns = std.sys.Clock.now()
             desktop_update(mut state, move msg, mut cmds, ts)
         },
     ) {
+        // Before anything repaints: uploading a texture drops the frame a capture reads.
+        if std.mem.replace(mut rt.pending_ctl_screenshot, .None) is .Some(shot) {
+            let captured = false
+            let _ = runner.with_window(shot.target, { mut win =>
+                captured = ui.Window.screenshot(win, shot.path)
+            })
+            let err = if captured { "" } else { "screenshot failed (window not open)" }
+            let _ = ctl_reply(encode_control_response(captured, err, if captured { shot.path } else { "" }, rt))
+        }
         if !rt.styled_once {
             let origin = panel_origin_for(rt.panel_origin, panel_height_for(rt.core.panel))
             let applied = runner.with_window(.Launcher, { mut win =>
@@ -813,12 +908,21 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
                 })
                 if accepted {
                     rt.registered_hotkey = wanted
-                    write_config(mut rt)
+                    if rt.core.cfg.onboarded { write_config(mut rt) }
                 } else {
                     rt.core.cfg.hotkey = rt.registered_hotkey
                     rt.core.settings.note = "another app already uses ${hotkey_label(wanted)}"
+                    if rt.setup.open { refuse_hotkey(mut rt.setup, wanted, rt.registered_hotkey) }
                     runner.invalidate(.Settings)
                 }
+            }
+            if rt.setup.open {
+                if !rt.setup_styled {
+                    let _ = sound_open("$assets/setup")
+                    rt.setup_styled = runner.with_window(.Setup, { mut win => load_setup(mut rt, mut win, assets) })
+                    runner.wake_now()
+                }
+                let _ = runner.with_window(.Setup, { mut win => paint_setup(mut rt, mut win) })
             }
             if rt.core.settings.open && !rt.settings_styled {
                 rt.settings_styled = runner.with_window(.Settings, { mut win =>
@@ -827,7 +931,7 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
                 if rt.settings_styled { runner.invalidate(.Settings) }
                 runner.wake_now()
             }
-            if rt.needs_settings_focus && rt.core.settings.open {
+            if rt.needs_settings_focus && (rt.core.settings.open || rt.setup.open) {
                 if focus_settings() {
                     rt.needs_settings_focus = false
                 } else {
@@ -871,14 +975,6 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
                 reload_apps(mut rt.core, unix_epoch_secs())
                 runner.invalidate(.Launcher)
             }
-        }
-        if std.mem.replace(mut rt.pending_ctl_screenshot, .None) is .Some(shot) {
-            let captured = false
-            let _ = runner.with_window(shot.target, { mut win =>
-                captured = ui.Window.screenshot(win, shot.path)
-            })
-            let err = if captured { "" } else { "screenshot failed (window not open)" }
-            let _ = ctl_reply(encode_control_response(captured, err, if captured { shot.path } else { "" }, rt))
         }
         if rt.core.should_quit {
             runner.request_quit()

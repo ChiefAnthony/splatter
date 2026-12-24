@@ -48,4 +48,8 @@ pub struct SplatterConfig {
     pub repo_dir: str = ""
     pub favorites: Vec<str> = []
     pub hidden_apps: Vec<str> = []
+    /// Plugins that ask for it may read the clipboard.
+    pub plugin_clipboard: bool = true
+    /// Setup has been finished or closed, so it does not open by itself again.
+    pub onboarded: bool = false
 }

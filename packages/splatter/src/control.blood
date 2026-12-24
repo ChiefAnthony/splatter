@@ -70,6 +70,8 @@ pub struct ControlStateSnapshot {
     pub selected: u64
     pub menu_open: bool
     pub settings_open: bool
+    /// The setup screen on show, or empty when setup is closed.
+    pub setup: str
     pub results: Vec<ControlResultItem>
     pub plugins: Vec<ControlPluginItem>
     pub plugin_errors: Vec<str>
@@ -186,6 +188,7 @@ pub fn snapshot_runtime_state(rt: SplatterRuntime) -> ControlStateSnapshot {
         selected: rt.core.panel.selected
         menu_open: rt.core.panel.menu_open
         settings_open: rt.core.settings.open
+        setup: if rt.setup.open { step_name(rt.setup.step) } else { "" }
         results
         plugins
         plugin_errors: rt.plugins.errors.clone()
@@ -376,6 +379,15 @@ pub fn execute_control_json(
             step_runtime_msg(mut rt, .Settings(.Close), now_ts)
             .Immediate(encode_control_response(true, "", "", rt))
         }
+        "setup" => {
+            match req.query {
+                "next" => step_setup_msg(mut rt, .Next, now_ts)
+                "back" => step_setup_msg(mut rt, .Back, now_ts)
+                "close" => step_setup_msg(mut rt, .Close, now_ts)
+                _ => start_setup(mut rt)
+            }
+            .Immediate(encode_control_response(true, "", "", rt))
+        }
         "toggle_menu" | "toggle-menu" => {
             step_runtime_msg(mut rt, .ToggleMenu, now_ts)
             .Immediate(encode_control_response(true, "", "", rt))
@@ -420,10 +432,10 @@ pub fn execute_control_json(
             if path.is_empty() {
                 return .Immediate(encode_control_response(false, "screenshot requires path", "", rt))
             }
-            let target: WinId = if std.text.ascii_lower_str(req.target.trim()) == "settings" {
-                .Settings
-            } else {
-                .Launcher
+            let target: WinId = match std.text.ascii_lower_str(req.target.trim()) {
+                "settings" => .Settings
+                "setup" => .Setup
+                _ => .Launcher
             }
             .Screenshot { path, target }
         }
@@ -472,6 +484,10 @@ pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
         let mapped = if sub == "close" { "close_settings" } else { "open_settings" }
         return .Ok("{\"cmd\":${json_quote(mapped)}}")
     }
+    if cmd == "setup" {
+        let sub = if args.len >= 2u64 { std.text.ascii_lower_str(args[1].trim()) } else { "open" }
+        return .Ok("{\"cmd\":\"setup\",\"query\":${json_quote(sub)}}")
+    }
     if cmd == "query" {
         let q = join_args(args, 1u64)
         return .Ok("{\"cmd\":\"query\",\"query\":${json_quote(q)}}")
@@ -509,7 +525,7 @@ pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
         return .Ok("{\"cmd\":\"set_config\",\"key\":${json_quote(key)},\"value\":${json_quote(value)}}")
     }
     if cmd == "screenshot" {
-        if args.len < 2u64 { return .Err("usage: --ctl screenshot <path> [launcher|settings]") }
+        if args.len < 2u64 { return .Err("usage: --ctl screenshot <path> [launcher|settings|setup]") }
         let path = args[1]
         let target = if args.len >= 3u64 { args[2] } else { "launcher" }
         return .Ok("{\"cmd\":\"screenshot\",\"path\":${json_quote(path)},\"target\":${json_quote(target)}}")

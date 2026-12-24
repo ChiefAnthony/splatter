@@ -15,6 +15,7 @@ priv fn snap(mut rt: SplatterRuntime, id: WinId, path: str) -> bool needs { std.
             { _state, mut sh =>
                 match id {
                     .Launcher => sh.window_with(id, "snapshot", core_panel_spec_for(true, .None, height))
+                    .Setup => sh.window_with(id, "snapshot", ui.app.WindowSpec.standard(SETUP_WIDTH, SETUP_HEIGHT))
                     .Settings => sh.window_with(id, "snapshot", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
                 }
             },
@@ -26,9 +27,11 @@ priv fn snap(mut rt: SplatterRuntime, id: WinId, path: str) -> bool needs { std.
                 match id {
                     .Launcher => rt.core.panel.art = load_launcher_art(mut win, assets)
                     .Settings => rt.core.settings.art = load_settings_art(mut win, assets)
+                    .Setup => load_setup(mut rt, mut win, assets)
                 }
             })
         }
+        if turn >= 1 && id is .Setup { let _ = runner.with_window(id, { mut win => paint_setup(mut rt, mut win) }) }
         runner.invalidate(id)
         runner.wake_now()
     }
@@ -53,6 +56,44 @@ priv fn sample_models() -> ModelCatalog {
         models.push(ModelInfo { id: "$provider/$id", name: name.clone(), provider: provider.clone(), efforts: ["low", "high", "max"], effort: "high" })
     }
     ModelCatalog { models: move models, default_id: "" }
+}
+
+/// Runs setup's clock forward without waiting for it.
+priv fn play_setup(mut rt: SplatterRuntime, ms: u64) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
+    for _i in 0u64..ms / 16u64 {
+        rt.now_ns += 16_000_000u64
+        step_setup_msg(mut rt, .Tick, 0u64)
+    }
+}
+
+priv fn snap_setup(mut rt: SplatterRuntime, dir: str) -> bool needs { std.sys.Fs, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
+    rt.now_ns = 1_000_000_000u64
+    rt.core.cfg.onboarded = false
+    start_setup(mut rt)
+    play_setup(mut rt, 3000u64)
+    let ok = snap(mut rt, .Setup, "$dir/setup-1-drop.png")
+    step_setup_msg(mut rt, .Next, 0u64)
+    play_setup(mut rt, 400u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-1b-wipe.png") && ok
+    play_setup(mut rt, 800u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-2-bind.png") && ok
+    step_setup_msg(mut rt, .Record(HotkeySpec { option: false, shift: true, command: true, key_code: 40u32 }), 0u64)
+    play_setup(mut rt, 240u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-2b-slam.png") && ok
+    step_setup_msg(mut rt, .Record(HotkeySpec {}), 0u64)
+    step_setup_msg(mut rt, .Next, 0u64)
+    play_setup(mut rt, 800u64)
+    step_setup_msg(mut rt, .Valve(1u64), 0u64)
+    play_setup(mut rt, 1000u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-3-access.png") && ok
+    step_setup_msg(mut rt, .Next, 0u64)
+    play_setup(mut rt, 3400u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-4-ask.png") && ok
+    step_setup_msg(mut rt, .Next, 0u64)
+    play_setup(mut rt, 4000u64)
+    ok = snap(mut rt, .Setup, "$dir/setup-5-done.png") && ok
+    rt.setup = SetupState {}
+    ok
 }
 
 pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
@@ -108,5 +149,6 @@ pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Cl
     ok = snap(mut rt, .Settings, "$dir/settings-general.png") && ok
     rt.core.settings.tab = .Plugins
     ok = snap(mut rt, .Settings, "$dir/settings-plugins.png") && ok
+    ok = snap_setup(mut rt, dir) && ok
     if ok { 0u8 } else { 1u8 }
 }
