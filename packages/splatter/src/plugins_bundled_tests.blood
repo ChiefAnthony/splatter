@@ -1,0 +1,489 @@
+namespace splatter
+
+priv struct BundledHostData {
+    clipboard: str
+    storage: Map<str, str>
+}
+
+priv service BundledHostCtrl {
+    fn reset(clipboard: str)
+    fn set_clipboard(text: str)
+    fn clipboard() -> str
+    fn storage_get(key: str) -> Option<str>
+    fn storage_set(key: str, val: str)
+}
+
+priv layer BundledHostCtrlMem(): BundledHostCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<BundledHostData>> =
+        std.sync.Shared.new_mutex<BundledHostData>(BundledHostData { clipboard: "", storage: Map.new<str, str>() })
+
+    fn reset(clipboard: str) {
+        std.sync.Shared.with_mutex<BundledHostData, ()>(st, |mut d: BundledHostData| {
+            d.clipboard = clipboard.clone()
+            d.storage = Map.new<str, str>()
+        })
+    }
+    fn set_clipboard(text: str) {
+        std.sync.Shared.with_mutex<BundledHostData, ()>(st, |mut d: BundledHostData| {
+            d.clipboard = text.clone()
+        })
+    }
+    fn clipboard() -> str {
+        std.sync.Shared.with_mutex<BundledHostData, str>(st, |mut d: BundledHostData| -> str {
+            d.clipboard.clone()
+        })
+    }
+    fn storage_get(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex<BundledHostData, Option<str>>(st, |mut d: BundledHostData| -> Option<str> {
+            d.storage.lookup(key)
+        })
+    }
+    fn storage_set(key: str, val: str) {
+        std.sync.Shared.with_mutex<BundledHostData, ()>(st, |mut d: BundledHostData| {
+            d.storage.insert(key.clone(), val.clone())
+        })
+    }
+}
+
+priv layer BundledTestHost: ps.Host needs { BundledHostCtrl } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "splatter_read_clipboard" {
+            return ps.Return.Value { value: ps.str(BundledHostCtrl.clipboard()) }
+        }
+        if name == "splatter_storage_get" {
+            let key: str = if args.len() > 0u64 { ps.Value.text(args[0]) ?? "" } else { "" }
+            match BundledHostCtrl.storage_get(key) {
+                .Some(v) => return ps.Return.Value { value: ps.str(v) },
+                .None => return ps.Return.Value { value: ps.Value.Null },
+            }
+        }
+        if name == "splatter_storage_set" {
+            let key: str = if args.len() > 0u64 { ps.Value.text(args[0]) ?? "" } else { "" }
+            let val: str = if args.len() > 1u64 { ps.Value.text(args[1]) ?? "" } else { "" }
+            BundledHostCtrl.storage_set(key, val)
+            return ps.Return.Value { value: ps.Value.Null }
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host call '${name}'") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn bundled_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? {
+        return std.sys.Fs.read_text(path)?
+    }
+    let alt: str = "../../${path}"
+    std.sys.Fs.read_text(alt)?
+}
+
+priv fn bundled_toml(path: str) -> toml.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    toml.parse(bundled_read(path)?)?
+}
+
+priv fn bundled_cap(doc: toml.Value, key: str) -> bool {
+    let caps: Option<toml.Value> = doc.get_table("caps")
+    if caps is .Some(t) {
+        return t.get_bool(key) ?? false
+    }
+    false
+}
+
+priv fn bundled_expect_toml_str(doc: toml.Value, key: str, want: str) {
+    match doc.get_str(key) {
+        .Some(got) => assert got == want,
+        .None => assert "missing TOML key '${key}'" == "",
+    }
+}
+
+priv fn bundled_expect_toml_int(doc: toml.Value, key: str, want: i64) {
+    match doc.get_int(key) {
+        .Some(got) => assert got == want,
+        .None => assert "missing TOML key '${key}'" == "",
+    }
+}
+
+priv fn bundled_check_manifest(
+    id: str,
+    name: str,
+    description: str,
+    keyword: str,
+    timeout_ms: i64,
+    clip: bool,
+    open_url: bool,
+    store: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let doc: toml.Value = bundled_toml("plugins/${id}/plugin.toml")?
+    bundled_expect_toml_str(doc, "id", id)
+    bundled_expect_toml_str(doc, "name", name)
+    bundled_expect_toml_str(doc, "description", description)
+    bundled_expect_toml_str(doc, "entry", "index.ts")
+    bundled_expect_toml_str(doc, "keyword", keyword)
+    bundled_expect_toml_int(doc, "timeout_ms", timeout_ms)
+    assert bundled_cap(doc, "clipboard_read") == clip
+    assert bundled_cap(doc, "open_url") == open_url
+    assert bundled_cap(doc, "storage") == store
+}
+
+priv fn bundled_run(
+    code: str,
+    mode: str,
+    query: str,
+    action_id: str,
+    payload: str,
+    grant_clipboard: bool,
+    grant_storage: bool,
+) -> ps.RunResult needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.typescript = true
+    spec.limits.timeout_ms = .Some(1000u64)
+    let globals: Vec<ps.Global> = [
+        ps.Global.Value { name: "splatter_query", value: ps.str(query) },
+        ps.Global.Value { name: "splatter_mode", value: ps.str(mode) },
+        ps.Global.Value { name: "splatter_action_id", value: ps.str(action_id) },
+        ps.Global.Value { name: "splatter_payload", value: ps.str(payload) },
+    ]
+    if grant_clipboard {
+        globals.push(ps.Global.HostFn { name: "splatter_read_clipboard" })
+    }
+    if grant_storage {
+        globals.push(ps.Global.HostFn { name: "splatter_storage_get" })
+        globals.push(ps.Global.HostFn { name: "splatter_storage_set" })
+    }
+    spec.globals = move globals
+    let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "index.ts", code: code.clone() })
+    out.result
+}
+
+priv fn bundled_expect_done(res: ps.RunResult) -> ps.Value {
+    match res {
+        ps.RunResult.Done { value } => value.clone(),
+        ps.RunResult.Failed { error } => {
+            assert "plugin failed: ${error.kind}: ${error.message} at line ${error.line} col ${error.column}" == ""
+            ps.Value.Undefined
+        }
+    }
+}
+
+priv fn bundled_items(res: ps.RunResult) -> Vec<ps.Value> {
+    let done: ps.Value = bundled_expect_done(res)
+    match done {
+        ps.Value.Array { items } => items.clone(),
+        _ => {
+            assert "expected plugin item array" == ""
+            []
+        }
+    }
+}
+
+priv fn bundled_field(v: ps.Value, key: str) -> Option<ps.Value> {
+    match v {
+        ps.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if i < values.len() && keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn bundled_text_at(v: ps.Value, key: str) -> Option<str> {
+    match bundled_field(v, key) {
+        .Some(f) => ps.Value.text(f),
+        .None => .None,
+    }
+}
+
+priv fn bundled_action_field(item: ps.Value, key: str) -> Option<str> {
+    match bundled_field(item, "action") {
+        .Some(a) => bundled_text_at(a, key),
+        .None => .None,
+    }
+}
+
+priv fn bundled_item(items: Vec<ps.Value>, id: str) -> ps.Value {
+    for i in 0..items.len() {
+        let got: Option<str> = bundled_text_at(items[i], "id")
+        if got is .Some(v) && v == id {
+            return items[i].clone()
+        }
+    }
+    assert "missing item id '${id}'" == ""
+    ps.Value.Undefined
+}
+
+priv fn bundled_expect_text(v: ps.Value, key: str, want: str) {
+    match bundled_text_at(v, key) {
+        .Some(got) => assert got == want,
+        .None => assert "missing field '${key}'" == "",
+    }
+}
+
+priv fn bundled_expect_action(item: ps.Value, key: str, want: str) {
+    match bundled_action_field(item, key) {
+        .Some(got) => assert got == want,
+        .None => assert "missing action field '${key}'" == "",
+    }
+}
+
+priv fn bundled_valid_kind(kind: str) -> bool {
+    kind == "copy" || kind == "open_url" || kind == "run"
+}
+
+priv fn bundled_validate_items(items: Vec<ps.Value>) {
+    assert items.len() > 0u64
+    for i in 0..items.len() {
+        let item: ps.Value = items[i].clone()
+        match bundled_text_at(item, "id") {
+            .Some(id) => assert id.len() > 0u64,
+            .None => assert "item missing id" == "",
+        }
+        match bundled_text_at(item, "title") {
+            .Some(title) => assert title.len() > 0u64,
+            .None => assert "item missing title" == "",
+        }
+        match bundled_field(item, "action") {
+            .Some(action) => match bundled_text_at(action, "kind") {
+                .Some(kind) => assert bundled_valid_kind(kind),
+                .None => assert "action missing kind" == "",
+            },
+            .None => assert "item missing action" == "",
+        }
+    }
+}
+
+priv fn bundled_check_search(code: str, query: str, id: str, want_url: str) needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let items: Vec<ps.Value> = bundled_items(bundled_run(code, "query", query, "", "", false, false))
+    bundled_validate_items(items)
+    let item: ps.Value = bundled_item(items, id)
+    bundled_expect_action(item, "kind", "open_url")
+    bundled_expect_action(item, "url", want_url)
+}
+
+test "bundled plugins: manifests parse with exact ids, entries, keywords, timeouts and caps" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        bundled_check_manifest(
+            "text-tools",
+            "Text Tools",
+            "Case transforms, counts, Base64 & URL encode/decode",
+            "txt",
+            80i64,
+            true,
+            false,
+            false,
+        )?
+        bundled_check_manifest(
+            "dev-ids",
+            "Dev IDs & Converters",
+            "Epoch/ISO timestamps, radix conversions, slugs & tokens",
+            "",
+            80i64,
+            false,
+            false,
+            false,
+        )?
+        bundled_check_manifest(
+            "quick-search",
+            "Quick Search",
+            "Web & docs shortcuts (gh, bl, mdn, ddg)",
+            "",
+            60i64,
+            false,
+            true,
+            false,
+        )?
+        bundled_check_manifest(
+            "scratch-notes",
+            "Scratch Notes",
+            "Persistent quick notes stored in plugin storage",
+            "note",
+            80i64,
+            false,
+            false,
+            true,
+        )?
+    }
+}
+
+test "bundled plugins: all four TypeScript entries compile and return valid plugin items" {
+    provide { BundledHostCtrlMem, BundledTestHost, ps.InternalSecrets, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        BundledHostCtrl.reset("clipboard seed")
+        let text_code: str = bundled_read("plugins/text-tools/index.ts")?
+        let dev_code: str = bundled_read("plugins/dev-ids/index.ts")?
+        let search_code: str = bundled_read("plugins/quick-search/index.ts")?
+        let notes_code: str = bundled_read("plugins/scratch-notes/index.ts")?
+
+        bundled_validate_items(bundled_items(bundled_run(text_code, "query", "txt hello world", "", "", true, false)))
+        bundled_validate_items(bundled_items(bundled_run(dev_code, "query", "255", "", "", false, false)))
+        bundled_validate_items(bundled_items(bundled_run(search_code, "query", "gh blood-lang", "", "", false, false)))
+        bundled_validate_items(bundled_items(bundled_run(notes_code, "query", "note remember this", "", "", false, true)))
+    }
+}
+
+test "bundled plugins: text-tools transforms, counts, Base64, URL and clipboard fallback" {
+    provide { BundledHostCtrlMem, BundledTestHost, ps.InternalSecrets, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        BundledHostCtrl.reset("clip board")
+        let code: str = bundled_read("plugins/text-tools/index.ts")?
+        let items: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "txt hello world", "", "", true, false))
+        bundled_validate_items(items)
+
+        bundled_expect_action(bundled_item(items, "text-tools:uppercase"), "text", "HELLO WORLD")
+        bundled_expect_action(bundled_item(items, "text-tools:lowercase"), "text", "hello world")
+        bundled_expect_action(bundled_item(items, "text-tools:titlecase"), "text", "Hello World")
+        bundled_expect_action(bundled_item(items, "text-tools:counts"), "text", "2 words / 11 chars / 11 bytes")
+        bundled_expect_action(bundled_item(items, "text-tools:base64-encode"), "text", "aGVsbG8gd29ybGQ=")
+        bundled_expect_action(bundled_item(items, "text-tools:url-encode"), "text", "hello%20world")
+
+        let decoded: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "txt aGVsbG8gd29ybGQ=", "", "", true, false))
+        bundled_expect_action(bundled_item(decoded, "text-tools:base64-decode"), "text", "hello world")
+        let invalid: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "txt !!!", "", "", true, false))
+        bundled_expect_action(bundled_item(invalid, "text-tools:base64-decode"), "text", "")
+
+        let url_decoded: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "txt hello%20world", "", "", true, false))
+        bundled_expect_action(bundled_item(url_decoded, "text-tools:url-decode"), "text", "hello world")
+
+        let clip_items: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "", "", "", true, false))
+        bundled_validate_items(clip_items)
+        bundled_expect_action(bundled_item(clip_items, "text-tools:uppercase"), "text", "CLIP BOARD")
+        bundled_expect_action(bundled_item(clip_items, "text-tools:base64-encode"), "text", "Y2xpcCBib2FyZA==")
+
+        let keyword_only: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "txt", "", "", true, false))
+        bundled_expect_action(bundled_item(keyword_only, "text-tools:uppercase"), "text", "CLIP BOARD")
+    }
+}
+
+test "bundled plugins: dev-ids timestamps, radix conversions, slugs and deterministic tokens" {
+    provide { BundledHostCtrlMem, BundledTestHost, ps.InternalSecrets, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        BundledHostCtrl.reset("")
+        let code: str = bundled_read("plugins/dev-ids/index.ts")?
+
+        let epoch: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "1700000000", "", "", false, false))
+        bundled_validate_items(epoch)
+        bundled_expect_action(bundled_item(epoch, "dev-ids:iso"), "text", "2023-11-14T22:13:20.000Z")
+
+        let epoch_ms: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "1700000000000", "", "", false, false))
+        bundled_expect_action(bundled_item(epoch_ms, "dev-ids:iso"), "text", "2023-11-14T22:13:20.000Z")
+
+        let dec: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "255", "", "", false, false))
+        bundled_validate_items(dec)
+        bundled_expect_action(bundled_item(dec, "dev-ids:hex"), "text", "0xff")
+        bundled_expect_action(bundled_item(dec, "dev-ids:decimal"), "text", "255")
+        bundled_expect_action(bundled_item(dec, "dev-ids:binary"), "text", "0b11111111")
+
+        let hex: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "0xff", "", "", false, false))
+        bundled_expect_action(bundled_item(hex, "dev-ids:hex"), "text", "0xff")
+        bundled_expect_action(bundled_item(hex, "dev-ids:decimal"), "text", "255")
+        bundled_expect_action(bundled_item(hex, "dev-ids:binary"), "text", "0b11111111")
+
+        let bin: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "0b1010", "", "", false, false))
+        bundled_expect_action(bundled_item(bin, "dev-ids:hex"), "text", "0xa")
+        bundled_expect_action(bundled_item(bin, "dev-ids:decimal"), "text", "10")
+        bundled_expect_action(bundled_item(bin, "dev-ids:binary"), "text", "0b1010")
+
+        let iso_in: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "2023-11-14T22:13:20.000Z", "", "", false, false))
+        bundled_expect_action(bundled_item(iso_in, "dev-ids:unix-sec"), "text", "1700000000")
+        bundled_expect_action(bundled_item(iso_in, "dev-ids:unix-ms"), "text", "1700000000000")
+
+        let slug: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "slug Hello World!", "", "", false, false))
+        bundled_validate_items(slug)
+        bundled_expect_action(bundled_item(slug, "dev-ids:slug"), "text", "hello-world")
+
+        let tok_a: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "token Hello", "", "", false, false))
+        let tok_b: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "token Hello", "", "", false, false))
+        let tok_c: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "token World", "", "", false, false))
+        let tok_a_item: ps.Value = bundled_item(tok_a, "dev-ids:token")
+        let tok_b_item: ps.Value = bundled_item(tok_b, "dev-ids:token")
+        let tok_c_item: ps.Value = bundled_item(tok_c, "dev-ids:token")
+        let a_val: str = bundled_action_field(tok_a_item, "text") ?? ""
+        let b_val: str = bundled_action_field(tok_b_item, "text") ?? ""
+        let c_val: str = bundled_action_field(tok_c_item, "text") ?? ""
+        assert a_val.len() == 16u64
+        assert a_val == b_val
+        assert a_val != c_val
+
+        let id_query: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "id Foo Bar", "", "", false, false))
+        bundled_expect_action(bundled_item(id_query, "dev-ids:slug"), "text", "foo-bar")
+        let empty_query: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "", "", "", false, false))
+        bundled_validate_items(empty_query)
+    }
+}
+
+test "bundled plugins: quick-search shortcuts produce encoded https open_url items" {
+    provide { BundledHostCtrlMem, BundledTestHost, ps.InternalSecrets, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        BundledHostCtrl.reset("")
+        let code: str = bundled_read("plugins/quick-search/index.ts")?
+
+        bundled_check_search(code, "gh blood-lang", "quick-search:gh", "https://github.com/search?q=blood-lang")
+        bundled_check_search(code, "bl effects", "quick-search:bl", "https://blood-lang.org/?q=effects")
+        bundled_check_search(code, "mdn map", "quick-search:mdn", "https://developer.mozilla.org/en-US/search?q=map")
+        bundled_check_search(code, "ddg splatter", "quick-search:ddg", "https://duckduckgo.com/?q=splatter")
+        bundled_check_search(code, "ddg a b&c", "quick-search:ddg", "https://duckduckgo.com/?q=a%20b%26c")
+
+        let hints: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "", "", "", false, false))
+        bundled_validate_items(hints)
+        assert hints.len() == 4u64
+        for i in 0..hints.len() {
+            bundled_expect_action(hints[i], "kind", "open_url")
+            let url: str = bundled_action_field(hints[i], "url") ?? ""
+            assert url.starts_with("https://")
+        }
+    }
+}
+
+test "bundled plugins: scratch-notes add persists to storage, lists newest first, and clear resets" {
+    provide { BundledHostCtrlMem, BundledTestHost, ps.InternalSecrets, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        BundledHostCtrl.reset("")
+        let code: str = bundled_read("plugins/scratch-notes/index.ts")?
+
+        let add_first: ps.Value = bundled_expect_done(bundled_run(code, "action", "", "add", "first note", false, true))
+        bundled_expect_text(add_first, "kind", "copy")
+        bundled_expect_text(add_first, "text", "first note")
+        match BundledHostCtrl.storage_get("notes") {
+            .Some(raw) => assert raw.contains("first note"),
+            .None => assert "notes key missing after add" == "",
+        }
+
+        let add_second: ps.Value = bundled_expect_done(bundled_run(code, "action", "", "add", "second note", false, true))
+        bundled_expect_text(add_second, "text", "second note")
+
+        let query: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "note third", "", "", false, true))
+        bundled_validate_items(query)
+        assert query.len() == 4u64
+        bundled_expect_text(query[0], "title", "Save note: third")
+        bundled_expect_action(query[0], "kind", "run")
+        bundled_expect_action(query[0], "actionId", "add")
+        bundled_expect_action(query[0], "payload", "third")
+        bundled_expect_action(query[1], "kind", "copy")
+        bundled_expect_action(query[1], "text", "second note")
+        bundled_expect_action(query[2], "kind", "copy")
+        bundled_expect_action(query[2], "text", "first note")
+        bundled_expect_action(query[3], "kind", "run")
+        bundled_expect_action(query[3], "actionId", "clear")
+        bundled_expect_action(query[3], "payload", "")
+
+        let clear_res: ps.Value = bundled_expect_done(bundled_run(code, "action", "", "clear", "", false, true))
+        bundled_expect_text(clear_res, "kind", "copy")
+        bundled_expect_text(clear_res, "text", "Cleared scratch notes")
+        match BundledHostCtrl.storage_get("notes") {
+            .Some(raw) => assert raw == "[]",
+            .None => assert "notes key missing after clear" == "",
+        }
+
+        let after_clear: Vec<ps.Value> = bundled_items(bundled_run(code, "query", "note again", "", "", false, true))
+        bundled_validate_items(after_clear)
+        assert after_clear.len() == 1u64
+        bundled_expect_text(after_clear[0], "title", "Save note: again")
+        bundled_expect_action(after_clear[0], "kind", "run")
+        bundled_expect_action(after_clear[0], "actionId", "add")
+    }
+}

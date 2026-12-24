@@ -1,0 +1,9 @@
+id = "quick-search"
+name = "Quick Search"
+description = "Web & docs shortcuts (gh, bl, mdn, ddg)"
+entry = "index.ts"
+keyword = ""
+timeout_ms = 60
+
+[caps]
+open_url = true
