@@ -38,6 +38,7 @@ test "new panel state mirrors config and starts visible with empty query" {
     }
     let s = new_panel_state(cfg)
     assert s.visible
+    assert s.window_focused == false
     assert !s.liquid_glass
     assert s.corner_radius == 12.5
     assert s.glass_tint_rgb == 0x112233u32
@@ -173,6 +174,83 @@ test "set_panel_results clamps selected when result count shrinks" {
     set_panel_results(mut s, move none)
     assert s.results.len() == 0
     assert s.selected == 0
+}
+
+test "initial unfocused FocusChanged does not hide newly opened panel" {
+    let s = new_panel_state(SplatterConfig {})
+    assert s.visible
+    assert s.window_focused == false
+
+    let r = update_panel(mut s, .FocusChanged(false))
+    assert r is .None
+    assert s.visible
+    assert s.window_focused == false
+}
+
+test "FocusChanged true records focus without disturbing query field or selection" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .SetQuery("al"))
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 1
+    assert s.query == "al"
+    assert s.field.value == "al"
+
+    let r = update_panel(mut s, .FocusChanged(true))
+    assert r is .None
+    assert s.window_focused
+    assert s.visible
+    assert s.query == "al"
+    assert s.field.value == "al"
+    assert s.selected == 1
+}
+
+test "FocusChanged true to false hides panel and clears focus" {
+    let s = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut s, .FocusChanged(true))
+    assert s.window_focused
+    assert s.visible
+
+    let r = update_panel(mut s, .FocusChanged(false))
+    assert r is .None
+    assert s.window_focused == false
+    assert !s.visible
+}
+
+test "SummonPanel reveals hidden panel selects all text and resets selection" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .SetQuery("gam"))
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 1
+    let _ = update_panel(mut s, .Dismiss)
+    assert !s.visible
+
+    let r = update_panel(mut s, .SummonPanel)
+    assert r is .None
+    assert s.visible
+    assert s.field.selected() == "gam"
+    assert s.selected == 0
+
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.selected == 1
+    let r2 = update_panel(mut s, .SummonPanel)
+    assert r2 is .None
+    assert s.visible
+    assert s.field.selected() == "gam"
+    assert s.selected == 0
+}
+
+test "FocusChanged false after HotkeyPressed hide keeps panel hidden and unfocused" {
+    let s = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut s, .FocusChanged(true))
+    let _ = update_panel(mut s, .HotkeyPressed)
+    assert !s.visible
+    assert s.window_focused == false
+
+    let _ = update_panel(mut s, .FocusChanged(false))
+    assert !s.visible
+    assert s.window_focused == false
 }
 
 priv fn panel_msg_is_app_ready<T: std.Clone + std.Storable>() -> bool { true }

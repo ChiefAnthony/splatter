@@ -6,6 +6,7 @@ pub struct PanelState {
     pub results: Vec<RankedItem>
     pub selected: u64
     pub visible: bool
+    pub window_focused: bool
     pub liquid_glass: bool
     pub corner_radius: f32
     pub glass_tint_rgb: u32
@@ -23,6 +24,9 @@ pub enum PanelMsg {
     HotkeyPressed
     Blur
     Dismiss
+    FocusChanged(bool)
+    SummonPanel
+    PollAppWatcher
 }
 
 priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
@@ -37,6 +41,7 @@ pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
         results: []
         selected: 0
         visible: true
+        window_focused: false
         liquid_glass: cfg.liquid_glass
         corner_radius: cfg.corner_radius
         glass_tint_rgb: cfg.glass_tint_rgb
@@ -97,17 +102,37 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             if now_visible {
                 state.field.select_all()
                 state.selected = 0
+            } else {
+                state.window_focused = false
             }
             .None
         }
         .Blur => {
             state.visible = false
+            state.window_focused = false
             .None
         }
         .Dismiss => {
             state.visible = false
+            state.window_focused = false
             .None
         }
+        .FocusChanged(focused) => {
+            if focused {
+                state.window_focused = true
+            } else if state.window_focused {
+                state.window_focused = false
+                state.visible = false
+            }
+            .None
+        }
+        .SummonPanel => {
+            state.visible = true
+            state.field.select_all()
+            state.selected = 0
+            .None
+        }
+        .PollAppWatcher => .None
     }
 }
 
