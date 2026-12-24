@@ -1,0 +1,9 @@
+The Splatter name, logo, app icon and artwork belong to ChiefAnthony.
+They, and the sounds in setup/, are not covered by the MIT license on the code.
+This applies to this folder and to docs/images.
+
+You may use them to build and run Splatter, and to share unmodified copies of it.
+If you publish a changed version, give it your own name, logo, art and sounds.
+
+The OpenMono fonts in fonts/ are under the SIL Open Font License: see
+fonts/OpenMono-OFL.txt.

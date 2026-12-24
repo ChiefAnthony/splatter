@@ -103,4 +103,4 @@ See [AGENTS.md](AGENTS.md).
 
 ## License
 
-[MIT](LICENSE). The bundled OpenMono font is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt). Not an official Blood project.
+The code is [MIT](LICENSE). The Splatter name, logo, art and sounds [are not](assets/LICENSE), so forks need their own. The bundled OpenMono font is under the [SIL Open Font License](assets/fonts/OpenMono-OFL.txt). Not an official Blood project.
