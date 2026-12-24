@@ -180,6 +180,33 @@ pub fn PanelState.plugin_row_count(s: PanelState) -> u64 {
     n
 }
 
+pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMsg>) {
+    let spec = if state.core.panel.visible { core_panel_spec() } else { core_panel_spec_for(false) }
+    sh.window_with(.Launcher, "Splatter", spec)
+    sh.on_change({ info =>
+        if !info.focused { PanelMsg.Blur } else { PanelMsg.SetQuery(state.core.panel.query.clone()) }
+    })
+}
+
+pub fn desktop_update(
+    mut state: SplatterRuntime,
+    move msg: PanelMsg,
+    mut cmds: ui.Cmds<PanelMsg>,
+    ts: u64,
+) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+    if msg is .Blur && !state.core.panel.visible {
+        return
+    }
+    let was_visible = state.core.panel.visible
+    step_runtime_msg(mut state, move msg, ts)
+    if !was_visible && state.core.panel.visible {
+        cmds.focus(ui.key("query_field"))
+    }
+    if state.core.should_quit {
+        cmds.quit()
+    }
+}
+
 pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
@@ -197,28 +224,14 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Li
     while runner.next(
         mut rt,
         { state, mut sh =>
-            let spec = if state.core.panel.visible { core_panel_spec() } else { core_panel_spec_for(false) }
-            sh.window_with(.Launcher, "Splatter", spec)
-            sh.on_change({ info =>
-                if !info.focused { PanelMsg.Blur } else { PanelMsg.SetQuery(state.core.panel.query.clone()) }
-            })
+            desktop_shell(state, mut sh)
         },
         { _id, state, mut v =>
             draw_core_panel(state.core, mut v)
         },
         { mut state, move msg, mut cmds =>
             let ts = unix_epoch_secs()
-            if msg is .Blur && !state.core.panel.visible {
-                return
-            }
-            let was_visible = state.core.panel.visible
-            step_runtime_msg(mut state, move msg, ts)
-            if !was_visible && state.core.panel.visible {
-                cmds.focus(ui.key("query_field"))
-            }
-            if state.core.should_quit {
-                cmds.quit()
-            }
+            desktop_update(mut state, move msg, mut cmds, ts)
         },
     ) {
         if !rt.styled_once {

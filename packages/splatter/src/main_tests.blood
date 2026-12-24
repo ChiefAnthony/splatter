@@ -41,3 +41,40 @@ test "empty query keeps initial spotlight view free of plugin clutter while type
         assert rt.core.panel.plugin_row_count() == 1u64
     }
 }
+
+test "desktop shell turn 1 unfocused WindowInfo probe keeps launcher panel visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, SplatterMacSys, ui.desktop.Host.Memory } {
+        let core = new_core_app_with(
+            SplatterConfig {},
+            "",
+            "",
+            [],
+            [],
+            new_frecency_store(),
+            1_000u64,
+        )
+        let rt = SplatterRuntime {
+            core
+            plugins: PluginRegistry.new()
+            plugin_dirs: []
+            styled_once: false
+            needs_glass_sync: false
+            needs_recenter: true
+        }
+        let sh = ui.app.Shell.new<WinId, PanelMsg>()
+        desktop_shell(rt, mut sh)
+        let initial_unfocused = ui.WindowInfo {
+            w: PANEL_WIDTH
+            h: PANEL_HEIGHT
+            scale: 2.0
+            focused: false
+        }
+        sh.begin_change_probe(.Launcher, initial_unfocused)
+        desktop_shell(rt, mut sh)
+        if sh.finish_probe() is .Some(msg) {
+            let cmds = ui.Cmds.new<PanelMsg>()
+            desktop_update(mut rt, move msg, mut cmds, 1_000u64)
+        }
+        assert rt.core.panel.visible
+    }
+}
