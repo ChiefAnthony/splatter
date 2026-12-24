@@ -120,12 +120,25 @@ int32_t splatter_mac_system_hotkey_on(int32_t key_code, int32_t mods) {
     return on;
 }
 
-/// Opens the keyboard shortcuts in System Settings, on Spotlight's own page when asked.
-int32_t splatter_mac_open_shortcut_settings(int32_t spotlight) {
+static void open_spotlight_page(NSRunningApplication *old, int tries) {
+    if (old && !old.terminated && tries > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            open_spotlight_page(old, tries - 1);
+        });
+        return;
+    }
+    NSString *link = @"x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Spotlight";
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:link]];
+}
+
+/// Opens Spotlight's own shortcuts in System Settings.
+/// System Settings ignores the link while another shortcuts page is up, so it starts afresh.
+void splatter_mac_open_spotlight_settings(void) {
     @autoreleasepool {
-        NSString *page = spotlight ? @"Spotlight" : @"Shortcuts";
-        NSString *link = [@"x-apple.systempreferences:com.apple.Keyboard-Settings.extension?" stringByAppendingString:page];
-        return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:link]] ? 0 : -1;
+        NSRunningApplication *old =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.systempreferences"].firstObject;
+        [old terminate];
+        open_spotlight_page(old, 40);
     }
 }
 

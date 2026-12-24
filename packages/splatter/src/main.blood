@@ -489,7 +489,7 @@ pub fn step_setup_msg(mut rt: SplatterRuntime, msg: SetupMsg, now_ts: u64) needs
         rt.needs_hotkey_sync = true
     }
     if fx.clipboard { rt.core.cfg.plugin_clipboard = rt.setup.on[1u64] }
-    if fx.settings { let _ = open_shortcut_settings(is_spotlight(rt.setup.hotkey)) }
+    if fx.settings { open_spotlight_settings() }
     if fx.login && !login_set(rt.setup.on[0u64]) { refuse_login(mut rt.setup) }
     for cue in rt.setup.sounds { sound_play(cue) }
     rt.setup.sounds = []

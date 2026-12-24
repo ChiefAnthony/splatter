@@ -36,7 +36,7 @@ extern service SplatterMacSys {
     fn sound_close() -> i32 = "splatter_mac_sound_close"
     fn login_enabled() -> i32 = "splatter_mac_login_enabled"
     fn system_hotkey_on(key_code: i32, mods: i32) -> i32 = "splatter_mac_system_hotkey_on"
-    fn open_shortcut_settings(spotlight: i32) -> i32 = "splatter_mac_open_shortcut_settings"
+    fn open_spotlight_settings() = "splatter_mac_open_spotlight_settings"
     fn login_set(on: i32) -> i32 = "splatter_mac_login_set"
     fn agent_available(cmd: [u8]) -> i32 = "splatter_mac_agent_available"
     fn agent_start(cmd: [u8], model: [u8], cwd: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start"
@@ -80,9 +80,7 @@ pub fn system_hotkey_on(hk: HotkeySpec) -> bool needs { SplatterMacSys } {
     SplatterMacSys.system_hotkey_on(hk.key_code.to_i32(), mods) == 1i32
 }
 
-pub fn open_shortcut_settings(spotlight: bool) -> bool needs { SplatterMacSys } {
-    SplatterMacSys.open_shortcut_settings(if spotlight { 1i32 } else { 0i32 }) == 0i32
-}
+pub fn open_spotlight_settings() needs { SplatterMacSys } { SplatterMacSys.open_spotlight_settings() }
 
 pub fn login_enabled() -> bool needs { SplatterMacSys } {
     SplatterMacSys.login_enabled() == 1i32

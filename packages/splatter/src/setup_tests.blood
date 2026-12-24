@@ -85,13 +85,14 @@ test "a shortcut macOS holds can be freed from setup" {
     assert !s.warn && !s.jam && s.hotkey == spotlight
 }
 
-test "a shortcut that frees itself clears the warning quietly" {
+test "other shortcuts macOS uses get a note and no button" {
     let s = opened()
     advance(mut s, 1u64)
     assert !set_taken(mut s, true)
-    assert s.jam
+    assert s.warn && !s.jam
+    assert !update_setup(mut s, .Free, 0.0).settings
     assert !set_taken(mut s, false)
-    assert !s.warn && !s.jam
+    assert !s.warn
 }
 
 test "a bare letter is refused and the shortcut stays" {

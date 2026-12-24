@@ -106,8 +106,10 @@ pub struct SetupState {
     pub warn: bool = false
     /// Whether macOS itself has the picked shortcut switched on.
     pub taken: bool = false
+    /// The note is about a refused shortcut, so it stays until the next key.
+    priv refused: bool = false
     pub checked: u64 = 0u64
-    /// The warning is about a macOS shortcut that System Settings can switch off.
+    /// Spotlight has the picked shortcut, and System Settings can take it away.
     pub jam: bool = false
     priv sent: bool = false
     pub now: u64 = 0u64
@@ -244,32 +246,26 @@ priv fn SetupState.enter(mut s: SetupState, step: SetupStep) {
 
 /// What the picked shortcut runs into, if anything.
 priv fn SetupState.praise(mut s: SetupState) {
-    s.jam = s.taken
+    let spec = format_hotkey_spec(s.hotkey)
+    s.refused = false
     s.warn = s.taken
-    s.note = if !s.taken {
-        "Good pick. Press other keys to change it."
-    } else if is_spotlight(s.hotkey) {
+    s.jam = s.taken && spec == "cmd+space"
+    s.note = if s.jam {
         if s.sent { "Untick Show Spotlight search and it's yours." } else { "Spotlight already uses this one." }
-    } else if s.sent {
-        // Only Spotlight's page can be opened directly; the rest start from the full list.
-        if switches_keyboards(s.hotkey) { "Pick Input Sources, then untick it." } else { "Find it in the list and untick it." }
-    } else {
+    } else if s.taken && spec == "ctrl+space" {
+        "macOS uses this one to switch keyboards."
+    } else if s.taken {
         "macOS already uses this one."
+    } else {
+        "Good pick. Press other keys to change it."
     }
 }
-
-/// macOS steps through keyboard languages with these.
-priv fn switches_keyboards(hk: HotkeySpec) -> bool {
-    hk.key_code == HotkeySpec {}.key_code && hk.control && !hk.command && !hk.shift
-}
-
-pub fn is_spotlight(hk: HotkeySpec) -> bool { format_hotkey_spec(hk) == "cmd+space" }
 
 /// Takes the latest answer from macOS. True once a shortcut the user went to free is theirs.
 pub fn set_taken(mut s: SetupState, taken: bool) -> bool {
     if taken == s.taken { return false }
     s.taken = taken
-    let busy = mod_count(s.held) > 0u64 || (s.warn && !s.jam)
+    let busy = mod_count(s.held) > 0u64 || s.refused
     if !(s.step is .Bind) || busy { return false }
     let freed = s.jam && s.sent && !taken
     s.praise()
@@ -285,6 +281,7 @@ priv fn SetupState.nope(mut s: SetupState, note: str) {
     s.sound("nope", 0.8)
     s.nope_at = s.now
     s.jam = false
+    s.refused = true
     s.held = ui.Mods {}
     s.warn = true
     if !note.is_empty() { s.note = note.clone() }
@@ -713,7 +710,7 @@ priv fn draw_jam(s: SetupState, mut v: ui.View<PanelMsg>) {
             stamped(mut v, "open", "Open setting", 132.0, 34.0, .Some(s.art.tag))
         }
         v.on_click(.Setup(.Free))
-        v.describe(0u8, "Open this shortcut in System Settings")
+        v.describe(0u8, "Open Spotlight's shortcut in System Settings")
         hoverable(mut v, 4u64)
     }
 }
