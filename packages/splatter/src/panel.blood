@@ -167,9 +167,15 @@ priv fn pick_ai_action(mut state: PanelState, ix: u64) -> Option<Action> {
     .Some(pick.action)
 }
 
+/// Leaves ask mode for the picker, keeping the typed question as the search query.
+priv fn leave_ask(mut state: PanelState) {
+    let text = state.field.value.clone()
+    show_query(mut state, move text)
+}
+
 /// Goes back to the launcher. A request that is still running carries on in the background.
 priv fn leave_ai(mut state: PanelState) {
-    if prompt_in_field(state) { show_query(mut state, "") }
+    if prompt_in_field(state) { leave_ask(mut state) }
     if !(state.ai.status is .Running) {
         state.ai = AiState {}
         return
@@ -186,7 +192,7 @@ pub fn reopen_ai(mut state: PanelState) {
     state.ai.active = true
     state.ai.selected_action = 0
     let q = state.query.trim()
-    if state.ai.mode is .Ask && (q.is_empty() || q == "?") {
+    if state.ai.mode is .Ask && (q.is_empty() || q == "?" || q == state.ai.prompt) {
         let question = "? ${state.ai.prompt}"
         show_query(mut state, move question)
     }
@@ -393,7 +399,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
                 return .None
             }
             if is_asking(state) {
-                show_query(mut state, "")
+                leave_ask(mut state)
                 return .None
             }
             if detect_ai_intent(state.query) is .Some(intent) {
@@ -412,8 +418,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         }
         .CancelAi => if state.ai.status is .Running { .Some(.CancelAi) } else { .None }
         .LeaveAsk => {
-            let text = state.field.value.clone()
-            show_query(mut state, move text)
+            leave_ask(mut state)
             .None
         }
         .PickModel => {
@@ -442,7 +447,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         }
         .Dismiss => {
             if is_asking(state) {
-                show_query(mut state, "")
+                leave_ask(mut state)
             } else {
                 state.visible = false
                 state.window_focused = false
@@ -511,7 +516,7 @@ pub fn action_verb(item: CommandItem) -> str {
         .CopyText { .. } => "copy"
         .OpenUrl { .. } => "search"
         .LaunchApp { .. } => "open"
-        .RunAi { mode, .. } => if mode == "create_plugin" { "create" } else if mode == "modify_self" { "modify" } else { "ask" }
+        .RunAi { mode, .. } => if mode == "create_plugin" { "create" } else { "ask" }
         _ => "run"
     }
 }
@@ -575,7 +580,6 @@ priv fn ai_body_lines(ai: AiState) -> Vec<str> {
             }
             let msg = match ai.mode {
                 .CreatePlugin => "writing plugin files in ~/.config/splatter/plugins..."
-                .ModifySelf => "updating splatter via opencode..."
                 .Ask => "thinking with opencode..."
             }
             [msg]
@@ -655,7 +659,6 @@ priv fn search_ai_hint_label(query: str) -> str {
     match detect_ai_intent(query) {
         .Some(intent) => match intent.mode {
             .CreatePlugin => "create"
-            .ModifySelf => "modify"
             .Ask => "ask ai"
         }
         .None => "ask ai"
@@ -959,7 +962,6 @@ priv fn ai_section_label(ai: AiState) -> str {
         .Error => "OPENCODE · ERROR"
         .Done => match ai.mode {
             .CreatePlugin => "OPENCODE · PLUGIN READY"
-            .ModifySelf => "OPENCODE · UPDATED"
             .Ask => "OPENCODE"
         }
         .Idle => "OPENCODE"

@@ -86,8 +86,8 @@ test "ai settings queries stay on the built-in command instead of triggering ask
     assert detect_ai_intent("ai what is blood") is .Some(i) && i.prompt == "what is blood"
 }
 
-test "ask mode routes plugin creation and self-modification intents" {
+test "ask mode routes plugin creation intents" {
     assert detect_ai_intent("? create a plugin for timers") is .Some(i) && i.mode == .CreatePlugin && i.prompt == "for timers"
-    assert detect_ai_intent("? modify splatter add a footer badge") is .Some(i) && i.mode == .ModifySelf && i.prompt == "add a footer badge"
+    assert detect_ai_intent("? make a plugin for uuids") is .Some(i) && i.mode == .CreatePlugin && i.prompt == "for uuids"
     assert detect_ai_intent("? why is blood fast") is .Some(i) && i.mode == .Ask && i.prompt == "why is blood fast"
 }

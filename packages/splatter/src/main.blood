@@ -8,7 +8,6 @@ pub enum WinId {
 
 pub struct SplatterRuntime {
     pub home: str = ""
-    pub env_repo_dir: str = ""
     pub core: CoreApp
     pub plugins: PluginClient
     pub plugin_dirs: Vec<str>
@@ -111,22 +110,12 @@ priv fn start_ai_request(mut rt: SplatterRuntime, mode_name: str, prompt: str, n
         error: ""
         selected_action: 0u64
     }
-    let env_opt: Option<str> = if rt.env_repo_dir.is_empty() { .None } else { .Some(rt.env_repo_dir.clone()) }
     let (cwd, full_prompt) = match mode {
         .Ask => ("", build_ask_prompt(trimmed))
         .CreatePlugin => {
             let pdir = user_plugins_dir(rt.home, rt.core.cfg)
             let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
             (pdir.clone(), build_create_plugin_prompt(pdir, trimmed))
-        }
-        .ModifySelf => {
-            let rdir = resolve_repo_dir(rt.core.cfg, env_opt)
-            if rdir.is_empty() {
-                rt.core.panel.ai.status = .Error
-                rt.core.panel.ai.error = "Set repo_dir in config.toml or SPLATTER_REPO_DIR to modify Splatter."
-                return
-            }
-            (rdir.clone(), build_modify_self_prompt(rdir, trimmed))
         }
     }
     let fd = agent_start(AgentLaunch {
@@ -754,7 +743,6 @@ pub fn draw_window(id: WinId, state: SplatterRuntime, mut v: ui.View<PanelMsg>) 
 pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
-    rt.env_repo_dir = std.sys.Env.var("SPLATTER_REPO_DIR") ?? ""
     rt.ctl_fd = ctl_open(default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK")))
     defer ctl_close()
     let watcher = open_app_watcher(rt.core.app_roots.view_of())

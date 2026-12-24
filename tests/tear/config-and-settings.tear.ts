@@ -18,7 +18,7 @@ interface LauncherState {
   config: {
     liquid_glass: boolean; compact_mode: boolean; corner_radius: number; glass_opacity: number;
     max_results: number; hotkey: string; plugins_dir: string; agent_cmd: string; agent_model: string;
-    repo_dir: string; favorites_count: number; hidden_count: number;
+    favorites_count: number; hidden_count: number;
   };
 }
 

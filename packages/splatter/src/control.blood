@@ -57,7 +57,6 @@ pub struct ControlConfigSnapshot {
     pub plugins_dir: str
     pub agent_cmd: str
     pub agent_model: str
-    pub repo_dir: str
     pub favorites_count: u64
     pub hidden_count: u64
 }
@@ -208,7 +207,6 @@ pub fn snapshot_runtime_state(rt: SplatterRuntime) -> ControlStateSnapshot {
             plugins_dir: rt.core.cfg.plugins_dir.clone()
             agent_cmd: rt.core.cfg.agent_cmd.clone()
             agent_model: rt.core.cfg.agent_model.clone()
-            repo_dir: rt.core.cfg.repo_dir.clone()
             favorites_count: rt.core.cfg.favorites.len()
             hidden_count: rt.core.cfg.hidden_apps.len()
         }
@@ -272,8 +270,6 @@ priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: 
         rt.core.cfg.agent_cmd = value.trim()
     } else if k == "agent_model" {
         rt.core.cfg.agent_model = value.trim()
-    } else if k == "repo_dir" {
-        rt.core.cfg.repo_dir = value.trim()
     } else {
         return .Some("unknown config key: $key")
     }
@@ -387,7 +383,7 @@ pub fn execute_control_json(
                 .Immediate(encode_control_response(true, "", "", rt))
             }
         }
-        "ask" | "create_plugin" | "create-plugin" | "modify" | "modify_self" => {
+        "ask" | "create_plugin" | "create-plugin" => {
             let prompt = req.prompt.trim()
             if prompt.is_empty() {
                 return .Immediate(encode_control_response(false, "prompt is required", "", rt))
@@ -396,8 +392,6 @@ pub fn execute_control_json(
                 req.mode
             } else if req.cmd == "create_plugin" || req.cmd == "create-plugin" {
                 "create_plugin"
-            } else if req.cmd == "modify" || req.cmd == "modify_self" {
-                "modify_self"
             } else {
                 "ask"
             }
@@ -514,7 +508,7 @@ pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
         let target = if args.len >= 3u64 { args[2] } else { "launcher" }
         return .Ok("{\"cmd\":\"screenshot\",\"path\":${json_quote(path)},\"target\":${json_quote(target)}}")
     }
-    if cmd == "ask" || cmd == "create-plugin" || cmd == "create_plugin" || cmd == "modify" || cmd == "modify_self" {
+    if cmd == "ask" || cmd == "create-plugin" || cmd == "create_plugin" {
         let prompt = join_args(args, 1u64)
         if prompt.trim().is_empty() { return .Err("usage: --ctl $cmd <prompt>") }
         return .Ok("{\"cmd\":${json_quote(cmd)},\"prompt\":${json_quote(prompt)}}")

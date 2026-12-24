@@ -1,6 +1,6 @@
 namespace splatter
 
-test "detect_ai_intent recognizes ask, plugin, and self-modify prefixes" {
+test "detect_ai_intent recognizes ask and plugin creation prefixes" {
     assert detect_ai_intent("").is_none()
     assert detect_ai_intent("?").is_none()
     assert detect_ai_intent("safari").is_none()
@@ -11,11 +11,9 @@ test "detect_ai_intent recognizes ask, plugin, and self-modify prefixes" {
     assert detect_ai_intent("AI summarize git rebase") == .Some(AiIntent { mode: .Ask, prompt: "summarize git rebase" })
 
     assert detect_ai_intent("create plugin uuid v7 generator") == .Some(AiIntent { mode: .CreatePlugin, prompt: "uuid v7 generator" })
+    assert detect_ai_intent("create a plugin for timers") == .Some(AiIntent { mode: .CreatePlugin, prompt: "for timers" })
     assert detect_ai_intent("new plugin jwt decoder") == .Some(AiIntent { mode: .CreatePlugin, prompt: "jwt decoder" })
     assert detect_ai_intent("plugin base64 encoder") == .Some(AiIntent { mode: .CreatePlugin, prompt: "base64 encoder" })
-
-    assert detect_ai_intent("modify splatter add json formatter") == .Some(AiIntent { mode: .ModifySelf, prompt: "add json formatter" })
-    assert detect_ai_intent("edit splatter show cpu count") == .Some(AiIntent { mode: .ModifySelf, prompt: "show cpu count" })
 }
 
 test "prompt builders include required paths and contracts" {
@@ -27,12 +25,6 @@ test "prompt builders include required paths and contracts" {
     assert plugin.contains("plugin.toml")
     assert plugin.contains("splatter_query")
     assert plugin.contains("timestamp converter")
-
-    let modify = build_modify_self_prompt("/tmp/splatter", "add vim navigation")
-    assert modify.contains("/tmp/splatter")
-    assert modify.contains("AGENTS.md")
-    assert modify.contains("splatter-dev")
-    assert modify.contains("add vim navigation")
 }
 
 test "wrap_ai_lines wraps long text cleanly and caps height" {
@@ -149,7 +141,7 @@ test "ask mode lists only the question" {
     assert app.panel.results[0u64].item.title == "Ask AI: why"
 }
 
-test "Tab in ask mode returns to the search menu without sending" {
+test "Tab in ask mode returns to the search menu and keeps the typed question" {
     let panel = new_panel_state(SplatterConfig {})
     assert update_panel(mut panel, .QuickAskAi).is_none()
     assert is_asking(panel)
@@ -157,25 +149,25 @@ test "Tab in ask mode returns to the search menu without sending" {
     assert panel.query == "? whats the capital of france?"
     assert update_panel(mut panel, .QuickAskAi).is_none()
     assert !is_asking(panel)
-    assert panel.query == ""
-    assert panel.field.value == ""
+    assert panel.query == "whats the capital of france?"
+    assert panel.field.value == "whats the capital of france?"
     assert panel.visible
 }
 
-test "Escape in ask mode goes back to search before hiding" {
+test "Escape in ask mode goes back to search with the typed question before hiding" {
     let panel = new_panel_state(SplatterConfig {})
     assert update_panel(mut panel, .QuickAskAi).is_none()
     let _ = update_panel(mut panel, .QueryChanged(typed("whats the capital of france?")))
     assert update_panel(mut panel, .Dismiss).is_none()
     assert panel.visible
     assert !is_asking(panel)
-    assert panel.query == ""
-    assert panel.field.value == ""
+    assert panel.query == "whats the capital of france?"
+    assert panel.field.value == "whats the capital of france?"
     assert update_panel(mut panel, .Dismiss).is_none()
     assert !panel.visible
 }
 
-test "Escape from a finished answer clears the question and returns to search" {
+test "Escape from a finished answer returns the question to the search picker" {
     let panel = new_panel_state(SplatterConfig {})
     let _ = update_panel(mut panel, .SetQuery("? whats the capital of france?"))
     panel.ai = AiState {
@@ -192,6 +184,6 @@ test "Escape from a finished answer clears the question and returns to search" {
     assert !panel.ai.active
     assert panel.ai.status is .Idle
     assert !is_asking(panel)
-    assert panel.query == ""
-    assert panel.field.value == ""
+    assert panel.query == "whats the capital of france?"
+    assert panel.field.value == "whats the capital of france?"
 }

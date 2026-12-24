@@ -4,7 +4,6 @@ namespace splatter
 pub enum AiMode {
     Ask
     CreatePlugin
-    ModifySelf
 }
 
 @derive(Copy, Eq, Show)
@@ -42,7 +41,6 @@ pub fn ai_mode_name(mode: AiMode) -> str {
     match mode {
         .Ask => "ask"
         .CreatePlugin => "create_plugin"
-        .ModifySelf => "modify_self"
     }
 }
 
@@ -50,8 +48,6 @@ pub fn parse_ai_mode(name: str) -> AiMode {
     let lower = std.text.ascii_lower_str(name.trim())
     if lower == "create_plugin" || lower == "plugin" {
         .CreatePlugin
-    } else if lower == "modify_self" || lower == "modify" {
-        .ModifySelf
     } else {
         .Ask
     }
@@ -89,12 +85,6 @@ priv fn detect_special_intent(raw: str, lower: str) -> Option<AiIntent> {
     if strip_prefix_ci(raw, lower, "plugin ") is .Some(body) {
         return .Some(AiIntent { mode: .CreatePlugin, prompt: body })
     }
-    if strip_prefix_ci(raw, lower, "modify splatter ") is .Some(body) {
-        return .Some(AiIntent { mode: .ModifySelf, prompt: body })
-    }
-    if strip_prefix_ci(raw, lower, "edit splatter ") is .Some(body) {
-        return .Some(AiIntent { mode: .ModifySelf, prompt: body })
-    }
     .None
 }
 
@@ -131,13 +121,12 @@ pub fn ai_command_item(intent: AiIntent) -> CommandItem {
     let (id, title, icon) = match intent.mode {
         .Ask => ("builtin:ai:ask", "Ask AI: ${intent.prompt}", "sparkles")
         .CreatePlugin => ("builtin:ai:create_plugin", "Create plugin: ${intent.prompt}", "puzzlepiece.extension")
-        .ModifySelf => ("builtin:ai:modify_self", "Modify Splatter: ${intent.prompt}", "hammer")
     }
     CommandItem {
         id
         title
         subtitle: "opencode"
-        keywords: "ai ask opencode plugin modify"
+        keywords: "ai ask opencode plugin"
         icon_path: icon
         source: .Builtin
         action: .RunAi { mode, prompt: intent.prompt.clone() }
@@ -154,31 +143,12 @@ pub fn user_plugins_dir(home: str, cfg: SplatterConfig) -> str {
     "plugins"
 }
 
-pub fn resolve_repo_dir(cfg: SplatterConfig, env_repo: Option<str>) -> str needs { std.sys.Fs } {
-    if !cfg.repo_dir.is_empty() && (std.sys.Fs.exists(cfg.repo_dir) ?? false) {
-        return cfg.repo_dir.clone()
-    }
-    if env_repo is .Some(dir) {
-        if !dir.is_empty() && (std.sys.Fs.exists(dir) ?? false) {
-            return dir.clone()
-        }
-    }
-    if (std.sys.Fs.exists("workspace.blood") ?? false) && (std.sys.Fs.exists("packages/splatter/package.blood") ?? false) {
-        return "."
-    }
-    ""
-}
-
 pub fn build_ask_prompt(question: str) -> str {
     "Answer the following question concisely in plain text suitable for a compact launcher panel. Do not use markdown code fences or bullet clutter. Keep the answer direct and under 8 short lines unless more detail is strictly needed.\n\nQuestion: $question"
 }
 
 pub fn build_create_plugin_prompt(plugins_dir: str, request: str) -> str {
     "Create a Splatter plugin in a new subdirectory under $plugins_dir/<plugin-id>/ containing plugin.toml and index.ts.\n\nSplatter plugin contract:\n1. plugin.toml fields: id (lowercase a-z, 0-9, -, _), name, description, entry = \"index.ts\", keyword (optional trigger word), commands (optional space-separated trigger words), timeout_ms = 80, and optional [caps] table with booleans: clipboard_read, clipboard_write, storage, open_url.\n2. index.ts runs in Splatter's sandboxed Psychoscript TypeScript engine with NO imports, NO Node/Bun APIs, and NO network fetch. Standard JS/TS syntax, JSON, Math, RegExp, encodeURIComponent, Date are available.\n3. Injected globals: splatter_query (string), splatter_mode (\"query\" or \"action\"), splatter_action_id (string), splatter_payload (string), and host functions splatter_read_clipboard(), splatter_storage_get(key), splatter_storage_set(key, value) when granted in [caps].\n4. The final expression of index.ts is its return value. When splatter_mode === \"query\", return an array of objects: { id: \"<plugin-id>:<item>\", title: string, subtitle?: string, keywords?: string, action: { kind: \"copy\", text } | { kind: \"open_url\", url } | { kind: \"run\", actionId, payload } }. When splatter_mode === \"action\", return a single action object.\n5. Only request capabilities in [caps] that the plugin actually uses.\n\nAfter writing plugin.toml and index.ts, verify the files exist and reply in 2-4 plain-text lines with the plugin id, trigger keyword/commands, and directory path.\n\nPlugin request: $request"
-}
-
-pub fn build_modify_self_prompt(repo_dir: str, request: str) -> str {
-    "You are modifying the Splatter macOS launcher repository at $repo_dir.\nRead AGENTS.md and .agents/skills/splatter-dev/SKILL.md first, follow the Blood 0.0.21 conventions, preserve the existing Blood-lang visual design unless explicitly asked to change it, make the requested change, and run blood check and blood test to verify.\nReply in 2-4 concise plain-text lines summarizing the changes and verification status.\n\nChange request: $request"
 }
 
 pub fn clean_agent_output(raw: str) -> str {
@@ -211,10 +181,6 @@ pub fn ai_action_items(ai: AiState) -> Vec<MenuItem> {
                     MenuItem { label: "back to search", hint: "esc", action: .Noop }
                     MenuItem { label: "copy summary", hint: "↵", action: .CopyText { text } }
                     MenuItem { label: "reload plugins", hint: "", action: .ReloadIndex }
-                ]
-                .ModifySelf => [
-                    MenuItem { label: "copy summary", hint: "↵", action: .CopyText { text } }
-                    MenuItem { label: "back to search", hint: "esc", action: .Noop }
                 ]
                 .Ask => [
                     MenuItem { label: "copy answer", hint: "↵", action: .CopyText { text } }

@@ -41,7 +41,7 @@ Supported CLI commands via `./scripts/splatter-ctl`:
 - `pin [item_id]`, `hide-item [item_id]`, `reset-hidden`: manage favorites and hidden items.
 - `reload`: rescan applications and reload all plugins.
 - `settings [open|close]` and `menu`: open or close settings or toggle the actions menu.
-- `set-config <key> <value>`: update `liquid_glass`, `compact_mode`, `corner_radius`, `glass_opacity`, `max_results`, `hotkey`, `plugins_dir`, `agent_cmd`, `agent_model`, or `repo_dir` and persist `config.toml`.
+- `set-config <key> <value>`: update `liquid_glass`, `compact_mode`, `corner_radius`, `glass_opacity`, `max_results`, `hotkey`, `plugins_dir`, `agent_cmd`, or `agent_model` and persist `config.toml`.
 - `screenshot <path> [launcher|settings]`: save a PNG of the live launcher or settings window.
 - `ask <prompt>`, `create-plugin <desc>`, `modify <request>`, `cancel-ai`, `clear-ai`: drive inline OpenCode workflows.
 - `raw <json>`: send a raw JSON object directly.

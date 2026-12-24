@@ -158,7 +158,6 @@ pub fn parse_config_toml(text: str) -> SplatterConfig {
     cfg.plugins_dir = doc.get_str("plugins_dir") ?? ""
     cfg.agent_cmd = doc.get_str("agent_cmd") ?? ""
     cfg.agent_model = doc.get_str("agent_model") ?? ""
-    cfg.repo_dir = doc.get_str("repo_dir") ?? ""
     cfg.favorites = config_str_list(doc, "favorites")
     cfg.hidden_apps = config_str_list(doc, "hidden_apps")
     cfg
@@ -183,7 +182,6 @@ pub fn encode_config_toml(cfg: SplatterConfig) -> str {
     out.push("plugins_dir = ${quote_toml_str(cfg.plugins_dir)}\n")
     out.push("agent_cmd = ${quote_toml_str(cfg.agent_cmd)}\n")
     out.push("agent_model = ${quote_toml_str(cfg.agent_model)}\n")
-    out.push("repo_dir = ${quote_toml_str(cfg.repo_dir)}\n")
     out.push("favorites = ${encode_toml_str_array(cfg.favorites.view_of())}\n")
     out.push("hidden_apps = ${encode_toml_str_array(cfg.hidden_apps.view_of())}\n")
     out

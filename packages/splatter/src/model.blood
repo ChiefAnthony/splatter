@@ -45,7 +45,6 @@ pub struct SplatterConfig {
     pub plugins_dir: str = ""
     pub agent_cmd: str = ""
     pub agent_model: str = ""
-    pub repo_dir: str = ""
     pub favorites: Vec<str> = []
     pub hidden_apps: Vec<str> = []
 }
