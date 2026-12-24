@@ -263,4 +263,13 @@ test "PanelMsg is Clone and Storable for ui.app and draw_panel builds a view" {
     v.begin()
     draw_panel(s, mut v)
     assert v.node_count() > 0u64
+    let expected_id = query_field_id()
+    assert expected_id != ui.key("query_field")
+    let matched = false
+    for f in v.fields {
+        if f.id == expected_id {
+            matched = true
+        }
+    }
+    assert matched
 }

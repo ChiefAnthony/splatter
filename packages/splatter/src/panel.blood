@@ -139,6 +139,10 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
     }
 }
 
+pub fn query_field_id() -> ui.Id {
+    ui.key("panel_root").child("search_row").child("query_field")
+}
+
 pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
     let liquid = state.liquid_glass
     let radius = state.corner_radius

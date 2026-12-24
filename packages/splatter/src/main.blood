@@ -264,7 +264,7 @@ pub fn desktop_update(
     let is_summon = msg is .SummonPanel
     step_runtime_msg(mut state, move msg, ts)
     if state.core.panel.visible && (!was_visible || focus_gained || is_summon) {
-        cmds.focus(ui.key("query_field"))
+        cmds.focus(query_field_id())
     }
     if state.core.should_quit {
         cmds.quit()
