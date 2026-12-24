@@ -14,7 +14,14 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-blood build splatter.main -o "$MACOS_DIR/splatter"
+(
+  log=$(mktemp) || exit 1
+  trap 'rm -f "$log"' EXIT
+  rc=0
+  blood build splatter.main -o "$MACOS_DIR/splatter" >"$log" 2>&1 || rc=$?
+  tail -c 65536 "$log"
+  exit "$rc"
+)
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,6 +46,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
 </dict>
 </plist>
 PLIST
@@ -47,3 +56,5 @@ rm -rf "$RESOURCES_DIR/plugins"
 cp -R plugins "$RESOURCES_DIR/plugins"
 
 codesign --force --deep --sign - "$APP_DIR"
+
+"$MACOS_DIR/splatter" --smoke
