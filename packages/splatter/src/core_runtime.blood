@@ -321,7 +321,9 @@ pub fn execute_core_action(
             hide_core_panel(mut app.panel)
         }
         .OpenUrl { url } => {
-            let _ = (try ui.desktop.open_url(url)).is_ok()
+            if !open_url_in_chrome(url) {
+                let _ = (try ui.desktop.open_url(url)).is_ok()
+            }
             hide_core_panel(mut app.panel)
         }
         .RunPluginAction { plugin_id, action_id, payload } => {

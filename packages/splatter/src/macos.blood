@@ -9,6 +9,7 @@ extern service SplatterMacSys {
     fn running_apps(mut out_buf: [u8]) -> i64 = "splatter_mac_running_apps"
     fn read_app_bundle(path: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_read_app_bundle"
     fn launch_app(path: [u8]) -> i32 = "splatter_mac_launch_app"
+    fn open_url_chrome(url: [u8]) -> i32 = "splatter_mac_open_url_chrome"
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
     fn read_clipboard(mut out_buf: [u8]) -> i64 = "splatter_mac_read_clipboard"
     fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
@@ -163,6 +164,13 @@ pub fn launch_app(bundle_path: str) -> bool needs { SplatterMacSys } {
         return false
     }
     SplatterMacSys.launch_app(bundle_path) == 0i32
+}
+
+pub fn open_url_in_chrome(url: str) -> bool needs { SplatterMacSys } {
+    if url.is_empty() {
+        return false
+    }
+    SplatterMacSys.open_url_chrome(url) == 0i32
 }
 
 pub fn clipboard_write(text: str) -> bool needs { SplatterMacSys } {

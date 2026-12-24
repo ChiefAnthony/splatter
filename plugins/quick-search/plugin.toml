@@ -1,9 +1,9 @@
 id = "quick-search"
 name = "Quick Search"
-description = "Web & docs shortcuts (gh, bl, mdn, ddg)"
+description = "Web & docs shortcuts (g, gh, bl, mdn)"
 entry = "index.ts"
 keyword = ""
-commands = "gh bl mdn ddg"
+commands = "g google chrome gh bl mdn"
 timeout_ms = 60
 
 [caps]

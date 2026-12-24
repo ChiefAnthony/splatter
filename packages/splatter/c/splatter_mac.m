@@ -241,6 +241,39 @@ int32_t splatter_mac_launch_app(const uint8_t *path_ptr, size_t path_len) {
     }
 }
 
+int32_t splatter_mac_open_url_chrome(const uint8_t *url_ptr, size_t url_len) {
+    @autoreleasepool {
+        if (!url_ptr || url_len == 0 || memchr(url_ptr, 0, url_len) != NULL) {
+            return -1;
+        }
+        NSString *url_str = [[NSString alloc] initWithBytes:url_ptr length:url_len encoding:NSUTF8StringEncoding];
+        if (!url_str || url_str.length == 0) {
+            return -1;
+        }
+        NSURL *target_url = [NSURL URLWithString:url_str];
+        if (!target_url) {
+            return -2;
+        }
+        NSString *chrome_path = @"/Applications/Google Chrome.app";
+        if (![[NSFileManager defaultManager] fileExistsAtPath:chrome_path]) {
+            return -3;
+        }
+        NSURL *chrome_url = [NSURL fileURLWithPath:chrome_path isDirectory:YES];
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        if (!cfg) {
+            return -4;
+        }
+        [[NSWorkspace sharedWorkspace] openURLs:@[target_url]
+                           withApplicationAtURL:chrome_url
+                                  configuration:cfg
+                              completionHandler:^(NSRunningApplication *app, NSError *error) {
+            (void)app;
+            (void)error;
+        }];
+        return 0;
+    }
+}
+
 int32_t splatter_mac_copy_text(const uint8_t *ptr, size_t len) {
     @autoreleasepool {
         if (!ptr) {
