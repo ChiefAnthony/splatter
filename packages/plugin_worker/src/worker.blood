@@ -6,12 +6,10 @@ priv struct Worker {
 }
 
 priv fn Worker.handle(mut w: Worker, req: PluginRequest) -> PluginResponse needs { std.sys.Fs, std.sys.Clock } {
-    if w.session != req.session {
-        let _ = w.registry.reload_if_changed()
-        w.session = req.session
-    }
     w.registry.set_storage_dir(req.storage_dir)
     w.registry.load_routes(req.routes.view_of())
+    let _ = w.registry.reload_if_changed(req.routes.clone(), req.session)
+    w.session = req.session
     let reply: PluginReply = match req.job {
         .Search { query } => {
             let items = w.registry.query_all(query, req.clipboard, req.routes)

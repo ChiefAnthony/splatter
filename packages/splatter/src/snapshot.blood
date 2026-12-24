@@ -37,6 +37,24 @@ priv fn snap(mut rt: SplatterRuntime, id: WinId, path: str) -> bool needs { std.
     ok
 }
 
+/// A fixed list, so the picker looks the same whatever OpenCode is signed in to.
+priv fn sample_models() -> ModelCatalog {
+    let rows: [(str, str, str); 7] = [
+        ("opencode-go", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+        ("claude-agent", "sonnet", "Claude Sonnet 5.6"),
+        ("openai", "gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("google", "gemini-4-neon", "Gemini 4 Neon"),
+        ("opencode-go", "kimi-k3.2-flash", "Kimi K3.2 Flash"),
+        ("opencode-go", "glm-5.4", "GLM-5.4"),
+        ("opencode", "big-pickle", "Big Pickle"),
+    ]
+    let models: Vec<ModelInfo> = []
+    for (provider, id, name) in rows {
+        models.push(ModelInfo { id: "$provider/$id", name: name.clone(), provider: provider.clone(), efforts: ["low", "high", "max"], effort: "high" })
+    }
+    ModelCatalog { models: move models, default_id: "" }
+}
+
 pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
     let now_ts = unix_epoch_secs()
     let rt = build_runtime(home, now_ts)
@@ -56,6 +74,30 @@ pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Cl
     ok = snap(mut rt, .Launcher, "$dir/calculator.png") && ok
     step_runtime_msg(mut rt, .SetQuery("zzqqxx"), now_ts)
     ok = snap(mut rt, .Launcher, "$dir/empty.png") && ok
+    rt.core.panel.catalog = sample_models()
+    rt.core.panel.agent_model = "opencode-go/deepseek-v4.1-flash#high"
+    step_runtime_msg(mut rt, .SetQuery("? "), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/ask.png") && ok
+    step_runtime_msg(mut rt, .SetQuery("? why is the sky blue"), now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/ask-question.png") && ok
+    let _ = update_panel(mut rt.core.panel, .PickModel)
+    ok = snap(mut rt, .Launcher, "$dir/models.png") && ok
+    let _ = update_panel(mut rt.core.panel, .Dismiss)
+    rt.core.panel.ai = AiState { active: true, status: .Running, prompt: "why is the sky blue" }
+    ok = snap(mut rt, .Launcher, "$dir/ask-working.png") && ok
+    step_runtime_msg(mut rt, .Dismiss, now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/ask-background.png") && ok
+    rt.core.panel.ai.status = .Done
+    ok = snap(mut rt, .Launcher, "$dir/ask-ready.png") && ok
+    step_runtime_msg(mut rt, .SetQuery("? why is the sky blue"), now_ts)
+    rt.core.panel.ai = AiState {
+        active: true
+        status: .Done
+        prompt: "why is the sky blue"
+        answer: "Air scatters short blue wavelengths of sunlight far more than long red ones, so blue light reaches your eyes from every direction."
+    }
+    ok = snap(mut rt, .Launcher, "$dir/ask-answer.png") && ok
+    rt.core.panel.ai = AiState {}
     rt.core.cfg.compact_mode = true
     rt.core.cfg.favorites = []
     sync_panel_theme(mut rt.core)

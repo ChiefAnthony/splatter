@@ -177,7 +177,8 @@ pub fn clean_agent_output(raw: str) -> str {
 pub fn ai_action_items(ai: AiState) -> Vec<MenuItem> {
     match ai.status {
         .Running => [
-            MenuItem { label: "cancel request", hint: "esc", action: .Noop }
+            MenuItem { label: "back to search", hint: "esc", action: .Noop }
+            MenuItem { label: "cancel request", hint: "⌘ .", action: .CancelAi }
         ]
         .Done => {
             let text = if ai.answer.is_empty() { "done" } else { ai.answer.clone() }

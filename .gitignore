@@ -6,3 +6,5 @@ dist/
 *.o
 *.dylib
 .DS_Store
+node_modules/
+.tear-failures/

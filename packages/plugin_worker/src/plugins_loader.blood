@@ -11,6 +11,7 @@ pub struct PluginEntry {
     pub plugin: LoadedPlugin
     compiled: Option<ps.Compiled>
     host_state: PluginHostState
+    loaded_session: u64 = 0u64
 }
 
 pub struct PluginRegistry {
@@ -171,7 +172,10 @@ pub fn PluginRegistry.new() -> PluginRegistry {
 }
 
 pub fn PluginRegistry.set_storage_dir(mut r#self: PluginRegistry, dir: str) {
-    r#self.storage_dir = dir.clone()
+    if r#self.storage_dir != dir {
+        r#self.storage_dir = dir.clone()
+        r#self.entries.clear()
+    }
 }
 
 priv fn PluginRegistry.find_index(r#self: PluginRegistry, id: str) -> Option<u64> {
@@ -200,31 +204,69 @@ pub fn PluginRegistry.load_routes(mut r#self: PluginRegistry, routes: [PluginRou
     }
 }
 
-pub fn PluginRegistry.reload_if_changed(mut r#self: PluginRegistry) -> u64 needs { std.sys.Fs } {
-    let reloaded: u64 = 0
-    for i in 0..r#self.entries.len() {
-        let plugin_id: str = r#self.entries[i].plugin.manifest.id.clone()
-        let source_path = std.path.join(r#self.entries[i].plugin.dir, r#self.entries[i].plugin.manifest.entry)
-        let .Some(new_source) = loader_read_text(source_path) else {
-            r#self.errors.push("${plugin_id}: reload read failed")
-            continue
+priv fn PluginRegistry.reload_entry_if_changed(mut r#self: PluginRegistry, i: u64) -> bool needs { std.sys.Fs } {
+    let plugin_id: str = r#self.entries[i].plugin.manifest.id.clone()
+    let source_path = std.path.join(r#self.entries[i].plugin.dir, r#self.entries[i].plugin.manifest.entry)
+    let .Some(new_source) = loader_read_text(source_path) else {
+        r#self.errors.push("${plugin_id}: reload read failed")
+        return false
+    }
+    if r#self.entries[i].plugin.source_code == new_source { return false }
+    let new_hash: u64 = loader_fnv1a64(new_source)
+    match loader_compile(r#self.entries[i].plugin.manifest, new_source) {
+        .Ok(c) => {
+            r#self.entries[i].plugin.source_code = new_source
+            r#self.entries[i].plugin.source_hash = new_hash
+            r#self.entries[i].compiled = .Some(c)
+            true
         }
-        if r#self.entries[i].plugin.source_code == new_source { continue }
-        let new_hash: u64 = loader_fnv1a64(new_source)
-        match loader_compile(r#self.entries[i].plugin.manifest, new_source) {
-            .Ok(c) => {
-                r#self.entries[i].plugin.source_code = new_source
-                r#self.entries[i].plugin.source_hash = new_hash
-                r#self.entries[i].compiled = .Some(c)
-                reloaded += 1u64
-            }
-            .Err(msg) => r#self.errors.push("${plugin_id}: reload failed: ${msg}"),
+        .Err(msg) => {
+            r#self.errors.push("${plugin_id}: reload failed: ${msg}")
+            false
+        }
+    }
+}
+
+pub fn PluginRegistry.reload_if_changed(mut r#self: PluginRegistry, routes: Vec<PluginRoute> = [], session: u64 = 0u64) -> u64 needs { std.sys.Fs } {
+    let reloaded: u64 = 0
+    let scoped = !routes.is_empty()
+    for i in 0..r#self.entries.len() {
+        if scoped {
+            if session != 0u64 && r#self.entries[i].loaded_session == session { continue }
+            let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
+            if !route_contains(routes.view_of(), manifest) { continue }
+            if session != 0u64 { r#self.entries[i].loaded_session = session }
+        }
+        if r#self.reload_entry_if_changed(i) {
+            reloaded += 1u64
         }
     }
     reloaded
 }
 
-pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboard_text: str, routes: Vec<PluginRoute> = []) -> Vec<CommandItem> needs { std.sys.Clock } {
+priv fn PluginRegistry.flush_storage(mut r#self: PluginRegistry, i: u64) needs { std.sys.Fs } {
+    if !r#self.entries[i].host_state.storage_dirty || r#self.storage_dir.len() == 0u64 {
+        return
+    }
+    let id: str = r#self.entries[i].plugin.manifest.id.clone()
+    let dir: str = r#self.storage_dir.clone()
+    let path: str = std.path.join(dir, "${id}.kv")
+    let text: str = loader_format_kv(r#self.entries[i].host_state.storage)
+    let saved: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if saved {
+        r#self.entries[i].host_state.storage_dirty = false
+    } else {
+        r#self.errors.push("${id}: storage save failed")
+    }
+}
+
+pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboard_text: str, routes: Vec<PluginRoute> = []) -> Vec<CommandItem> needs { std.sys.Clock, std.sys.Fs } {
     let items: Vec<CommandItem> = []
     let trimmed: str = query.trim()
     for i in 0..r#self.entries.len() {
@@ -241,6 +283,7 @@ pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboar
                     query, clipboard_text, mut r#self.entries[i].host_state)
             }
         }
+        r#self.flush_storage(i)
         match result {
             .Ok(found) => {
                 for item in move found {
@@ -265,23 +308,7 @@ pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, act
         clipboard_text,
         mut r#self.entries[i].host_state,
     )
-    if r#self.entries[i].host_state.storage_dirty && r#self.storage_dir.len() > 0u64 {
-        let dir: str = r#self.storage_dir.clone()
-        let path: str = std.path.join(dir, "${manifest.id}.kv")
-        let text: str = loader_format_kv(r#self.entries[i].host_state.storage)
-        let saved: bool = try {
-            std.sys.Fs.make_dir_all(dir)?
-            std.sys.write_text(path, text)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if saved {
-            r#self.entries[i].host_state.storage_dirty = false
-        } else {
-            r#self.errors.push("${manifest.id}: storage save failed")
-        }
-    }
+    r#self.flush_storage(i)
     match result {
         .Ok(action) => action,
         .Err(message) => {

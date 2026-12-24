@@ -52,6 +52,9 @@ test "panel Tab triggers Ask AI and first Escape exits AI before hiding" {
     let panel = new_panel_state(cfg)
     assert update_panel(mut panel, .QuickAskAi).is_none()
     assert panel.query == "? "
+    assert panel.field.value == ""
+    assert update_panel(mut panel, .QuickAskAi).is_none()
+    assert panel.query == ""
 
     let _ = update_panel(mut panel, .SetQuery("explain rust lifetimes"))
 
@@ -115,4 +118,33 @@ test "AI intent surfaces at the top of launcher results" {
     assert core.panel.results[0u64].item.action == .RunAi { mode: "create_plugin", prompt: "timestamp tool" }
     assert item_kind(core.panel.results[0u64].item) == "opencode"
     assert action_verb(core.panel.results[0u64].item) == "create"
+}
+
+priv fn typed(text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }, text: text.clone() }
+}
+
+test "a leading question mark becomes ask mode and leaves the field" {
+    let panel = new_panel_state(SplatterConfig {})
+    let _ = update_panel(mut panel, .QueryChanged(typed("?")))
+    assert is_asking(panel)
+    assert panel.field.value == ""
+    let _ = update_panel(mut panel, .QueryChanged(typed("why")))
+    assert panel.query == "? why"
+    assert panel.field.value == "why"
+    assert update_panel(mut panel, .QuickAskAi) == .Some(.RunAi { mode: "ask", prompt: "why" })
+
+    let _ = update_panel(mut panel, .SetQuery("? "))
+    let _ = update_panel(mut panel, .LeaveAsk)
+    assert !is_asking(panel)
+    assert panel.query == ""
+}
+
+test "ask mode lists only the question" {
+    let app = new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 0u64)
+    let _ = handle_core_msg(mut app, .QuickAskAi, 0u64)
+    assert app.panel.results.is_empty()
+    let _ = handle_core_msg(mut app, .SetQuery("? why"), 0u64)
+    assert app.panel.results.len() == 1u64
+    assert app.panel.results[0u64].item.title == "Ask AI: why"
 }

@@ -1,0 +1,10 @@
+{
+  "name": "splatter-tear-tests",
+  "private": true,
+  "scripts": {
+    "test": "bunx --bun tear test --runs 60"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0"
+  }
+}

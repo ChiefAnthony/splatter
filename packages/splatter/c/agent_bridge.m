@@ -477,3 +477,111 @@ int32_t splatter_mac_agent_take(uint8_t *dst, size_t len) {
     g_agent_has_received = 0;
     return ok;
 }
+
+enum { MODELS_MAX = 4 * 1024 * 1024, MODELS_DEADLINE_MS = 15 * 1000 };
+
+static int g_models_ready[2] = {-1, -1};
+static int g_models_busy = 0;
+static AgentReply g_models = {0};
+
+// Runs `bin api GET path` and appends its stdout to `out`. Returns 0 when it exits cleanly.
+static int models_fetch(char *bin, char *path, AgentReply *out) {
+    int io_pipe[2];
+    if (pipe(io_pipe) != 0) return -1;
+    posix_spawn_file_actions_t io;
+    posix_spawnattr_t attr;
+    (void)posix_spawn_file_actions_init(&io);
+    (void)posix_spawnattr_init(&attr);
+    (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    (void)posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_adddup2(&io, io_pipe[1], STDOUT_FILENO);
+    (void)posix_spawn_file_actions_addopen(&io, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    char *argv[] = {bin, "api", "GET", path, NULL};
+    char **envp = agent_build_env();
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, bin, &io, &attr, argv, envp ? envp : environ);
+    agent_free_env(envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&io);
+    close(io_pipe[1]);
+    if (rc != 0) {
+        close(io_pipe[0]);
+        return -1;
+    }
+    int ok = 0;
+    int64_t end_ms = agent_now_ms() + MODELS_DEADLINE_MS;
+    for (;;) {
+        int64_t left = end_ms - agent_now_ms();
+        struct pollfd pfd = {io_pipe[0], POLLIN, 0};
+        int n = left > 0 ? poll(&pfd, 1, (int)left) : 0;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        uint8_t chunk[16384];
+        ssize_t got = read(io_pipe[0], chunk, sizeof(chunk));
+        if (got < 0 && errno == EINTR) continue;
+        if (got == 0) ok = 1;
+        if (got <= 0 || out->len + (size_t)got > MODELS_MAX) break;
+        uint8_t *grown = realloc(out->bytes, out->len + (size_t)got);
+        if (!grown) break;
+        memcpy(grown + out->len, chunk, (size_t)got);
+        out->bytes = grown;
+        out->len += (size_t)got;
+    }
+    close(io_pipe[0]);
+    if (!ok) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+// Call from the main thread. One fetch runs at a time; its fd becomes readable when it is done.
+int32_t splatter_mac_models_start(const uint8_t *cmd_ptr, size_t cmd_len) {
+    if (g_models_busy) return g_models_ready[0];
+    char *cmd = agent_copy_str(cmd_ptr, cmd_len);
+    char resolved[PATH_MAX];
+    int found = agent_resolve_bin(cmd, resolved) == 0;
+    free(cmd);
+    if (!found) return -2;
+    if (g_models_ready[0] < 0) {
+        if (pipe(g_models_ready) != 0) return -1;
+        (void)fcntl(g_models_ready[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(g_models_ready[1], F_SETFD, FD_CLOEXEC);
+    }
+    char *bin = strdup(resolved);
+    if (!bin) return -1;
+    g_models_busy = 1;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AgentReply reply = {0};
+        if (models_fetch(bin, "/api/model/default", &reply) != 0 || models_fetch(bin, "/api/model", &reply) != 0) {
+            free(reply.bytes);
+            reply = (AgentReply){0};
+        }
+        free(bin);
+        ssize_t wn;
+        do { wn = write(g_models_ready[1], &reply, sizeof(reply)); } while (wn < 0 && errno == EINTR);
+        if (wn != sizeof(reply)) free(reply.bytes);
+    });
+    return g_models_ready[0];
+}
+
+int64_t splatter_mac_models_size(void) {
+    if (g_models_ready[0] < 0) return 0;
+    struct pollfd pfd = {g_models_ready[0], POLLIN, 0};
+    if (poll(&pfd, 1, 0) > 0) {
+        AgentReply next = {0};
+        ssize_t n;
+        do { n = read(g_models_ready[0], &next, sizeof(next)); } while (n < 0 && errno == EINTR);
+        g_models_busy = 0;
+        free(g_models.bytes);
+        g_models = n == sizeof(next) ? next : (AgentReply){0};
+    }
+    return (int64_t)g_models.len;
+}
+
+int32_t splatter_mac_models_take(uint8_t *dst, size_t len) {
+    int ok = g_models.bytes && len == g_models.len;
+    if (ok) memcpy(dst, g_models.bytes, len);
+    free(g_models.bytes);
+    g_models = (AgentReply){0};
+    return ok;
+}

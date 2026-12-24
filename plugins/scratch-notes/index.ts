@@ -38,6 +38,10 @@ function saveNotes(notes: string[]): void {
 
 function runAction(): PluginAction {
   if (splatter_action_id === "add") {
+    const body = splatter_payload.trim();
+    if (body.length === 0) {
+      return { kind: "copy", text: "" };
+    }
     const notes = loadNotes();
     notes.unshift(splatter_payload);
     const capped = notes.length > 50 ? notes.slice(0, 50) : notes;

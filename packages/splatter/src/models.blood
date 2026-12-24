@@ -1,0 +1,153 @@
+/// The model and effort picker in Ask mode. Choices come from `opencode api GET /api/model`.
+namespace splatter
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    /// `provider/model`, as OpenCode's `--model` takes it.
+    pub id: str
+    pub name: str
+    pub provider: str
+    pub efforts: Vec<str> = []
+    /// The effort OpenCode uses when none is given, or empty when it does not say.
+    pub effort: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ModelCatalog {
+    pub models: Vec<ModelInfo> = []
+    pub default_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ModelPicker {
+    pub open: bool = false
+    pub matches: Vec<ModelInfo> = []
+    pub selected: u64 = 0
+    pub effort: str = ""
+}
+
+pub const AUTO_EFFORT: str = "auto"
+pub const MODEL_ROWS: u64 = 7u64
+
+priv struct Scored {
+    index: u64
+    score: i64
+}
+
+/// Splits `provider/model#effort`.
+pub fn split_model(spec: str) -> (str, str) {
+    let at = spec.find("#") ?? return (spec.clone(), "")
+    (spec[0..at].clone(), spec[at + 1u64..spec.len()].clone())
+}
+
+priv fn read_model(c: std.json.Cursor) -> Option<ModelInfo> fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    let provider = c.str_or("providerID", "")?
+    if id.is_empty() || provider.is_empty() || !c.bool_or("enabled", true)? { return .None }
+    if c.str_or("type", "chat")? != "chat" { return .None }
+    let efforts: Vec<str> = []
+    if c.opt_field("variants")? is .Some(list) {
+        let at = list
+        while at.next_elem()? is .Some(one) { efforts.push(one.field("id")?.as_str()?) }
+    }
+    let effort = if c.opt_field("experimental")? is .Some(extra) { extra.str_or("defaultVariant", "")? } else { "" }
+    let name = c.str_or("name", id)?
+    .Some(ModelInfo { id: "$provider/$id", name, provider, efforts: move efforts, effort })
+}
+
+/// Reads two replies, one per line: the default model, then every model.
+pub fn parse_models(raw: str) -> Option<ModelCatalog> {
+    let parsed: Result<ModelCatalog, std.json.Bad> = try {
+        let bytes: [u8] = raw
+        let docs = std.json.Cursor.new(bytes)
+        let out = ModelCatalog {}
+        if docs.next_doc()? is .Some(first) {
+            if first.opt_field("data")? is .Some(data) {
+                if read_model(data)? is .Some(model) { out.default_id = model.id.clone() }
+            }
+        }
+        if docs.next_doc()? is .Some(all) {
+            let list = all.field("data")?
+            while list.next_elem()? is .Some(one) {
+                if read_model(one)? is .Some(model) { out.models.push(move model) }
+            }
+        }
+        out
+    }
+    let catalog = parsed.ok() ?? return .None
+    if catalog.models.is_empty() { return .None }
+    .Some(catalog)
+}
+
+/// Every effort `model` offers. "auto" leaves the choice to OpenCode when it names no default.
+pub fn effort_choices(model: ModelInfo) -> Vec<str> {
+    if model.efforts.is_empty() || !model.effort.is_empty() { return model.efforts.clone() }
+    let out: Vec<str> = [AUTO_EFFORT]
+    for effort in model.efforts { out.push(effort.clone()) }
+    out
+}
+
+/// `wanted` when `model` offers it, else the model's own default.
+pub fn effort_for(model: ModelInfo, wanted: str) -> str {
+    if model.efforts.is_empty() { return "" }
+    for effort in model.efforts { if effort == wanted { return wanted.clone() } }
+    if model.effort.is_empty() { AUTO_EFFORT } else { model.effort.clone() }
+}
+
+pub fn model_spec(model: ModelInfo, wanted: str) -> str {
+    let effort = effort_for(model, wanted)
+    if effort.is_empty() || effort == AUTO_EFFORT { model.id.clone() } else { "${model.id}#$effort" }
+}
+
+priv fn current_id(catalog: ModelCatalog, spec: str) -> str {
+    let (id, _) = split_model(spec)
+    if id.is_empty() { catalog.default_id.clone() } else { id }
+}
+
+/// The model in use, as shown at the right of the search field.
+pub fn model_label(catalog: ModelCatalog, spec: str) -> str {
+    let id = current_id(catalog, spec)
+    let (_, wanted) = split_model(spec)
+    for model in catalog.models {
+        if model.id == id {
+            let effort = effort_for(model, wanted)
+            let name = fit_text(model.name, 24)
+            return if effort.is_empty() { name } else { "$name · $effort" }
+        }
+    }
+    if id.is_empty() { return "default model" }
+    let from = if id.contains("/") { (id.find("/") ?? 0u64) + 1u64 } else { 0u64 }
+    let tail = id[from..id.len()].clone()
+    let short = fit_text(tail, 24)
+    if wanted.is_empty() { short } else { "$short · $wanted" }
+}
+
+/// Models matching `filter`, best first. With no filter the model in use leads.
+pub fn match_models(catalog: ModelCatalog, spec: str, filter: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let q = filter.trim()
+    if q.is_empty() {
+        let id = current_id(catalog, spec)
+        for model in catalog.models { if model.id == id { out.push(model.clone()) } }
+        for model in catalog.models { if model.id != id { out.push(model.clone()) } }
+        return out
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let best: Vec<Scored> = []
+    for i in 0u64..catalog.models.len() {
+        let model = catalog.models[i].clone()
+        let by_name = matcher.score_only(q, model.name)
+        let by_id = matcher.score_only(q, model.id)
+        if by_name.is_none() && by_id.is_none() { continue }
+        best.insert_top_k(Scored { index: i, score: (by_name ?? 0) * 2 + (by_id ?? 0) }, 60u64) { a, b =>
+            if a.score != b.score { a.score > b.score } else { a.index < b.index }
+        }
+    }
+    for hit in best { out.push(catalog.models[hit.index].clone()) }
+    out
+}
+
+/// First row on screen, so that the selected one stays visible.
+pub fn first_model_row(picker: ModelPicker) -> u64 {
+    if picker.selected < MODEL_ROWS { 0u64 } else { picker.selected + 1u64 - MODEL_ROWS }
+}

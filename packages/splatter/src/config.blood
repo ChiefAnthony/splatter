@@ -228,13 +228,20 @@ pub fn toggle_favorite(mut cfg: SplatterConfig, item_id: str) -> bool {
     }
     if !removed {
         next.push(item_id.clone())
+        let kept_hidden: Vec<str> = []
+        for hidden_id in cfg.hidden_apps {
+            if hidden_id != item_id {
+                kept_hidden.push(hidden_id.clone())
+            }
+        }
+        cfg.hidden_apps = move kept_hidden
     }
     cfg.favorites = move next
     !removed
 }
 
 pub fn hide_item(mut cfg: SplatterConfig, item_id: str) -> bool {
-    if item_id.is_empty() || item_id == "builtin:reset_hidden" {
+    if item_id.is_empty() || item_id == "builtin:reset_hidden" || item_id == "builtin:calc" || item_id.starts_with("builtin:ai:") {
         return false
     }
     if cfg.hidden_apps.contains(item_id) {

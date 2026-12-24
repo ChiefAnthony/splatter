@@ -16,6 +16,7 @@ pub struct SplatterRuntime {
     pub reopen_fd: i32 = -1i32
     pub ctl_fd: i32 = -1i32
     pub agent_fd: i32 = -1i32
+    pub models_fd: i32 = -1i32
     pub pending_ctl_screenshot: Option<PendingScreenshot> = .None
     pub poll_watcher_due: bool = false
     pub styled_once: bool = false
@@ -90,11 +91,15 @@ priv fn refresh_plugins_for_query(mut rt: SplatterRuntime) needs { SplatterMacSy
     rt.plugins.submit(rt.core, .Search { query })
 }
 
-priv fn start_ai_request(mut rt: SplatterRuntime, mode_name: str, prompt: str) needs { std.sys.Fs, SplatterMacSys } {
+priv fn start_ai_request(mut rt: SplatterRuntime, mode_name: str, prompt: str, now_ts: u64) needs { std.sys.Fs, SplatterMacSys } {
     let trimmed = prompt.trim()
     if trimmed.is_empty() { return }
     let mode = parse_ai_mode(mode_name)
     rt.core.panel.menu_open = false
+    if mode is .Ask {
+        show_query(mut rt.core.panel, "? $trimmed")
+        rebuild_results(mut rt.core, now_ts)
+    }
     rt.core.panel.ai = AiState {
         active: true
         mode
@@ -146,7 +151,12 @@ pub fn dispatch_runtime_action(
     now_ts: u64,
 ) needs { std.sys.Fs, SplatterMacSys, ui.desktop.Host } {
     if action is .RunAi { mode, prompt } {
-        start_ai_request(mut rt, mode, prompt)
+        start_ai_request(mut rt, mode, prompt, now_ts)
+        return
+    }
+    if action is .CancelAi {
+        agent_cancel()
+        rt.core.panel.ai = AiState {}
         return
     }
     if action is .RunPluginAction { plugin_id, action_id, payload } {
@@ -229,8 +239,17 @@ pub fn step_runtime_msg(
         }
         return
     }
+    if msg is .Heartbeat { return }
+    if msg is .ModelsReady {
+        if models_take() is .Some(catalog) {
+            rt.core.panel.catalog = catalog
+            if rt.core.panel.picker.open { refresh_picker(mut rt.core.panel) }
+        }
+        return
+    }
     if msg is .AgentReady {
         if agent_take_completion() is .Some(done) {
+            if !(rt.core.panel.ai.status is .Running) { return }
             let trimmed = clean_agent_output(done.output)
             if done.exit_code == 0i32 {
                 rt.core.panel.ai.status = .Done
@@ -306,16 +325,22 @@ pub fn step_runtime_msg(
         let _ = activate_self()
     }
     if query_updated || opening { rt.core.plugin_items = [] }
-    let was_ai_running = rt.core.panel.ai.active && rt.core.panel.ai.status is .Running
+    let was_asking = is_asking(rt.core.panel)
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
-    if was_ai_running && !rt.core.panel.ai.active {
-        agent_cancel()
+    if !was_asking && is_asking(rt.core.panel) {
+        let fd = models_start(rt.core.cfg.agent_cmd)
+        if fd >= 0i32 { rt.models_fd = fd }
     }
     if query_updated || opening {
         if opening && was_visible { rebuild_results(mut rt.core, now_ts) }
         refresh_plugins_for_query(mut rt)
     }
     if action is .Some(act) {
+        // One request at a time: asking again shows the one that is running.
+        if act is .RunAi { .. } && rt.core.panel.ai.status is .Running {
+            reopen_ai(mut rt.core.panel)
+            return
+        }
         dispatch_runtime_action(mut rt, act, now_ts)
     } else if is_dismiss_or_toggle && was_visible && !rt.core.settings.open && !rt.core.panel.visible && rt.core.prev_pid > 0i32 {
         let _ = restore_frontmost_app(rt.core.prev_pid)
@@ -396,6 +421,11 @@ pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMs
     if state.agent_fd >= 0i32 {
         sh.fd(state.agent_fd, .AgentReady)
     }
+    // Redraw at 25 frames a second, and only while the heartbeat is on screen.
+    if state.core.panel.visible && state.core.panel.ai.status is .Running {
+        sh.every("heartbeat", std.time.millis(40), .Heartbeat)
+    }
+    if state.models_fd >= 0i32 { sh.fd(state.models_fd, .ModelsReady) }
     if state.plugins.fd >= 0 { sh.fd(state.plugins.fd, .PluginReady) }
     if state.core.settings.open {
         sh.window_with(.Settings, "Splatter Settings", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
@@ -592,6 +622,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { SplatterMacSys, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let home = std.sys.Env.var("HOME") ?? ""
         let args = std.os.args()
+        if args.len() >= 1u64 && args[0] == "--ctl-stdio" {
+            return run_ctl_stdio(home)
+        }
         if args.len() >= 1u64 && (args[0] == "--ctl" || args[0] == "ctl") {
             let rest = args.slice(1u64, args.len())
             return run_ctl_cli(home, rest.view_of())

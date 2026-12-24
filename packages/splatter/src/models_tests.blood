@@ -1,0 +1,107 @@
+namespace splatter
+
+priv const REPLIES: str = """
+{"data":{"id":"helium","providerID":"google","name":"Helium","type":"chat"}}
+{"data":[{"id":"flash","providerID":"go","name":"DeepSeek Flash","type":"chat","enabled":true,"variants":[{"id":"low"},{"id":"high"}]},{"id":"embed","providerID":"go","name":"Embed","type":"embedding"},{"id":"off","providerID":"go","name":"Off","enabled":false},{"id":"helium","providerID":"google","name":"Helium","variants":[{"id":"low"},{"id":"medium"}],"experimental":{"defaultVariant":"medium"}},{"id":"pickle","providerID":"zen","name":"Big Pickle","variants":[]}]}
+"""
+
+priv fn sample_catalog() -> ModelCatalog {
+    parse_models(REPLIES) ?? ModelCatalog {}
+}
+
+test "model replies keep enabled chat models, efforts and the default" {
+    let c = sample_catalog()
+    assert c.default_id == "google/helium"
+    assert c.models.len() == 3u64
+    assert c.models[0u64].id == "go/flash"
+    assert c.models[0u64].efforts == ["low", "high"]
+    assert c.models[1u64].effort == "medium"
+    assert parse_models("HTTP 404 Not Found").is_none()
+    assert parse_models("").is_none()
+}
+
+test "effort falls back to what the model offers" {
+    let c = sample_catalog()
+    assert effort_choices(c.models[0u64]) == ["auto", "low", "high"]
+    assert model_spec(c.models[0u64], "high") == "go/flash#high"
+    assert model_spec(c.models[0u64], "medium") == "go/flash"
+    assert model_spec(c.models[1u64], "high") == "google/helium#medium"
+    assert model_spec(c.models[2u64], "high") == "zen/pickle"
+    assert split_model("go/flash#high") == ("go/flash", "high")
+}
+
+test "the label names the model and effort in use" {
+    let c = sample_catalog()
+    assert model_label(c, "") == "Helium · medium"
+    assert model_label(c, "go/flash#high") == "DeepSeek Flash · high"
+    assert model_label(ModelCatalog {}, "") == "default model"
+    assert model_label(ModelCatalog {}, "go/flash#high") == "flash · high"
+}
+
+test "the picker filters, steps effort and returns to the question" {
+    let s = new_panel_state(SplatterConfig {})
+    s.catalog = sample_catalog()
+    let _ = update_panel(mut s, .PickModel)
+    assert !s.picker.open
+
+    let _ = update_panel(mut s, .SetQuery("? why"))
+    let _ = update_panel(mut s, .PickModel)
+    assert s.picker.open
+    assert s.field.value == ""
+    assert s.query == "? why"
+    assert s.picker.matches[0u64].id == "google/helium"
+
+    let _ = update_panel(mut s, .QueryChanged(typed("deep")))
+    assert s.picker.matches.len() == 1u64
+    let _ = update_panel(mut s, .EffortStep(true))
+    let _ = update_panel(mut s, .EffortStep(true))
+    let _ = update_panel(mut s, .EffortStep(true))
+    assert update_panel(mut s, .ActivateSelected) == .Some(.SetAgentModel { spec: "go/flash#high" })
+    assert !s.picker.open
+    assert s.query == "? why"
+    assert s.field.value == "why"
+
+    let _ = update_panel(mut s, .PickModel)
+    assert update_panel(mut s, .Dismiss).is_none()
+    assert s.visible
+    assert is_asking(s)
+}
+
+test "the heartbeat is brightest at its head and dies out behind it" {
+    assert trace_level(50u64, 50u64, 100u64) == 8u64
+    assert trace_level(30u64, 50u64, 100u64) == 8u64
+    assert trace_level(90u64, 50u64, 100u64) < 8u64
+    assert trace_level(52u64, 50u64, 100u64) == 0u64
+    assert beat_height(19u64) == beat_height(19u64 + 44u64)
+}
+
+test "Escape leaves a running request in the background, then hides the launcher" {
+    let s = new_panel_state(SplatterConfig {})
+    s.visible = true
+    let _ = update_panel(mut s, .SetQuery("? why"))
+    s.ai = AiState { active: true, status: .Running, prompt: "why" }
+
+    assert update_panel(mut s, .Dismiss).is_none()
+    assert s.visible
+    assert s.query == ""
+    assert ai_in_background(s)
+    assert s.ai.status is .Running
+
+    assert update_panel(mut s, .Dismiss).is_none()
+    assert !s.visible
+    assert s.ai.status is .Running
+
+    let _ = update_panel(mut s, .SummonPanel)
+    assert update_panel(mut s, .QuickAskAi).is_none()
+    assert s.ai.active
+    assert s.query == "? why"
+    assert update_panel(mut s, .CancelAi) == .Some(.CancelAi)
+}
+
+test "typing over a running request searches without cancelling it" {
+    let s = new_panel_state(SplatterConfig {})
+    s.ai = AiState { active: true, status: .Running, prompt: "why" }
+    let _ = update_panel(mut s, .SetQuery("notes"))
+    assert ai_in_background(s)
+    assert s.query == "notes"
+}

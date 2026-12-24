@@ -95,6 +95,7 @@ pub fn sync_panel_theme(mut app: CoreApp) {
     app.panel.corner_radius = app.cfg.corner_radius
     app.panel.glass_tint_rgb = app.cfg.glass_tint_rgb
     app.panel.glass_tint_alpha = app.cfg.glass_tint_alpha
+    app.panel.agent_model = app.cfg.agent_model.clone()
 }
 
 pub fn new_core_app_with(
@@ -183,6 +184,14 @@ priv fn result_limit(app: CoreApp) -> u64 {
 }
 
 pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
+    if is_asking(app.panel) {
+        let only: Vec<RankedItem> = []
+        if detect_ai_intent(app.panel.query) is .Some(intent) {
+            only.push(RankedItem { item: ai_command_item(intent), score: 0i64, match_positions: [], group: .Commands })
+        }
+        set_panel_results(mut app.panel, move only)
+        return
+    }
     let catalog: Vec<CommandItem> = core_builtins()
     for item in app.app_items {
         catalog.push(item.clone())
@@ -243,12 +252,13 @@ pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
 
 pub fn handle_core_msg(mut app: CoreApp, move msg: PanelMsg, now_ts: u64) -> Option<Action> {
     let refresh = match msg {
-        .QueryChanged(_) | .SetQuery(_) => true,
+        .QueryChanged(_) | .SetQuery(_) | .QuickAskAi | .LeaveAsk => true,
         .HotkeyPressed | .SummonPanel => !app.panel.visible,
         _ => false,
     }
+    let was_open = app.panel.ai.active
     let action = update_panel(mut app.panel, move msg)
-    if refresh {
+    if refresh || was_open != app.panel.ai.active {
         rebuild_results(mut app, now_ts)
     }
     action
@@ -334,7 +344,14 @@ pub fn execute_core_action(
             on_plugin_action(plugin_id, action_id, payload)
             hide_core_panel(mut app.panel)
         }
-        .RunAi { .. } => ()
+        .RunAi { .. } | .CancelAi => ()
+        .SetAgentModel { spec } => {
+            app.cfg.agent_model = spec.clone()
+            sync_panel_theme(mut app)
+            if !app.config_path.is_empty() {
+                let _ = save_config(app.config_path, app.cfg)
+            }
+        }
         .QuitApp => {
             if !app.kv_dir.is_empty() {
                 let _ = save_all_frecency_to_kv(app.kv_dir, app.frecency)

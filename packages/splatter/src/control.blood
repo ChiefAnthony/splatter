@@ -246,11 +246,15 @@ priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: 
         rt.core.cfg.compact_mode = b
     } else if k == "corner_radius" {
         let v = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return .Some("corner_radius expects a number") }
-        rt.core.cfg.corner_radius = std.num.clamp<f32>(v.to_f32(), 0.0, 24.0)
+        let f = v.to_f32()
+        if !std.f32.is_finite(f) { return .Some("corner_radius expects a finite number") }
+        rt.core.cfg.corner_radius = std.num.clamp<f32>(f, 0.0, 24.0)
         rt.needs_glass_sync = true
     } else if k == "glass_opacity" {
         let v = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return .Some("glass_opacity expects 0.0..1.0") }
-        rt.core.cfg.glass_opacity = ui.clamp01(v.to_f32())
+        let f = v.to_f32()
+        if !std.f32.is_finite(f) { return .Some("glass_opacity expects a finite number") }
+        rt.core.cfg.glass_opacity = ui.clamp01(f)
         rt.needs_glass_sync = true
     } else if k == "max_results" {
         let v = std.num.parse_u64(value.trim()) catch {
@@ -532,4 +536,93 @@ pub fn run_ctl_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.St
     }
     let _ = try { std.sys.Stdio.write_out("$reply\n")?; true } catch { std.sys.IoError { .. } => false }
     if reply.contains("\"ok\":true") { 0u8 } else { 1u8 }
+}
+
+pub fn run_ctl_stdio(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, SplatterMacSys, ui.desktop.Host } {
+    let now_ts: u64 = 1_767_225_600u64
+    let rt = build_runtime(home, now_ts)
+    rt.core.app_items = [
+        CommandItem {
+            id: "app:/Applications/Safari.app", title: "Safari", subtitle: "/Applications",
+            keywords: "browser web", icon_path: "/Applications/Safari.app", source: .App,
+            action: .LaunchApp { bundle_path: "/Applications/Safari.app", bundle_id: "com.apple.Safari" }
+        }
+        CommandItem {
+            id: "app:/Applications/Notes.app", title: "Notes", subtitle: "/Applications",
+            keywords: "memo text", icon_path: "/Applications/Notes.app", source: .App,
+            action: .LaunchApp { bundle_path: "/Applications/Notes.app", bundle_id: "com.apple.Notes" }
+        }
+        CommandItem {
+            id: "app:/Applications/Terminal.app", title: "Terminal", subtitle: "/Applications",
+            keywords: "shell cli", icon_path: "/Applications/Terminal.app", source: .App,
+            action: .LaunchApp { bundle_path: "/Applications/Terminal.app", bundle_id: "com.apple.Terminal" }
+        }
+        CommandItem {
+            id: "app:/System/Applications/Utilities/Activity Monitor.app", title: "Activity Monitor", subtitle: "/System/Applications/Utilities",
+            keywords: "cpu memory", icon_path: "/System/Applications/Utilities/Activity Monitor.app", source: .App,
+            action: .LaunchApp { bundle_path: "/System/Applications/Utilities/Activity Monitor.app", bundle_id: "com.apple.ActivityMonitor" }
+        }
+    ]
+    rt.core.running_app_ids = ["app:/Applications/Safari.app"]
+    rebuild_results(mut rt.core, now_ts)
+    loop {
+        let frame = std.bytes.Bytes.new()
+        loop {
+            let .Ok(n) = try std.sys.Stdio.read_in(mut frame) else { return 1u8 }
+            if n == 0u64 { return 0u8 }
+            if frame.len() > 1048576u64 { return 1u8 }
+            if frame.view_range(frame.len() - 1u64, frame.len())[0] == '\n' { break }
+        }
+        let .Ok(line) = try frame.to_str() else { return 1u8 }
+        let trimmed = line.trim()
+        now_ts += 60u64
+        let reply = if trimmed == "{\"cmd\":\"move_up\"}" {
+            step_runtime_msg(mut rt, .MoveUp, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"move_down\"}" {
+            step_runtime_msg(mut rt, .MoveDown, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"dismiss\"}" {
+            step_runtime_msg(mut rt, .Dismiss, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"tab\"}" {
+            step_runtime_msg(mut rt, .QuickAskAi, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"leave_ask\"}" {
+            step_runtime_msg(mut rt, .LeaveAsk, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"focus_true\"}" {
+            step_runtime_msg(mut rt, .FocusChanged(true), now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"focus_false\"}" {
+            step_runtime_msg(mut rt, .FocusChanged(false), now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"toggle_compact\"}" {
+            step_runtime_msg(mut rt, .QuickToggleCompact, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"reload_config\"}" {
+            let loaded = load_config(rt.core.config_path)
+            let ok = loaded == rt.core.cfg
+            encode_control_response(ok, if ok { "" } else { "config TOML roundtrip mismatch" }, "", rt)
+        } else if trimmed == "{\"cmd\":\"advance_day\"}" {
+            now_ts += 86400u64
+            rebuild_results(mut rt.core, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if trimmed == "{\"cmd\":\"reload_frecency\"}" {
+            rt.core.frecency = load_frecency_from_kv(rt.core.kv_dir)
+            rebuild_results(mut rt.core, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else if parse_control_request(trimmed) is .Some(req) && req.cmd == "record_use" {
+            record_item_use(mut rt.core, req.id, now_ts)
+            rebuild_results(mut rt.core, now_ts)
+            encode_control_response(true, "", "", rt)
+        } else {
+            match execute_control_json(mut rt, trimmed, now_ts) {
+                .Immediate(body) => body
+                .Screenshot { path, .. } => encode_control_response(true, "", path, rt)
+            }
+        }
+        reply.push("\n")
+        if (try std.sys.Stdio.write_out(reply)).is_err() { return 1u8 }
+    }
 }

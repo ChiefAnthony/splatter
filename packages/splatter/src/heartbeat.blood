@@ -1,0 +1,49 @@
+/// The heartbeat trace shown while OpenCode works: one pixel column per stroke, swept left to right.
+namespace splatter
+
+pub const PULSE_H: f32 = 72.0
+priv const BEAT_COLS: u64 = 44u64
+priv const SWEEP_NS: u64 = 2_600_000_000u64
+
+/// Height of the trace above its baseline, in cells, for each column of one beat.
+priv const BEAT: [i32; 44] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 1, 0, 0, 0, -1, 3, 9, 5, -4,
+    -1, 0, 0, 0, 1, 2, 2, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+priv const DITHER: [u64; 8] = [0, 4, 2, 6, 1, 5, 3, 7]
+
+pub fn beat_height(col: u64) -> i32 {
+    BEAT[col % BEAT_COLS]
+}
+
+/// How lit a column is: 8 behind the sweep's head, then down to 0 for the oldest.
+pub fn trace_level(col: u64, head: u64, cols: u64) -> u64 {
+    let age = (head + cols - col % cols) % cols
+    let solid = cols * 2u64 / 5u64
+    let fading = cols * 2u64 / 5u64
+    if age <= solid { return 8u64 }
+    if age >= solid + fading { return 0u64 }
+    8u64 - (age - solid) * 8u64 / fading
+}
+
+pub fn draw_heartbeat(mut v: ui.View<PanelMsg>, w: f32, h: f32, cell: f32) {
+    v.canvas("heartbeat", ui.Size { w, h }) { mut c, t =>
+        let cols = (w / cell).to_u64()
+        let head = (t.ns % SWEEP_NS) * cols / SWEEP_NS
+        let base = h * 0.62
+        for col in 0u64..cols {
+            let x = (col.to_f32() + 0.5) * cell
+            let level = trace_level(col, head, cols)
+            // Old columns drop out in a dither pattern instead of fading.
+            let lit = level > DITHER[col % 8u64]
+            let from = if lit { beat_height(col + BEAT_COLS - 1u64) } else { 0i32 }
+            let to = if lit { beat_height(col) } else { 0i32 }
+            let top = std.num.max<i32>(from, to).to_f32()
+            let low = std.num.min<i32>(from, to).to_f32()
+            let tone = if col == head { BLOOD_BONE_HEX } else if lit { BLOOD_STAMP_HEX } else { BLOOD_TRACK_HEX }
+            let pen = ui.canvas.StrokeStyle { width: cell * 0.75, ..ui.canvas.StrokeStyle.plain(ui.Color.from_rgb(tone, 1.0)) }
+            c.line(ui.canvas.Pt.new(x, base - top * cell), ui.canvas.Pt.new(x, base - low * cell + cell * 0.75), pen)
+        }
+    }
+    v.decorative()
+}

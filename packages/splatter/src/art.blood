@@ -38,6 +38,8 @@ pub fn load_launcher_art(mut win: ui.Window, dir: str) -> BrandArt needs { ui.Wi
         row: upload_art(mut win, dir, "stamp-row")
         menu: upload_art(mut win, dir, "stamp-menu")
         calc: upload_art(mut win, dir, "stamp-calc")
+        tag: upload_art(mut win, dir, "stamp-tag")
+        tab: upload_art(mut win, dir, "stamp-tab")
     }
 }
 

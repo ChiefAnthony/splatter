@@ -37,6 +37,9 @@ extern service SplatterMacSys {
     fn agent_size() -> i64 = "splatter_mac_agent_size"
     fn agent_take(mut dst: [u8]) -> i32 = "splatter_mac_agent_take"
     fn agent_cancel() -> i32 = "splatter_mac_agent_cancel"
+    fn models_start(cmd: [u8]) -> i32 = "splatter_mac_models_start"
+    fn models_size() -> i64 = "splatter_mac_models_size"
+    fn models_take(mut dst: [u8]) -> i32 = "splatter_mac_models_take"
 }
 
 @derive(Eq, Show)
@@ -339,6 +342,21 @@ pub fn agent_take_completion() -> Option<AgentCompletion> needs { SplatterMacSys
     if SplatterMacSys.agent_take(mut dst) != 1i32 { return .None }
     let output = (try raw.to_str()).ok() ?? ""
     .Some(AgentCompletion { exit_code, output })
+}
+
+/// Asks OpenCode for its models in the background. The returned fd is readable when they arrive.
+pub fn models_start(cmd: str) -> i32 needs { SplatterMacSys } {
+    SplatterMacSys.models_start(cmd)
+}
+
+pub fn models_take() -> Option<ModelCatalog> needs { SplatterMacSys } {
+    let size = SplatterMacSys.models_size()
+    if size <= 0i64 { return .None }
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    let dst: [u8] = raw.slice_mut(0u64, size.to_u64())
+    if SplatterMacSys.models_take(mut dst) != 1i32 { return .None }
+    let text = (try raw.to_str()).ok() ?? return .None
+    parse_models(text)
 }
 
 pub fn agent_cancel() needs { SplatterMacSys } {

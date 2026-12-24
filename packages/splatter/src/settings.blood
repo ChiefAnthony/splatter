@@ -333,7 +333,11 @@ priv fn draw_plugins(routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
 }
 
 priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current: SettingsTab, art: ui.ImageId) {
-    let on = tab == current
+    brush_tab(mut v, name, tab == current, art, .Settings(.Show(tab)))
+}
+
+/// A word that gets a red brush stroke under it while it is the chosen one.
+pub fn brush_tab(mut v: ui.View<PanelMsg>, name: str, on: bool, art: ui.ImageId, move msg: PanelMsg) {
     let words = v.style(ui.Style { hover_color: ink(0xFFFFFFu32), ..text_style(if on { 0xFFFFFFu32 } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY) })
     let w = name.len().to_f32() * 15.0 * MONO_ADVANCE + 6.0
     v.stack(name, ui.Box.fixed(w, 44.0)) { mut v =>
@@ -352,7 +356,7 @@ priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current:
             }
         }
     }
-    v.on_click(.Settings(.Show(tab)))
+    v.on_click(move msg)
 }
 
 pub fn draw_settings(app: CoreApp, routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
