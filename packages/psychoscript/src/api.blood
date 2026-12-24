@@ -1016,7 +1016,11 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             .Some(pc) => if pc.program.module_name.len() > 0u64 { pc.program.module_name.clone() } else { "<program>" },
             .None => script_name.clone(),
         }
-        if use_code_store {
+        let check_ts: bool = match precompiled {
+            .Some(pc) => pc.typescript,
+            .None => spec.typescript,
+        }
+        if use_code_store && !check_ts {
             if ps.CodeStore.get(true, false, check_name, check_src) is .Some(_) {
                 return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
             }
@@ -1035,7 +1039,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             }
         }
         let strs: StrTable = str_table_new()
-        let comp: CompileResult = comp_compile_module_with(check_src, check_name, lim.max_source_bytes, false, mut strs)
+        let comp: CompileResult = comp_compile_opts(check_src, check_name, lim.max_source_bytes, false, true, check_ts, mut strs)
         if !comp.ok {
             let formatted: Diagnostic = diag_format_parse_error(comp.error, check_src, check_name)
             return ps.Outcome {
@@ -1110,7 +1114,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                 // Transparently recompile when caller's spec.labels differs from compiled.labels
                 // so labeled comparison/branch locations are always exact.
                 let eff_n: str = if pc.program.module_name.len() > 0u64 { pc.program.module_name.clone() } else { "<program>" }
-                let comp: CompileResult = comp_compile_with(pc.program.source, eff_n, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                let comp: CompileResult = comp_compile_opts(pc.program.source, eff_n, lim.max_source_bytes, vm.labels.cfg.enabled, false, pc.typescript, mut vm.strs)
                 if !comp.ok {
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
                     return ps.Outcome {

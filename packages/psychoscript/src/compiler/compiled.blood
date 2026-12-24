@@ -16,6 +16,7 @@ pub struct ps.Compiled {
     priv strings: Vec<StrEntry>
     priv is_module: bool
     priv labels: bool
+    priv typescript: bool
     priv source_bytes: u64
     priv source_hash: u64
 }
@@ -165,13 +166,20 @@ priv fn compiled_build(
     labels: bool,
     max_source_bytes: u64,
 ) -> Result<ps.Compiled, Diagnostic> {
+    compiled_build_opts(name, code, is_module, labels, false, max_source_bytes)
+}
+
+priv fn compiled_build_opts(
+    name: str,
+    code: str,
+    is_module: bool,
+    labels: bool,
+    typescript: bool,
+    max_source_bytes: u64,
+) -> Result<ps.Compiled, Diagnostic> {
     let eff_name: str = if name.len() > 0u64 { name.clone() } else { "<program>" }
     let strs: StrTable = str_table_new()
-    let comp: CompileResult = if is_module {
-        comp_compile_module_with(code, eff_name, max_source_bytes, labels, mut strs)
-    } else {
-        comp_compile_with(code, eff_name, max_source_bytes, labels, mut strs)
-    }
+    let comp: CompileResult = comp_compile_opts(code, eff_name, max_source_bytes, labels, is_module, typescript, mut strs)
     if !comp.ok {
         return .Err(comp.error)
     }
@@ -187,6 +195,7 @@ priv fn compiled_build(
     }
     let h: u64 = compiled_key_hash(is_module, labels, eff_name, code)
     let prog: ProgramData = move comp.program
+    if typescript { prog.source = code.clone() }
     if prog.source.len() > 0u64 {
         prog.line_starts = diag_build_line_starts(prog.source)
     }
@@ -195,6 +204,7 @@ priv fn compiled_build(
         strings: move tail_strings,
         is_module: is_module,
         labels: labels,
+        typescript: typescript,
         source_bytes: code.len(),
         source_hash: h,
     })
@@ -203,31 +213,25 @@ priv fn compiled_build(
 /// Compiles a script (`script.name`, `script.code`) into an immutable `ps.Compiled` reusable
 /// across fresh VMs.
 pub fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
-    let eff_name: str = if script.name.len() > 0u64 { script.name.clone() } else { "<program>" }
-    let lim_bytes: u64 = max_source_bytes ?? 262_144u64
-    if lim_bytes < 1u64 {
-        return .Err(ps.RunError {
-            kind: "InvalidLimit",
-            message: "maxSourceBytes must be a safe integer greater than or equal to 1.",
-            line: 0u32,
-            column: 0u32,
-            located: false,
-            suggestions: [],
-        })
-    }
-    match compiled_build(eff_name, script.code, false, labels, lim_bytes) {
-        .Ok(c) => .Ok(c),
-        .Err(d) => {
-            let formatted: Diagnostic = diag_format_parse_error(d, script.code, eff_name)
-            .Err(api_run_error_from_diag(formatted))
-        }
-    }
+    compile_source(script.name, script.code, false, labels, false, max_source_bytes)
+}
+
+pub fn ps.compile_ts_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+    compile_source(script.name, script.code, false, labels, true, max_source_bytes)
 }
 
 /// Compiles a synchronous module (`name`, `code` — top-level `await` refused, top-level `return`
 /// allowed) into an immutable `ps.Compiled` reusable across fresh VMs.
 pub fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
-    let eff_name: str = if name.len() > 0u64 { name.clone() } else { "<module>" }
+    compile_source(name, code, true, labels, false, max_source_bytes)
+}
+
+pub fn ps.compile_ts_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+    compile_source(name, code, true, labels, true, max_source_bytes)
+}
+
+priv fn compile_source(name: str, code: str, is_module: bool, labels: bool, typescript: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+    let eff_name: str = if name.len() > 0u64 { name.clone() } else if is_module { "<module>" } else { "<program>" }
     let lim_bytes: u64 = max_source_bytes ?? 262_144u64
     if lim_bytes < 1u64 {
         return .Err(ps.RunError {
@@ -239,7 +243,7 @@ pub fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: O
             suggestions: [],
         })
     }
-    match compiled_build(eff_name, code, true, labels, lim_bytes) {
+    match compiled_build_opts(eff_name, code, is_module, labels, typescript, lim_bytes) {
         .Ok(c) => .Ok(c),
         .Err(d) => {
             let formatted: Diagnostic = diag_format_parse_error(d, code, eff_name)

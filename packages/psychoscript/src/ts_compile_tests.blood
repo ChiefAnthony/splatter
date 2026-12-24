@@ -1,0 +1,49 @@
+namespace ps
+
+test "compiled TypeScript plugin returns structured items with and without label recompilation" {
+    let script = ps.Script {
+        name: "plugin.ts",
+        code: """
+interface Item { id: string; title: string; }
+function build(q: string): Item[] { return [{ id: "1", title: "hi " + q }]; }
+build("world");
+""",
+    }
+    assert ps.compile_script(script, false, .None).is_err()
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        for labels in [false, true] {
+            let .Ok(compiled) = ps.compile_ts_script(script, labels, .None) else { assert false; return }
+            let out = ps.run_pure_compiled(ps.run_spec_default(), compiled)
+            let .Done { value: .Array { items } } = out.result else { assert false; return }
+            assert items.len() == 1
+            let .Object { keys, values } = items[0] else { assert false; return }
+            assert keys.len() == 2 && keys[0] == "id" && keys[1] == "title"
+            let .Str { value: id, .. } = values[0] else { assert false; return }
+            let .Str { value: title, .. } = values[1] else { assert false; return }
+            assert id == "1" && title == "hi world"
+        }
+    }
+}
+
+test "checking a compiled TypeScript script keeps its language mode out of the JavaScript cache" {
+    let script = ps.Script { name: "check.ts", code: "const n: number = 2;" }
+    let .Ok(compiled) = ps.compile_ts_script(script, false, .None) else { assert false; return }
+    let spec = ps.run_spec_default()
+    spec.purpose = ps.Purpose.Check
+    provide { ps.NoHost, ps.InternalSecrets, ps.CodeStoreMem, std.sys.Clock.Live } {
+        assert ps.run_pure_compiled_cached(spec, compiled).result is .Done { .. }
+        assert ps.run_pure_cached(spec, script).result is .Failed { .. }
+    }
+}
+
+test "compiled TypeScript modules accept typed functions and reject top-level await" {
+    let code = "function double(n: number): number { return n * 2; } return double(2);"
+    let .Ok(compiled) = ps.compile_ts_module("double.ts", code, false, .None) else { assert false; return }
+    assert compiled.module_name() == "double.ts"
+    assert ps.compile_ts_module("async.ts", "const n: number = await f();", false, .None).is_err()
+}
+
+test "invalid TypeScript syntax returns a run error" {
+    let .Err(err) = ps.compile_ts_module("bad.ts", "const n: number = ;", false, .None) else { assert false; return }
+    assert err.kind == "ParseError"
+}
