@@ -13,10 +13,8 @@ cask "splatter" do
   app "Splatter.app"
   binary "#{appdir}/Splatter.app/Contents/MacOS/splatter"
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Splatter.app"],
-                   sudo: false
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Splatter.app"]
   end
 
   zap trash: [
