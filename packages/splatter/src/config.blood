@@ -1,0 +1,146 @@
+namespace splatter
+
+// macOS ANSI virtual key codes, indexed by lowercase ASCII letter.
+priv const LETTER_CODES: [u32; 26] = [
+    0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
+    45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
+]
+
+pub fn parse_hotkey_spec(spec: str) -> Option<HotkeySpec> {
+    let parts = std.text.ascii_lower_str(spec).split("+")
+    if parts.len() < 2 { return .None }
+    let hk = HotkeySpec { option: false }
+    let last = parts.len() - 1
+    for i in 0..last {
+        match parts[i].trim() {
+            "option" | "alt" if !hk.option => hk.option = true,
+            "cmd" | "command" if !hk.command => hk.command = true,
+            "ctrl" | "control" if !hk.control => hk.control = true,
+            "shift" if !hk.shift => hk.shift = true,
+            _ => return .None,
+        }
+    }
+    let key = parts[last].trim()
+    hk.key_code = match key {
+        "space" => 49,
+        "return" | "enter" => 36,
+        _ if key.len() == 1 && std.text.is_ascii_lower(key.byte(0)) =>
+            LETTER_CODES[(key.byte(0) - 'a').to_u64()],
+        _ => return .None,
+    }
+    .Some(hk)
+}
+
+pub fn format_hotkey_spec(hk: HotkeySpec) -> str {
+    let out = ""
+    if hk.control { out.push("ctrl+") }
+    if hk.option { out.push("option+") }
+    if hk.shift { out.push("shift+") }
+    if hk.command { out.push("cmd+") }
+    if out.is_empty() { return "" }
+    if hk.key_code == 49 { return "${out}space" }
+    if hk.key_code == 36 { return "${out}return" }
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..alphabet.len() {
+        if LETTER_CODES[i] == hk.key_code {
+            out.push(alphabet[i..i+1])
+            return out
+        }
+    }
+    ""
+}
+
+pub fn parse_hex_rgb(text: str) -> Option<u32> {
+    let start: u64 = if text.starts_with("#") { 1 } else if text.starts_with("0x") || text.starts_with("0X") { 2 } else { 0 }
+    if text.len() != start + 6 { return .None }
+    let rgb: u32 = 0
+    for i in start..text.len() {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        rgb = rgb * 16 + n.to_u32()
+    }
+    .Some(rgb)
+}
+
+pub fn format_hex_rgb(rgb: u32) -> str {
+    let out = "#"
+    let digits = "0123456789ABCDEF"
+    let divisor: u32 = 0x100000
+    while divisor > 0 {
+        let n = ((rgb / divisor) % 16).to_u64()
+        out.push(digits[n..n+1])
+        divisor /= 16
+    }
+    out
+}
+
+priv fn config_number(doc: toml.Value, key: str, fallback: f32, opacity: bool) -> f32 {
+    let value = doc.get_float(key) ?? (doc.get_int(key) ?? -1).to_f64()
+    if value < 0.0 || (opacity && value > 1.0) || !std.f32.is_finite(value.to_f32()) {
+        return fallback
+    }
+    value.to_f32()
+}
+
+pub fn parse_config_toml(text: str) -> SplatterConfig {
+    let doc = toml.parse(text) ?? return SplatterConfig {}
+    let cfg = SplatterConfig {}
+    cfg.liquid_glass = doc.get_bool("liquid_glass") ?? cfg.liquid_glass
+    if doc.get_str("glass_tint_rgb") is .Some(hex) {
+        cfg.glass_tint_rgb = parse_hex_rgb(hex) ?? cfg.glass_tint_rgb
+    } else if doc.get_int("glass_tint_rgb") is .Some(rgb) {
+        if rgb >= 0 && rgb <= 0xFFFFFF { cfg.glass_tint_rgb = rgb.to_u32() }
+    }
+    cfg.glass_tint_alpha = config_number(doc, "glass_tint_alpha", cfg.glass_tint_alpha, true)
+    cfg.glass_opacity = config_number(doc, "glass_opacity", cfg.glass_opacity, true)
+    cfg.frost_opacity = config_number(doc, "frost_opacity", cfg.frost_opacity, true)
+    cfg.corner_radius = config_number(doc, "corner_radius", cfg.corner_radius, false)
+    if doc.get_int("max_results") is .Some(count) {
+        if count > 0 { cfg.max_results = count.to_u64() }
+    }
+    if doc.get_str("hotkey") is .Some(spec) {
+        cfg.hotkey = parse_hotkey_spec(spec) ?? cfg.hotkey
+    }
+    cfg.plugins_dir = doc.get_str("plugins_dir") ?? ""
+    cfg
+}
+
+priv fn config_decimal(value: f32) -> str {
+    let out = ""
+    std.text.push_f32_shortest(mut out, value)
+    out
+}
+
+pub fn encode_config_toml(cfg: SplatterConfig) -> str {
+    let out = "liquid_glass = ${cfg.liquid_glass}\n"
+    out.push("glass_tint_rgb = \"${format_hex_rgb(cfg.glass_tint_rgb)}\"\n")
+    out.push("glass_tint_alpha = ${config_decimal(cfg.glass_tint_alpha)}\n")
+    out.push("glass_opacity = ${config_decimal(cfg.glass_opacity)}\n")
+    out.push("frost_opacity = ${config_decimal(cfg.frost_opacity)}\n")
+    out.push("corner_radius = ${config_decimal(cfg.corner_radius)}\n")
+    out.push("max_results = ${cfg.max_results}\n")
+    out.push("hotkey = \"${format_hotkey_spec(cfg.hotkey)}\"\n")
+    let path = std.bytes.Bytes.new()
+    std.json.push_str_with(mut path, cfg.plugins_dir, std.json.PutStrOptions { escape_del: true })
+    let quoted = path.to_str() ?? "\"\""
+    out.push("plugins_dir = $quoted\n")
+    out
+}
+
+pub fn load_config(path: str) -> SplatterConfig needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    parse_config_toml(text)
+}
+
+pub fn save_config(path: str, cfg: SplatterConfig) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    try {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.write_text(path, encode_config_toml(cfg))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn toggle_liquid_glass(mut cfg: SplatterConfig) -> bool {
+    cfg.liquid_glass = !cfg.liquid_glass
+    cfg.liquid_glass
+}

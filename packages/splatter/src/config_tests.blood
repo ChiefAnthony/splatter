@@ -1,0 +1,91 @@
+namespace splatter
+
+test "TOML preserves all launcher preferences and escaped paths" {
+    let cfg = SplatterConfig {
+        liquid_glass: false,
+        glass_tint_rgb: 0x0512EF,
+        glass_tint_alpha: 0.12345678,
+        glass_opacity: 0.94,
+        frost_opacity: 0.35,
+        corner_radius: 12.5,
+        max_results: 21,
+        hotkey: HotkeySpec { option: false, key_code: 40, shift: true, control: true },
+        plugins_dir: "/Users/Jo/\"custom\"\\工具\nplugins",
+    }
+    assert parse_config_toml(encode_config_toml(cfg)) == cfg
+}
+
+test "invalid fields retain defaults without dropping valid settings" {
+    assert parse_config_toml("hotkey = [") == SplatterConfig {}
+    let text = "liquid_glass = false\nglass_tint_rgb = 123456\nhotkey = 'oops'\nmax_results = -2\nglass_opacity = 2\nfrost_opacity = 'bad'\ncorner_radius = 8\n"
+    assert parse_config_toml(text) == SplatterConfig {
+        liquid_glass: false, glass_tint_rgb: 123456, corner_radius: 8.0,
+    }
+}
+
+test "glass toggle switches between configured material and off" {
+    let cfg = SplatterConfig {}
+    let active = glass_knobs_for(cfg)
+    assert active.tint_rgb == BLOOD_BURGUNDY_HEX
+    assert active.tint_alpha == cfg.glass_tint_alpha
+    assert active.glass_opacity == cfg.glass_opacity
+    assert active.frost_opacity == cfg.frost_opacity
+    assert active.corner_radius == cfg.corner_radius
+    assert active.style is .Regular
+    assert active.appearance is .Dark
+    let glass = root_panel_style(cfg)
+    assert (glass.bg ?? ui.Color.clear()).a < 1.0
+    assert !toggle_liquid_glass(mut cfg)
+    let disabled = glass_knobs_for(cfg)
+    let off = ui.GlassKnobs.off()
+    assert disabled.glass_opacity == off.glass_opacity
+    assert disabled.frost_opacity == off.frost_opacity
+    assert disabled.tint_alpha == off.tint_alpha
+    assert disabled.tint_rgb == off.tint_rgb
+    assert disabled.corner_radius == off.corner_radius
+    let solid = root_panel_style(cfg)
+    assert solid.bg == .Some(ui.Color.from_rgb(BLOOD_SURFACE_HEX, 1.0))
+    assert solid.border == .Some(ui.Color.from_rgb(BLOOD_BORDER_HEX, 1.0))
+    assert solid.border_w == 1.0
+    assert toggle_liquid_glass(mut cfg)
+    assert cfg.liquid_glass
+}
+
+test "hotkeys normalize aliases and round trip Mac virtual codes" {
+    assert parse_hotkey_spec("option+space") == .Some(HotkeySpec {})
+    assert parse_hotkey_spec("ALT+Space") == .Some(HotkeySpec {})
+    assert format_hotkey_spec(HotkeySpec {}) == "option+space"
+    assert parse_hotkey_spec("cmd+space") == .Some(HotkeySpec { option: false, command: true })
+    let chord = HotkeySpec { option: false, control: true, shift: true, key_code: 40 }
+    assert parse_hotkey_spec("ctrl+shift+k") == .Some(chord)
+    assert parse_hotkey_spec(format_hotkey_spec(chord)) == .Some(chord)
+    assert parse_hotkey_spec("command+enter") == .Some(HotkeySpec { option: false, command: true, key_code: 36 })
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..letters.len() {
+        let key = letters[i..i+1]
+        let spec = "option+$key"
+        assert format_hotkey_spec(parse_hotkey_spec(spec) ?? HotkeySpec {}) == spec
+    }
+    for invalid in ["", "space", "+k", "ctrl++k", "alt+option+k", "meta+k", "cmd+unknown"] {
+        assert parse_hotkey_spec(invalid).is_none()
+    }
+}
+
+test "RGB parsing accepts six hex digits with optional prefix" {
+    assert parse_hex_rgb("#3A0D16") == .Some(BLOOD_BURGUNDY_HEX)
+    assert parse_hex_rgb("0xDC1F3A") == .Some(BLOOD_CRIMSON_HEX)
+    assert parse_hex_rgb("e8324c") == .Some(BLOOD_KICK_HEX)
+    assert parse_hex_rgb("invalid").is_none()
+    assert parse_hex_rgb("FFGG00").is_none()
+    assert format_hex_rgb(0x000ABC) == "#000ABC"
+}
+
+test "config saves to a new directory and missing files use defaults" {
+    provide { std.sys.MemFs } {
+        let path = "/home/me/.config/splatter/config.toml"
+        assert load_config(path) == SplatterConfig {}
+        let cfg = SplatterConfig { liquid_glass: false, plugins_dir: "/home/me/plugins" }
+        assert save_config(path, cfg)
+        assert load_config(path) == cfg
+    }
+}
