@@ -1,6 +1,6 @@
 cask "splatter" do
   version "0.1.0"
-  sha256 "1af8e96340b8918808247d3d634445ed283f429d1d3b44626623b35935122d62"
+  sha256 "7030bfbfab9dae4e0ccff609f28b35a520f4fbd2ca02d1bd95e310366644c59f"
 
   url "https://github.com/ChiefAnthony/splatter/releases/download/v#{version}/Splatter-#{version}-macos-arm64.tar.gz"
   name "Splatter"

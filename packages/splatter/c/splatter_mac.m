@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 
 static int g_reopen_fds[2] = {-1, -1};
@@ -331,13 +333,32 @@ static int64_t splatter_resource_dir(NSString *name, uint8_t *out_buf, size_t ou
         if (!out_buf || out_cap == 0) {
             return -1;
         }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dir = nil;
         NSString *res = [[NSBundle mainBundle] resourcePath];
-        if (!res || res.length == 0) {
-            return -2;
+        if (res && res.length > 0) {
+            NSString *cand = [res stringByAppendingPathComponent:name];
+            BOOL is_dir = NO;
+            if ([fm fileExistsAtPath:cand isDirectory:&is_dir] && is_dir) {
+                dir = cand;
+            }
         }
-        NSString *dir = [res stringByAppendingPathComponent:name];
-        BOOL is_dir = NO;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:dir isDirectory:&is_dir] || !is_dir) {
+        // When launched via a symlink outside .app/Contents/MacOS, mainBundle resolves the symlink dir.
+        if (!dir) {
+            char raw[PATH_MAX];
+            char resolved[PATH_MAX];
+            uint32_t cap = sizeof(raw);
+            if (_NSGetExecutablePath(raw, &cap) == 0 && realpath(raw, resolved) != NULL) {
+                NSString *exe = [NSString stringWithUTF8String:resolved];
+                NSString *contents = [[exe stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+                NSString *cand = [[contents stringByAppendingPathComponent:@"Resources"] stringByAppendingPathComponent:name];
+                BOOL is_dir = NO;
+                if ([fm fileExistsAtPath:cand isDirectory:&is_dir] && is_dir) {
+                    dir = cand;
+                }
+            }
+        }
+        if (!dir) {
             return -3;
         }
         NSData *data = [dir dataUsingEncoding:NSUTF8StringEncoding];
