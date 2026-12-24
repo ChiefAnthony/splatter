@@ -1,0 +1,8 @@
+.blood/
+**/.blood/
+.worktrees/
+build/
+dist/
+*.o
+*.dylib
+.DS_Store

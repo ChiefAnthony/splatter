@@ -1,0 +1,9 @@
+namespace splatter
+
+pub fn default_config() -> SplatterConfig {
+    SplatterConfig {}
+}
+
+pub fn main() -> u8 {
+    0
+}
