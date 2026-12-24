@@ -1,27 +1,32 @@
 namespace splatter
 
-priv fn builtin(id: str, title: str, subtitle: str, keywords: str, move action: Action) -> CommandItem {
+priv fn builtin_icon(id: str, title: str, subtitle: str, keywords: str, icon: str, move action: Action) -> CommandItem {
     CommandItem {
         id: id.clone(), title: title.clone(), subtitle: subtitle.clone(), keywords: keywords.clone(),
-        icon_path: "", source: .Builtin, action: move action
+        icon_path: icon.clone(), source: .Builtin, action: move action
     }
+}
+
+priv fn builtin(id: str, title: str, subtitle: str, keywords: str, move action: Action) -> CommandItem {
+    builtin_icon(id, title, subtitle, keywords, "sparkles", move action)
 }
 
 pub fn core_builtins(liquid_glass_on: bool) -> Vec<CommandItem> {
     let state = if liquid_glass_on { "Currently On — switch to Opaque Blood" }
         else { "Currently Off — switch to Liquid Glass" }
     [
-        builtin("builtin:toggle_glass", "Toggle Liquid Glass", state,
-            "glass theme liquid blood opaque appearance ui", .ToggleGlass),
-        builtin("builtin:reload_index", "Reload Applications", "Rescan app roots and plugins",
-            "refresh reload rescan index apps plugins", .ReloadIndex),
-        builtin("builtin:open_config", "Open Splatter Config", "Open ~/.config/splatter",
-            "config settings toml preferences directory", .OpenConfigDir),
-        builtin("builtin:quit", "Quit Splatter", "Exit background launcher",
-            "quit exit close stop", .QuitApp)
+        builtin_icon("builtin:toggle_glass", "Toggle Liquid Glass", state,
+            "glass theme liquid blood opaque appearance ui", "sparkles", .ToggleGlass),
+        builtin_icon("builtin:reload_index", "Reload Applications", "Rescan app roots and plugins",
+            "refresh reload rescan index apps plugins", "arrow.clockwise", .ReloadIndex),
+        builtin_icon("builtin:open_config", "Open Splatter Config", "Open ~/.config/splatter",
+            "config settings toml preferences directory", "gearshape", .OpenConfigDir),
+        builtin_icon("builtin:quit", "Quit Splatter", "Exit background launcher",
+            "quit exit close stop", "power", .QuitApp)
     ]
 }
 
+@derive(Copy)
 priv struct MathCursor {
     at: u64 = 0
     has_operator: bool = false
@@ -46,7 +51,7 @@ priv fn MathCursor.number(mut p: MathCursor, expr: str) -> Option<f64> {
         p.at += 1
     }
     if start == p.at { return .None }
-    let value = std.num.parse_f64(expr[start..p.at]) catch { _ => return .None }
+    let value = std.num.parse_f64(expr[start..p.at]) catch { std.Malformed { .. } => return .None }
     if !value.is_finite() { return .None }
     .Some(value)
 }
@@ -103,6 +108,6 @@ pub fn eval_inline_math(query: str) -> Option<CommandItem> {
     std.text.push_f64_trimmed(mut text, value, 12)
     if value == 0.0 { text = "0" }
     else if text == "0" || text == "-0" { text = std.text.fmt_f64_sci(value, 12) }
-    .Some(builtin("builtin:calc", text, "$expr — Copy result", "calc math calculator",
+    .Some(builtin_icon("builtin:calc", text, "$expr — Copy result", "calc math calculator", "equal.circle",
         .CopyText { text: text.clone() }))
 }

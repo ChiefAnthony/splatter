@@ -6,6 +6,7 @@ extern service SplatterMacSys {
     fn launch_app(path: [u8]) -> i32 = "splatter_mac_launch_app"
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
     fn read_clipboard(mut out_buf: [u8]) -> i64 = "splatter_mac_read_clipboard"
+    fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
 }
 
 @derive(Eq, Show)
@@ -20,7 +21,6 @@ priv const CLIPBOARD_INITIAL_BYTES: u64 = 512u64
 priv const CLIPBOARD_MAX_BYTES: u64 = 1048576u64
 priv const ERR_OVERFLOW: i64 = -4i64
 
-/// Callers wire `SplatterMacSys` at the entry: `needs { SplatterMacSys }` on `main`, or `provide { SplatterMacSys } { .. }` in tests and helpers.
 pub fn frontmost_pid() -> i32 needs { SplatterMacSys } {
     SplatterMacSys.frontmost_pid()
 }
@@ -96,6 +96,34 @@ pub fn clipboard_read() -> Option<str> needs { SplatterMacSys } {
             std.Malformed { .. } => return .None
         }
         return .Some(move text)
+    }
+    .None
+}
+
+pub fn bundle_plugins_dir() -> Option<str> needs { SplatterMacSys } {
+    let cap: u64 = META_INITIAL_BYTES
+    while cap <= META_MAX_BYTES {
+        let raw = std.bytes.Bytes.zeroed(cap)
+        let dst: [u8] = raw.slice_mut(0u64, cap)
+        let n: i64 = SplatterMacSys.bundle_plugins_dir(mut dst)
+        if n == ERR_OVERFLOW {
+            cap = cap * 2u64
+            continue
+        }
+        if n <= 0i64 {
+            return .None
+        }
+        let len: u64 = n.to_u64()
+        if len > cap {
+            return .None
+        }
+        let bytes: [u8] = raw.view_range(0u64, len)
+        let path: str = try {
+            std.bytes.to_str(bytes)?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(move path)
     }
     .None
 }

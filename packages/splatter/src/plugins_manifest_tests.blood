@@ -1,11 +1,7 @@
 namespace splatter
 
 priv fn parse_maybe(text: str) -> Option<PluginManifest> {
-    try {
-        .Some(parse_plugin_manifest(text)?)
-    } catch {
-        _ => .None
-    }
+    (try parse_plugin_manifest(text)).ok()
 }
 
 priv fn parse_error(text: str) -> Option<ManifestError> {

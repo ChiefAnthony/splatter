@@ -13,7 +13,7 @@ test "blank search orders by frecency then title and id before limiting" {
     assert hits[1].item.id == "a"
     assert hits[2].item.id == "b"
     assert hits[0].match_positions.is_empty()
-    assert rank_catalog("a", items, { id => 0 }, 0).is_empty()
+    assert rank_catalog("a", items, { _id => 0 }, 0).is_empty()
 }
 
 test "title matches lead metadata hits and retain highlight offsets" {

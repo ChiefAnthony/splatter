@@ -10,7 +10,6 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.inbox", source: .Blood }
-        Dep { name: "objc", source: .Blood, allow_ffi: true }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "kv", source: .Blood, caps: [.Fs] }

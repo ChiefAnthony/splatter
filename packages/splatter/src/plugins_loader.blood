@@ -131,7 +131,7 @@ priv fn loader_parse_kv(text: str, mut storage: Map<str, str>) {
 priv fn loader_load_storage(storage_dir: str, plugin_id: str, mut state: PluginHostState) needs { std.sys.Fs } {
     if storage_dir.len() == 0u64 { return }
     let path: str = std.path.join(storage_dir, "${plugin_id}.kv")
-    let exists: bool = std.sys.Fs.exists(path.clone()) ?? false
+    let exists: bool = std.sys.Fs.exists(path) ?? false
     if !exists { return }
     let content: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -162,7 +162,7 @@ priv fn loader_compile(manifest: PluginManifest, source_code: str, is_ts: bool) 
 }
 
 priv fn loader_load_plugin(dir: str, storage_dir: str) -> Result<PluginEntry, str> needs { std.sys.Fs } {
-    let toml_path: str = std.path.join(dir.clone(), "plugin.toml")
+    let toml_path: str = std.path.join(dir, "plugin.toml")
     let toml_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(toml_path)?)
     } catch {
@@ -174,7 +174,7 @@ priv fn loader_load_plugin(dir: str, storage_dir: str) -> Result<PluginEntry, st
         .None => return .Err("${dir}: cannot read plugin.toml"),
     }
     let parsed: Result<PluginManifest, str> = try {
-        .Ok(parse_plugin_manifest(toml_text.clone())?)
+        .Ok(parse_plugin_manifest(toml_text)?)
     } catch {
         e => .Err("${dir}: invalid plugin.toml: ${e}"),
     }
@@ -182,7 +182,7 @@ priv fn loader_load_plugin(dir: str, storage_dir: str) -> Result<PluginEntry, st
         .Ok(m) => m,
         .Err(msg) => return .Err(msg),
     }
-    let entry_path: str = std.path.join(dir.clone(), manifest.entry.clone())
+    let entry_path: str = std.path.join(dir, manifest.entry)
     let source_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(entry_path)?)
     } catch {
@@ -194,12 +194,12 @@ priv fn loader_load_plugin(dir: str, storage_dir: str) -> Result<PluginEntry, st
         .None => return .Err("${manifest.id}: cannot read entry ${manifest.entry}"),
     }
     let is_ts: bool = manifest.entry.ends_with(".ts")
-    let compiled: ps.Compiled = match loader_compile(manifest, source_code.clone(), is_ts) {
+    let compiled: ps.Compiled = match loader_compile(manifest, source_code, is_ts) {
         .Ok(c) => c,
         .Err(msg) => return .Err(msg),
     }
     let state: PluginHostState = plugin_host_state_new()
-    loader_load_storage(storage_dir, manifest.id.clone(), mut state)
+    loader_load_storage(storage_dir, manifest.id, mut state)
     let source_hash: u64 = loader_fnv1a64(source_code)
     .Ok(PluginEntry {
         plugin: LoadedPlugin {
@@ -237,8 +237,9 @@ pub fn PluginRegistry.plugin_errors(r#self: PluginRegistry) -> Vec<str> {
 pub fn PluginRegistry.discover(mut r#self: PluginRegistry, dirs: [str]) needs { std.sys.Fs } {
     for di in 0..dirs.len() {
         let dir: str = dirs[di].clone()
+        let storage_dir: str = r#self.storage_dir.clone()
         let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
-            .Some(std.sys.Fs.list(dir.clone())?)
+            .Some(std.sys.Fs.list(dir)?)
         } catch {
             std.sys.IoError { .. } => .None,
         }
@@ -248,23 +249,23 @@ pub fn PluginRegistry.discover(mut r#self: PluginRegistry, dirs: [str]) needs { 
         }
         for child in listed {
             if !(child.kind is .Dir | .Symlink) { continue }
-            let plugin_dir: str = std.path.join(dir.clone(), child.name.clone())
-            let toml_path: str = std.path.join(plugin_dir.clone(), "plugin.toml")
+            let plugin_dir: str = std.path.join(dir, child.name)
+            let toml_path: str = std.path.join(plugin_dir, "plugin.toml")
             let has_toml: bool = std.sys.Fs.exists(toml_path) ?? false
             if !has_toml { continue }
-            match loader_load_plugin(plugin_dir, r#self.storage_dir.clone()) {
+            match loader_load_plugin(plugin_dir, storage_dir) {
                 .Ok(entry) => {
                     let id: str = entry.plugin.manifest.id.clone()
-                    let replaced: bool = false
-                    for i in 0..r#self.entries.len() {
+                    let replaced: bool = for i in 0..r#self.entries.len() {
                         if r#self.entries[i].plugin.manifest.id == id {
                             r#self.entries[i] = entry.clone()
-                            replaced = true
-                            break
+                            break true
                         }
+                    } else {
+                        false
                     }
                     if !replaced {
-                        r#self.entries.push(entry.clone())
+                        r#self.entries.push(entry)
                     }
                 }
                 .Err(msg) => r#self.errors.push(msg),
@@ -299,7 +300,7 @@ pub fn PluginRegistry.reload_if_changed(mut r#self: PluginRegistry) -> u64 needs
         let new_hash: u64 = loader_fnv1a64(new_source)
         if new_hash == old_hash && old_source == new_source { continue }
         let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
-        match loader_compile(manifest, new_source.clone(), is_ts) {
+        match loader_compile(manifest, new_source, is_ts) {
             .Ok(c) => {
                 r#self.entries[i].plugin.source_code = new_source
                 r#self.entries[i].plugin.source_hash = new_hash
@@ -335,18 +336,28 @@ pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboar
         let keyword: str = r#self.entries[i].plugin.manifest.keyword.clone()
         let name: str = r#self.entries[i].plugin.manifest.name.clone()
         if !loader_matches_query(keyword, name, trimmed) { continue }
-        let compiled: ps.Compiled = match r#self.entries[i].compiled.clone() {
-            .Some(c) => c,
-            .None => continue,
-        }
         let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
-        let result: Result<Vec<CommandItem>, str> = plugin_eval_compiled(
-            manifest.clone(),
-            compiled,
-            query,
-            clipboard_text,
-            mut r#self.entries[i].host_state,
-        )
+        let result: Result<Vec<CommandItem>, str> = match r#self.entries[i].compiled.clone() {
+            .Some(compiled) => plugin_eval_compiled(
+                manifest,
+                compiled,
+                query,
+                clipboard_text,
+                mut r#self.entries[i].host_state,
+            ),
+            .None => {
+                let src = r#self.entries[i].plugin.source_code.clone()
+                let is_ts = r#self.entries[i].is_ts
+                plugin_eval_source(
+                    manifest,
+                    src,
+                    is_ts,
+                    query,
+                    clipboard_text,
+                    mut r#self.entries[i].host_state,
+                )
+            }
+        }
         match result {
             .Ok(found) => {
                 for item in move found {
@@ -374,7 +385,7 @@ pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, act
     }
     let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
     let result: Result<Action, str> = plugin_eval_action(
-        manifest.clone(),
+        manifest,
         compiled,
         action_id,
         payload,
@@ -383,7 +394,7 @@ pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, act
     )
     if r#self.entries[i].host_state.storage_dirty && r#self.storage_dir.len() > 0u64 {
         let dir: str = r#self.storage_dir.clone()
-        let path: str = std.path.join(dir.clone(), "${manifest.id}.kv")
+        let path: str = std.path.join(dir, "${manifest.id}.kv")
         let text: str = loader_format_kv(r#self.entries[i].host_state.storage)
         let saved: bool = try {
             std.sys.Fs.make_dir_all(dir)?

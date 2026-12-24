@@ -1,9 +1,266 @@
 namespace splatter
 
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Launcher
+}
+
+pub struct SplatterRuntime {
+    pub core: CoreApp
+    pub plugins: PluginRegistry
+    pub plugin_dirs: Vec<str>
+    pub styled_once: bool
+    pub needs_glass_sync: bool
+    pub needs_recenter: bool
+}
+
 pub fn default_config() -> SplatterConfig {
     SplatterConfig {}
 }
 
-pub fn main() -> u8 {
-    0
+pub fn default_plugin_storage_dir(home: str) -> str {
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(home, ".local/share/splatter/plugin-storage")
+}
+
+pub fn resolve_plugin_dirs(home: str, cfg: SplatterConfig, bundled_dir: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if bundled_dir is .Some(bdir) {
+        if !bdir.is_empty() && (std.sys.Fs.exists(bdir) ?? false) {
+            dirs.push(bdir.clone())
+        }
+    } else if std.sys.Fs.exists("plugins") ?? false {
+        dirs.push("plugins")
+    }
+    if !cfg.plugins_dir.is_empty() {
+        dirs.push(cfg.plugins_dir.clone())
+    } else if !home.is_empty() {
+        dirs.push(std.path.join(home, ".config/splatter/plugins"))
+    }
+    dirs
+}
+
+pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.Fs, SplatterMacSys } {
+    let core = new_core_app(home, now_ts)
+    let dirs = resolve_plugin_dirs(home, core.cfg, bundle_plugins_dir())
+    let plugins = PluginRegistry.new()
+    plugins.set_storage_dir(default_plugin_storage_dir(home))
+    plugins.discover(dirs.view_of())
+    SplatterRuntime {
+        core
+        plugins
+        plugin_dirs: dirs
+        styled_once: false
+        needs_glass_sync: false
+        needs_recenter: true
+    }
+}
+
+pub fn refresh_plugins_for_query(mut rt: SplatterRuntime, clipboard: str, now_ts: u64) needs { std.sys.Clock } {
+    let trimmed = rt.core.panel.query.trim()
+    if trimmed.is_empty() {
+        set_plugin_items(mut rt.core, [], now_ts)
+        return
+    }
+    let items = rt.plugins.query_all(rt.core.panel.query, clipboard)
+    set_plugin_items(mut rt.core, move items, now_ts)
+}
+
+pub fn dispatch_runtime_action(
+    mut rt: SplatterRuntime,
+    action: Action,
+    now_ts: u64,
+) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+    if action is .RunPluginAction { plugin_id, action_id, payload } {
+        record_item_use(mut rt.core, "plugin:$plugin_id:$action_id", now_ts)
+        let clip = clipboard_read() ?? ""
+        let follow = rt.plugins.run_action(plugin_id, action_id, payload, clip)
+        if !(follow is .RunPluginAction { .. }) && !(follow is .Noop) {
+            execute_core_action(mut rt.core, follow, now_ts, { _, _, _ => () })
+        } else {
+            rt.core.panel.visible = false
+        }
+        return
+    }
+    if action is .ReloadIndex {
+        rt.plugins = PluginRegistry.new()
+        rt.plugins.discover(rt.plugin_dirs.view_of())
+    }
+    if action is .ToggleGlass {
+        rt.needs_glass_sync = true
+    }
+    execute_core_action(mut rt.core, action, now_ts, { _, _, _ => () })
+}
+
+pub fn step_runtime_msg(
+    mut rt: SplatterRuntime,
+    move msg: PanelMsg,
+    now_ts: u64,
+) needs { std.sys.Fs, std.sys.Clock, SplatterMacSys, ui.desktop.Host } {
+    let query_updated = match msg {
+        .QueryChanged(_) | .SetQuery(_) => true,
+        _ => false,
+    }
+    let hotkey_opening = match msg {
+        .HotkeyPressed => !rt.core.panel.visible,
+        _ => false,
+    }
+    if hotkey_opening {
+        rt.core.prev_pid = frontmost_pid()
+        let _ = rt.plugins.reload_if_changed()
+        rt.needs_recenter = true
+    }
+    let action = handle_core_msg(mut rt.core, move msg, now_ts)
+    if query_updated {
+        let clip = clipboard_read() ?? ""
+        refresh_plugins_for_query(mut rt, clip, now_ts)
+    } else if hotkey_opening {
+        let clip = clipboard_read() ?? ""
+        refresh_plugins_for_query(mut rt, clip, now_ts)
+    }
+    if action is .Some(act) {
+        dispatch_runtime_action(mut rt, act, now_ts)
+    }
+}
+
+priv fn center_window_on_pointer_display(mut win: ui.Window) needs { ui.WindowHost } {
+    let .Some(metrics) = ui.Window.display_at_pointer(win) else { return }
+    let rect = ui.DisplayMetrics.visible_rect(metrics)
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return
+    }
+    let x = rect.x + (rect.w - PANEL_WIDTH) * 0.5
+    let y = if ui.DisplayMetrics.top_left_origin(metrics) {
+        rect.y + (rect.h - PANEL_HEIGHT) * 0.24
+    } else {
+        rect.y + (rect.h - PANEL_HEIGHT) * 0.68
+    }
+    let _ = ui.Window.set_panel_origin(mut win, x, y)
+}
+
+priv fn run_smoke_check(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SplatterMacSys, ui.desktop.Host } {
+    let now_ts = unix_epoch_secs()
+    let rt = build_runtime(home, now_ts)
+    let apps_count = rt.core.app_items.len()
+    let plugins_count = rt.plugins.len()
+    let initial_plugin_rows = rt.core.panel.plugin_row_count()
+
+    step_runtime_msg(mut rt, .SetQuery("128 * 64"), now_ts)
+    let math_ok = if rt.core.panel.results.get_view(0u64) is .Some(top) {
+        top.item.title == "8192"
+    } else {
+        false
+    }
+
+    step_runtime_msg(mut rt, .SetQuery("gh blood"), now_ts)
+    let plugin_query_rows = rt.core.panel.plugin_row_count()
+    let plugin_err_count = rt.plugins.plugin_errors().len()
+
+    let glass_before = rt.core.cfg.liquid_glass
+    let _ = toggle_core_glass(mut rt.core, now_ts)
+    let glass_after = rt.core.cfg.liquid_glass
+
+    let report = "splatter smoke ok: apps=$apps_count plugins=$plugins_count plugin_errors=$plugin_err_count empty_plugin_rows=$initial_plugin_rows math_8192=$math_ok gh_plugin_rows=$plugin_query_rows glass_toggled=${glass_before != glass_after}\n"
+    let _ = try { std.sys.Stdio.write_out(report)?; true } catch { std.sys.IoError { .. } => false }
+    if !math_ok || glass_before == glass_after || initial_plugin_rows != 0u64 || plugin_err_count != 0u64 {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn PanelState.plugin_row_count(s: PanelState) -> u64 {
+    let n: u64 = 0u64
+    for r in s.results {
+        if r.item.source is .Plugin {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn run_desktop(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SplatterMacSys, ui.WindowHost, ui.desktop.Host } {
+    let now_ts = unix_epoch_secs()
+    let rt = build_runtime(home, now_ts)
+    let watcher = open_app_watcher(rt.core.app_roots.view_of())
+    defer {
+        if move watcher is .Some(w) {
+            close_app_watcher(move w)
+        }
+    }
+
+    let runner = ui.app.Runner.open<WinId, PanelMsg>()
+    defer runner.close()
+    runner.set_quit_policy(.Explicit)
+
+    while runner.next(
+        mut rt,
+        { state, mut sh =>
+            let spec = if state.core.panel.visible { core_panel_spec() } else { core_panel_spec_for(false) }
+            sh.window_with(.Launcher, "Splatter", spec)
+            sh.on_change({ info =>
+                if !info.focused { PanelMsg.Blur } else { PanelMsg.SetQuery(state.core.panel.query.clone()) }
+            })
+        },
+        { _id, state, mut v =>
+            draw_core_panel(state.core, mut v)
+        },
+        { mut state, move msg, mut cmds =>
+            let ts = unix_epoch_secs()
+            if msg is .Blur && !state.core.panel.visible {
+                return
+            }
+            let was_visible = state.core.panel.visible
+            step_runtime_msg(mut state, move msg, ts)
+            if !was_visible && state.core.panel.visible {
+                cmds.focus(ui.key("query_field"))
+            }
+            if state.core.should_quit {
+                cmds.quit()
+            }
+        },
+    ) {
+        if !rt.styled_once {
+            let applied = runner.with_window(.Launcher, { mut win =>
+                apply_window_style(rt.core, mut win)
+                center_window_on_pointer_display(mut win)
+            })
+            if applied {
+                rt.styled_once = true
+                rt.needs_recenter = false
+            }
+        } else {
+            if rt.needs_glass_sync {
+                let _ = runner.with_window(.Launcher, { mut win =>
+                    let _ = ui.Window.set_glass(mut win, glass_knobs_for(rt.core.cfg))
+                })
+                rt.needs_glass_sync = false
+            }
+            if rt.needs_recenter && rt.core.panel.visible {
+                let _ = runner.with_window(.Launcher, { mut win =>
+                    center_window_on_pointer_display(mut win)
+                })
+                rt.needs_recenter = false
+            }
+        }
+        if rt.core.should_quit {
+            runner.request_quit()
+            break
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { SplatterMacSys, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let args = std.os.args()
+        for a in args {
+            if a == "--smoke" {
+                return run_smoke_check(home)
+            }
+        }
+        run_desktop(home)
+    }
 }

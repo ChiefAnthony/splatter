@@ -25,11 +25,6 @@ pub enum PanelMsg {
     Dismiss
 }
 
-priv struct HighlightSpan {
-    text: str
-    matched: bool
-}
-
 priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
     let .Some(ranked) = state.results.get_cloned(ix) else { return .None }
     .Some(ranked.item.action)
@@ -116,62 +111,18 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
     }
 }
 
-priv fn highlight_spans(title: str, positions: Vec<u64>) -> Vec<HighlightSpan> {
-    let spans: Vec<HighlightSpan> = []
-    let mask: Vec<u8> = []
-    let n = title.len()
-    let i: u64 = 0
-    while i < n {
-        mask.push(0u8)
-        i += 1
-    }
-    for p in positions {
-        if p < n { mask[p] = 1u8 }
-    }
-    let cur: str = ""
-    let cur_on = false
-    let have = false
-    let at: u64 = 0
-    while at < n {
-        let c = std.text.decode_char(title, at)
-        let on = mask[at] != 0u8
-        if have && on != cur_on {
-            spans.push(HighlightSpan { text: cur.clone(), matched: cur_on })
-            cur = ""
-        }
-        cur.push_char(c.c)
-        cur_on = on
-        have = true
-        at += c.len
-    }
-    if have {
-        spans.push(HighlightSpan { text: move cur, matched: cur_on })
-    }
-    spans
-}
-
 pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
     let liquid = state.liquid_glass
     let radius = state.corner_radius
-    let panel_bg: ui.Color = if liquid {
-        ui.Color.from_rgb(state.glass_tint_rgb, state.glass_tint_alpha)
-    } else {
-        ui.Color.from_rgb(0x191816u32, 1.0)
-    }
-    let border_col: Option<ui.Color> = if liquid {
-        .None
-    } else {
-        .Some(ui.Color.from_rgb(0x383531u32, 1.0))
-    }
-    let border_w: f32 = if liquid { 0.0 } else { 1.0 }
-
+    let base_panel = root_panel_style(SplatterConfig {
+        liquid_glass: liquid
+        corner_radius: radius
+        glass_tint_rgb: state.glass_tint_rgb
+        glass_tint_alpha: state.glass_tint_alpha
+    })
     let panel_style = v.style(ui.Style {
-        bg: .Some(panel_bg)
-        radius: radius
-        border_w: border_w
-        border: border_col
         glass: if liquid { ui.Glass.Surface } else { ui.Glass.Flat }
-        clip_children: true
+        ..base_panel
     })
     let dot_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xDC1F3Au32, 1.0))
@@ -296,7 +247,16 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
                 let is_selected = i == state.selected
                 let row_style = if is_selected { selected_row_style } else { plain_row_style }
                 let item = ranked.item
-                let icon_path = item.icon_path.clone()
+                let raw_icon = item.icon_path.clone()
+                let icon_path = if raw_icon.is_empty() {
+                    match item.source {
+                        .App => "app",
+                        .Builtin => "sparkles",
+                        .Plugin => "puzzlepiece.extension",
+                    }
+                } else {
+                    raw_icon
+                }
                 let is_file_icon = icon_path.contains("/")
                 let kind = if is_file_icon { ui.IconKind.File } else { ui.IconKind.Symbol }
                 let icon_tint: ui.IconTint = if is_file_icon {
@@ -306,13 +266,13 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
                 } else {
                     ui.IconTint.Color { color: ui.Color.from_rgb(0xF2F2F2u32, 1.0) }
                 }
-                let spans = highlight_spans(item.title.clone(), ranked.match_positions.clone())
+                let spans = split_highlighted_segments(item.title, ranked.match_positions.view_of())
                 let hint: str = if is_selected {
-                    "↵".clone()
+                    "↵"
                 } else if i < 9u64 {
-                    "⌘${i + 1u64}".clone()
+                    "⌘${i + 1u64}"
                 } else {
-                    "".clone()
+                    ""
                 }
                 v.row_ix(i, ui.Box {
                     w: ui.Sizing.Fill

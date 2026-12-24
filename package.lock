@@ -37,16 +37,6 @@ Lock {
       caps: [.Fs]
     }
     LockedDep {
-      name: "objc"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.21"
-      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
-      hash: "blake3:9f8e7f918dbb615251dd5bb8f165d82ffb7492c7c6e02a16a8bd43fad2d0d489"
-      path: "pkg/objc"
-      allow_ffi: true
-    }
-    LockedDep {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -85,6 +75,7 @@ Lock {
       hash: "blake3:8a2d2510597a9b55e947485a14ce4d9049d3bcd21e9dede480b06a48eb80c427"
       path: "pkg/ui/app"
       deps: ["ui", "ui.tokens"]
+      allow_ffi: true
     }
     LockedDep {
       name: "ui.authority"

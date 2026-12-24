@@ -48,16 +48,20 @@ pub fn unix_epoch_secs() -> u64 needs { std.sys.Clock } {
     (ts.ns / 1_000_000_000i64).to_u64()
 }
 
-pub fn core_panel_spec() -> ui.app.WindowSpec {
+pub fn core_panel_spec_for(visible: bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .FloatingPanel {
             size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
             focus: .NonActivating
             close: .Hide
-            visible: true
+            visible
         }
         theme: .Dark
     }
+}
+
+pub fn core_panel_spec() -> ui.app.WindowSpec {
+    core_panel_spec_for(true)
 }
 
 pub fn apply_window_style(app: CoreApp, mut win: ui.Window) needs { ui.WindowHost } {
@@ -224,13 +228,13 @@ pub fn execute_core_action(
         .OpenConfigDir => {
             let dir = std.path.parent(app.config_path) ?? app.config_path.clone()
             if !dir.is_empty() {
-                let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
-                let _ = try { ui.desktop.reveal_file(dir)? } catch { _ => () }
+                let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+                let _ = (try ui.desktop.reveal_file(dir)).is_ok()
             }
             app.panel.visible = false
         }
         .OpenUrl { url } => {
-            let _ = try { ui.desktop.open_url(url)? } catch { _ => () }
+            let _ = (try ui.desktop.open_url(url)).is_ok()
             app.panel.visible = false
         }
         .RunPluginAction { plugin_id, action_id, payload } => {
@@ -239,6 +243,9 @@ pub fn execute_core_action(
             app.panel.visible = false
         }
         .QuitApp => {
+            if !app.kv_dir.is_empty() {
+                let _ = save_all_frecency_to_kv(app.kv_dir, app.frecency)
+            }
             app.should_quit = true
             app.panel.visible = false
         }

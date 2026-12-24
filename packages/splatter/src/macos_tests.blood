@@ -31,6 +31,7 @@ test "read_app_meta parses binary Info.plist when present" {
                 assert meta.bundle_id.contains(".")
             }
         }
+        assert candidates.len() == 4u64
         if !checked_binary {
             assert read_app_meta("/nonexistent/splatter-missing.app") is .None
         }

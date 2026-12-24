@@ -211,3 +211,29 @@ int64_t splatter_mac_read_clipboard(uint8_t *out_buf, size_t out_cap) {
         return (int64_t)n;
     }
 }
+
+int64_t splatter_mac_bundle_plugins_dir(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (!out_buf || out_cap == 0) {
+            return -1;
+        }
+        NSString *res = [[NSBundle mainBundle] resourcePath];
+        if (!res || res.length == 0) {
+            return -2;
+        }
+        NSString *plugins = [res stringByAppendingPathComponent:@"plugins"];
+        BOOL is_dir = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:plugins isDirectory:&is_dir] || !is_dir) {
+            return -3;
+        }
+        NSData *data = [plugins dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data || data.length == 0) {
+            return -1;
+        }
+        if (data.length > (NSUInteger)out_cap) {
+            return -4;
+        }
+        memcpy(out_buf, data.bytes, data.length);
+        return (int64_t)data.length;
+    }
+}

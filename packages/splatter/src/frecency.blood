@@ -122,22 +122,12 @@ pub fn save_frecency_entry_to_kv(dir: str, id: str, entry: FrecencyEntry) -> boo
     let key: str = "freq:$id"
     let key_bytes: Vec<u8> = std.bytes.of_str(key)
     let raw: Vec<u8> = encode_frecency(entry)
-    let put_ok: bool = try {
-        kv.KvDb.put(mut db, key_bytes.view_of(), raw.view_of())?
-        true
-    } catch {
-        _ => false
-    }
+    let put_ok: bool = (try kv.KvDb.put(mut db, key_bytes.view_of(), raw.view_of())).is_ok()
     if !put_ok {
         kv.KvDb.close_quiet(move db)
         return false
     }
-    try {
-        kv.KvDb.close(move db)?
-        true
-    } catch {
-        _ => false
-    }
+    (try kv.KvDb.close(move db)).is_ok()
 }
 
 pub fn save_all_frecency_to_kv(dir: str, store: FrecencyStore) -> bool needs { std.sys.Fs } {
@@ -167,20 +157,10 @@ pub fn save_all_frecency_to_kv(dir: str, store: FrecencyStore) -> bool needs { s
             kv.WriteBatch.put(mut batch, key_bytes.view_of(), raw.view_of())
         }
     }
-    let wrote: bool = try {
-        kv.KvDb.write_batch(mut db, batch)?
-        true
-    } catch {
-        _ => false
-    }
+    let wrote: bool = (try kv.KvDb.write_batch(mut db, batch)).is_ok()
     if !wrote {
         kv.KvDb.close_quiet(move db)
         return false
     }
-    try {
-        kv.KvDb.close(move db)?
-        true
-    } catch {
-        _ => false
-    }
+    (try kv.KvDb.close(move db)).is_ok()
 }

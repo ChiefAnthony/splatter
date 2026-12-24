@@ -82,8 +82,8 @@ priv fn config_number(doc: toml.Value, key: str, fallback: f32, opacity: bool) -
 }
 
 pub fn parse_config_toml(text: str) -> SplatterConfig {
-    let doc = toml.parse(text) ?? return SplatterConfig {}
-    let cfg = SplatterConfig {}
+    let doc = toml.parse(text) ?? return default_config()
+    let cfg = default_config()
     cfg.liquid_glass = doc.get_bool("liquid_glass") ?? cfg.liquid_glass
     if doc.get_str("glass_tint_rgb") is .Some(hex) {
         cfg.glass_tint_rgb = parse_hex_rgb(hex) ?? cfg.glass_tint_rgb

@@ -114,8 +114,9 @@ test "hotkey_mods maps flags and core_panel_spec builds floating panel" {
 
 test "discover_apps_in_dirs finds symlinked Safari app on macOS" {
     provide { std.sys.SystemFs } {
+        let items = discover_apps_in_dirs(["/Applications", "/System/Applications"])
+        assert items.len() > 0u64
         if std.sys.Fs.exists("/Applications/Safari.app") ?? false {
-            let items = discover_apps_in_dirs(["/Applications"])
             let found_safari = false
             for item in items {
                 if item.id == "app:/Applications/Safari.app" {

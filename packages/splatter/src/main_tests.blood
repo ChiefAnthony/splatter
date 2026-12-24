@@ -1,0 +1,43 @@
+namespace splatter
+
+test "empty query keeps initial spotlight view free of plugin clutter while typed query runs plugins" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/plugins/quick-search")?
+        std.sys.write_text(
+            "/plugins/quick-search/plugin.toml",
+            "id = \"quick-search\"\nname = \"Quick Search\"\nentry = \"index.ts\"\n[caps]\nopen_url = true\n",
+        )?
+        std.sys.write_text(
+            "/plugins/quick-search/index.ts",
+            "const q: string = splatter_query.trim();\nconst out = q.startsWith('gh ') ? [{ id: 'gh', title: 'GitHub: ' + q.slice(3), action: { kind: 'open_url', url: 'https://github.com/search?q=' + q.slice(3) } }] : [{ id: 'idle', title: 'Idle row', action: { kind: 'copy', text: 'x' } }];\nout\n",
+        )?
+
+        let core = new_core_app_with(
+            SplatterConfig {},
+            "",
+            "",
+            [],
+            [],
+            new_frecency_store(),
+            1_000u64,
+        )
+        let plugins = PluginRegistry.new()
+        plugins.discover(["/plugins"])
+        assert plugins.len() == 1u64
+
+        let rt = SplatterRuntime {
+            core
+            plugins
+            plugin_dirs: ["/plugins"]
+            styled_once: false
+            needs_glass_sync: false
+            needs_recenter: false
+        }
+        refresh_plugins_for_query(mut rt, "", 1_000u64)
+        assert rt.core.panel.plugin_row_count() == 0u64
+
+        let _ = handle_core_msg(mut rt.core, .SetQuery("gh blood"), 1_000u64)
+        refresh_plugins_for_query(mut rt, "", 1_000u64)
+        assert rt.core.panel.plugin_row_count() == 1u64
+    }
+}
