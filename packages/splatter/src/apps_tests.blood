@@ -1,0 +1,126 @@
+namespace splatter
+
+test "default app roots include system dirs and optional user applications" {
+    let no_home = default_app_roots("")
+    assert no_home.len() == 3u64
+    assert no_home[0] == "/Applications"
+    assert no_home[1] == "/System/Applications"
+    assert no_home[2] == "/System/Applications/Utilities"
+
+    let with_home = default_app_roots("/Users/ada")
+    assert with_home.len() == 4u64
+    assert with_home[0] == "/Applications"
+    assert with_home[1] == "/System/Applications"
+    assert with_home[2] == "/System/Applications/Utilities"
+    assert with_home[3] == "/Users/ada/Applications"
+}
+
+test "app stem strips trailing slash and app suffix" {
+    assert app_stem("/Applications/Safari.app") == "Safari"
+    assert app_stem("/System/Applications/Utilities/Terminal.app/") == "Terminal"
+    assert app_stem("/Applications/Notes") == "Notes"
+    assert app_stem("Safari.app") == "Safari"
+    assert app_stem("/") == ""
+}
+
+test "discover apps finds shallow and nested bundles and never enters app bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Applications/Safari.app/Contents/Helpers/Fake.app")?
+        std.sys.Fs.make_dir_all("/Applications/Utilities/Activity Monitor.app")?
+        std.sys.Fs.make_dir_all("/Applications/Utilities/NotAnApp")?
+        std.sys.Fs.make_dir_all("/Applications/NotAnApp/Nested/Deep.app")?
+        std.sys.Fs.write("/Applications/readme.txt", b"hi")?
+
+        let items = discover_apps_in_dirs(["/Applications"])
+        assert items.len() == 2u64
+        assert items[0].title == "Activity Monitor"
+        assert items[0].subtitle == "/Applications/Utilities"
+        assert items[0].id == "app:/Applications/Utilities/Activity Monitor.app"
+        assert items[1].title == "Safari"
+        assert items[1].subtitle == "/Applications"
+        assert items[1].id == "app:/Applications/Safari.app"
+        assert items[1].icon_path == "/Applications/Safari.app"
+        assert items[1].source == .App
+        assert items[1].keywords.contains("safari")
+        assert items[1].keywords.contains("Safari")
+        assert items[1].keywords.contains("/Applications/Safari.app")
+        let expected: Action = .LaunchApp { bundle_path: "/Applications/Safari.app", bundle_id: "" }
+        assert items[1].action == expected
+    }
+}
+
+test "discover apps deduplicates repeated roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Applications/Safari.app")?
+        let items = discover_apps_in_dirs(["/Applications", "/Applications"])
+        assert items.len() == 1u64
+        assert items[0].title == "Safari"
+    }
+}
+
+test "discover apps skips missing roots without crashing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Applications/Notes.app")?
+        let only_missing = discover_apps_in_dirs(["/DoesNotExist"])
+        assert only_missing.len() == 0u64
+        let mixed = discover_apps_in_dirs(["/Missing", "/Applications"])
+        assert mixed.len() == 1u64
+        assert mixed[0].title == "Notes"
+    }
+}
+
+test "enrich app items updates apps and leaves builtins untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Applications/Notes.app")?
+        std.sys.Fs.make_dir_all("/Applications/Safari.app")?
+        let items = discover_apps_in_dirs(["/Applications"])
+        items.push(CommandItem {
+            id: "builtin:glass",
+            title: "Toggle Glass",
+            subtitle: "Appearance",
+            keywords: "glass",
+            icon_path: "/Applications/Safari.app",
+            source: .Builtin,
+            action: .ToggleGlass,
+        })
+        enrich_app_items(mut items, { path =>
+            if path.ends_with("/Safari.app") {
+                .Some(("Safari Browser", "com.apple.Safari"))
+            } else if path.ends_with("/Notes.app") {
+                .Some(("", "com.apple.Notes"))
+            } else {
+                .None
+            }
+        })
+
+        let saw_safari = false
+        let saw_notes = false
+        let saw_builtin = false
+        for it in items {
+            if it.id == "app:/Applications/Safari.app" {
+                saw_safari = true
+                assert it.title == "Safari Browser"
+                assert it.keywords.contains("safari")
+                assert it.keywords.contains("Safari Browser")
+                assert it.keywords.contains("com.apple.Safari")
+                let expected: Action = .LaunchApp { bundle_path: "/Applications/Safari.app", bundle_id: "com.apple.Safari" }
+                assert it.action == expected
+            } else if it.id == "app:/Applications/Notes.app" {
+                saw_notes = true
+                assert it.title == "Notes"
+                assert it.keywords.contains("com.apple.Notes")
+                let expected: Action = .LaunchApp { bundle_path: "/Applications/Notes.app", bundle_id: "com.apple.Notes" }
+                assert it.action == expected
+            } else if it.id == "builtin:glass" {
+                saw_builtin = true
+                assert it.title == "Toggle Glass"
+                assert it.keywords == "glass"
+                let expected: Action = .ToggleGlass
+                assert it.action == expected
+            }
+        }
+        assert saw_safari
+        assert saw_notes
+        assert saw_builtin
+    }
+}

@@ -1,0 +1,211 @@
+namespace splatter
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        path[0..end].clone()
+    }
+}
+
+priv fn trim_dir_root(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        path[0..end].clone()
+    }
+}
+
+priv fn join_entry(dir: str, name: str) -> str {
+    let base = trim_dir_root(dir)
+    if base.is_empty() {
+        return name.clone()
+    }
+    if base == "/" {
+        return "/$name"
+    }
+    std.path.join(base, name)
+}
+
+pub fn default_app_roots(home: str) -> Vec<str> {
+    let roots: Vec<str> = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
+    if !home.is_empty() {
+        let base = trim_trailing_slashes(home)
+        if base.is_empty() {
+            roots.push("/Applications")
+        } else {
+            roots.push("$base/Applications")
+        }
+    }
+    roots
+}
+
+pub fn app_stem(bundle_path: str) -> str {
+    let trimmed = trim_trailing_slashes(bundle_path)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let segment = trimmed[start..trimmed.len()]
+    if segment.ends_with(".app") && segment.len() >= 4u64 {
+        return segment[0..segment.len() - 4u64].clone()
+    }
+    segment.clone()
+}
+
+priv fn list_dir_or_empty(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
+    }
+}
+
+priv fn make_app_item(path: str) -> CommandItem {
+    let stem = app_stem(path)
+    let lower = std.text.lower(stem)
+    let parent = std.path.parent(path) ?? path.clone()
+    let subtitle = if parent.is_empty() { path.clone() } else { parent }
+    CommandItem {
+        id: "app:$path",
+        title: stem.clone(),
+        subtitle,
+        keywords: "$lower $stem $path",
+        icon_path: path.clone(),
+        source: .App,
+        action: .LaunchApp { bundle_path: path.clone(), bundle_id: "" },
+    }
+}
+
+priv fn record_app(
+    mut out: Vec<CommandItem>,
+    mut seen: Set<str>,
+    path: str,
+) {
+    if seen.contains(path) {
+        return
+    }
+    seen.insert(path.clone())
+    out.push(make_app_item(path))
+}
+
+pub fn discover_apps_in_dirs(roots: [str]) -> Vec<CommandItem> needs { std.sys.Fs } {
+    let items: Vec<CommandItem> = Vec.new<CommandItem>()
+    let seen: Set<str> = Set.new<str>()
+    for root in roots {
+        let entries = list_dir_or_empty(root)
+        for entry in entries {
+            let child_path = join_entry(root, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                if entry.name.ends_with(".app") {
+                    record_app(mut items, mut seen, child_path)
+                } else {
+                    let nested = list_dir_or_empty(child_path)
+                    for inner in nested {
+                        if inner.kind is std.sys.FileKind.Dir && inner.name.ends_with(".app") {
+                            let inner_path = join_entry(child_path, inner.name)
+                            record_app(mut items, mut seen, inner_path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by({ (a: CommandItem, b: CommandItem) -> Ordering =>
+        let ord = std.text.cmp(a.title, b.title)
+        if ord is .Equal { std.text.cmp(a.id, b.id) } else { ord }
+    })
+    items
+}
+
+pub fn enrich_app_items(mut items: Vec<CommandItem>, resolver: (str) -> Option<(str, str)>) {
+    for item in mut items {
+        if item.source is .App {
+            if resolver(item.icon_path) is .Some(resolved) {
+                let display_name = resolved.0
+                let bundle_id = resolved.1
+                let title_name = display_name.clone()
+                if !display_name.is_empty() {
+                    item.keywords.push(" ")
+                    item.keywords.push(display_name)
+                    item.title = title_name
+                }
+                let action_bundle_id = bundle_id.clone()
+                if !bundle_id.is_empty() {
+                    item.keywords.push(" ")
+                    item.keywords.push(bundle_id)
+                }
+                let old_action = item.action.clone()
+                let bundle_path = match old_action {
+                    .LaunchApp { bundle_path, .. } => bundle_path,
+                    _ => item.icon_path.clone(),
+                }
+                item.action = .LaunchApp {
+                    bundle_path,
+                    bundle_id: action_bundle_id,
+                }
+            }
+        }
+    }
+}
+
+pub linear struct AppWatcher {
+    priv inner: watch.Watch,
+}
+
+pub fn open_app_watcher(roots: [str]) -> Option<AppWatcher> needs { std.sys.Fs } {
+    let cfg = watch.Config.new()
+    let opened: Option<watch.Watch> = try {
+        .Some(watch.Watch.open(move cfg)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(w) = opened else {
+        return .None
+    }
+    let attached: u64 = 0u64
+    for root in roots {
+        if w.attach(root) is .Some(_) {
+            attached += 1u64
+        }
+    }
+    if attached == 0u64 {
+        watch.Watch.close(move w)
+        return .None
+    }
+    .Some(AppWatcher { inner: w })
+}
+
+pub fn close_app_watcher(move w: AppWatcher) needs { std.sys.Fs } {
+    let AppWatcher { inner } = move w
+    watch.Watch.close(move inner)
+}
+
+pub fn poll_app_changes(mut w: AppWatcher, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let events: Vec<watch.Event> = Vec.with_capacity(16u64)
+    let count: u64 = try {
+        w.inner.next_batch(mut events, wait_ms)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if count > 0u64 {
+        return true
+    }
+    let overflows: Vec<watch.Overflow> = Vec.with_capacity(4u64)
+    w.inner.take_overflow(mut overflows) > 0u64
+}
