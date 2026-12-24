@@ -38,14 +38,20 @@ Requires macOS 15 or later on Apple Silicon. The AI features also need [OpenCode
 ### Homebrew
 
 ```sh
-brew install --cask --no-quarantine ChiefAnthony/splatter/splatter
+brew tap ChiefAnthony/splatter
+brew trust ChiefAnthony/splatter
+brew install --cask --no-quarantine splatter
 ```
+
+Installs `Splatter.app` into `/Applications` and links the `splatter` CLI into your Homebrew `bin` directory.
 
 ### Shell installer
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ChiefAnthony/splatter/master/scripts/install.sh | sh
 ```
+
+Downloads the latest release, verifies its SHA-256 checksum, installs `Splatter.app`, links the `splatter` CLI, and opens the app.
 
 ### Direct download
 
