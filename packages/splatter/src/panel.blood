@@ -1,0 +1,363 @@
+namespace splatter
+
+pub struct PanelState {
+    pub query: str
+    pub field: ui.TextField
+    pub results: Vec<RankedItem>
+    pub selected: u64
+    pub visible: bool
+    pub liquid_glass: bool
+    pub corner_radius: f32
+    pub glass_tint_rgb: u32
+    pub glass_tint_alpha: f32
+}
+
+pub enum PanelMsg {
+    QueryChanged(ui.FieldChange)
+    SetQuery(str)
+    MoveUp
+    MoveDown
+    ActivateSelected
+    ActivateIndex(u64)
+    QuickToggleGlass
+    HotkeyPressed
+    Blur
+    Dismiss
+}
+
+priv struct HighlightSpan {
+    text: str
+    matched: bool
+}
+
+priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
+    let .Some(ranked) = state.results.get_cloned(ix) else { return .None }
+    .Some(ranked.item.action)
+}
+
+pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
+    PanelState {
+        query: ""
+        field: ui.TextField {}
+        results: []
+        selected: 0
+        visible: true
+        liquid_glass: cfg.liquid_glass
+        corner_radius: cfg.corner_radius
+        glass_tint_rgb: cfg.glass_tint_rgb
+        glass_tint_alpha: cfg.glass_tint_alpha
+    }
+}
+
+pub fn set_panel_results(mut state: PanelState, move results: Vec<RankedItem>) {
+    state.results = move results
+    let n = state.results.len()
+    if n == 0 {
+        state.selected = 0
+    } else if state.selected >= n {
+        state.selected = n - 1
+    }
+}
+
+pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action> {
+    match msg {
+        .QueryChanged(ch) => {
+            let _ = state.field.apply_change(ch)
+            state.query = state.field.value.clone()
+            state.selected = 0
+            .None
+        }
+        .SetQuery(q) => {
+            state.query = move q
+            let q2 = state.query.clone()
+            state.field.set(q2)
+            state.selected = 0
+            .None
+        }
+        .MoveUp => {
+            let n = state.results.len()
+            if n > 0 {
+                if state.selected == 0 { state.selected = n - 1 } else { state.selected -= 1 }
+            }
+            .None
+        }
+        .MoveDown => {
+            let n = state.results.len()
+            if n > 0 {
+                if state.selected + 1 >= n { state.selected = 0 } else { state.selected += 1 }
+            }
+            .None
+        }
+        .ActivateSelected => {
+            let ix = state.selected
+            if ix < state.results.len() { action_at(state, ix) } else { .None }
+        }
+        .ActivateIndex(ix) => {
+            if ix < state.results.len() { action_at(state, ix) } else { .None }
+        }
+        .QuickToggleGlass => .Some(.ToggleGlass),
+        .HotkeyPressed => {
+            let now_visible = !state.visible
+            state.visible = now_visible
+            if now_visible {
+                state.field.select_all()
+                state.selected = 0
+            }
+            .None
+        }
+        .Blur => {
+            state.visible = false
+            .None
+        }
+        .Dismiss => {
+            state.visible = false
+            .None
+        }
+    }
+}
+
+priv fn highlight_spans(title: str, positions: Vec<u64>) -> Vec<HighlightSpan> {
+    let spans: Vec<HighlightSpan> = []
+    let mask: Vec<u8> = []
+    let n = title.len()
+    let i: u64 = 0
+    while i < n {
+        mask.push(0u8)
+        i += 1
+    }
+    for p in positions {
+        if p < n { mask[p] = 1u8 }
+    }
+    let cur: str = ""
+    let cur_on = false
+    let have = false
+    let at: u64 = 0
+    while at < n {
+        let c = std.text.decode_char(title, at)
+        let on = mask[at] != 0u8
+        if have && on != cur_on {
+            spans.push(HighlightSpan { text: cur.clone(), matched: cur_on })
+            cur = ""
+        }
+        cur.push_char(c.c)
+        cur_on = on
+        have = true
+        at += c.len
+    }
+    if have {
+        spans.push(HighlightSpan { text: move cur, matched: cur_on })
+    }
+    spans
+}
+
+pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let liquid = state.liquid_glass
+    let radius = state.corner_radius
+    let panel_bg: ui.Color = if liquid {
+        ui.Color.from_rgb(state.glass_tint_rgb, state.glass_tint_alpha)
+    } else {
+        ui.Color.from_rgb(0x191816u32, 1.0)
+    }
+    let border_col: Option<ui.Color> = if liquid {
+        .None
+    } else {
+        .Some(ui.Color.from_rgb(0x383531u32, 1.0))
+    }
+    let border_w: f32 = if liquid { 0.0 } else { 1.0 }
+
+    let panel_style = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        radius: radius
+        border_w: border_w
+        border: border_col
+        glass: if liquid { ui.Glass.Surface } else { ui.Glass.Flat }
+        clip_children: true
+    })
+    let dot_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xDC1F3Au32, 1.0))
+        radius: 4.0
+        corners: ui.CornerShape.Circle
+    })
+    let divider_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
+    })
+    let field_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141414u32, 0.85))
+        color: .Some(ui.Color.from_rgb(0xF2F2F2u32, 1.0))
+        radius: 10.0
+        font: ui.Font.sized(17.0, ui.FACE_MEDIUM)
+        pad: ui.Insets.xy(12.0, 8.0)
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
+    })
+    let pill_on_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3A0D16u32, 0.9))
+        color: .Some(ui.Color.from_rgb(0xE8324Cu32, 1.0))
+        radius: 10.0
+        corners: ui.CornerShape.Capsule
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        pad: ui.Insets.xy(10.0, 4.0)
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0xDC1F3Au32, 0.8))
+    })
+    let pill_off_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141414u32, 0.9))
+        color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
+        radius: 10.0
+        corners: ui.CornerShape.Capsule
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        pad: ui.Insets.xy(10.0, 4.0)
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x383531u32, 1.0))
+    })
+    let matched_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xE8324Cu32, 1.0))
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+    })
+    let unmatched_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF2F2F2u32, 1.0))
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+    })
+    let subtitle_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let hint_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x686868u32, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        text_align: .Some(ui.TextAlign.Right)
+    })
+    let footer_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x686868u32, 1.0))
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let selected_row_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3A0D16u32, 0.85))
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let plain_row_style = v.style(ui.Style {
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+
+    let no_mods: ui.Mods = ui.Mods {}
+    let cmd_mods: ui.Mods = ui.Mods { cmd: true }
+    v.key(.Up, no_mods, .MoveUp)
+    v.key(.Down, no_mods, .MoveDown)
+    v.key(.Enter, no_mods, .ActivateSelected)
+    v.key(.Escape, no_mods, .Dismiss)
+    v.key(.Char { ch: 'g' }, cmd_mods, .QuickToggleGlass)
+    v.key(.Char { ch: '1' }, cmd_mods, .ActivateIndex(0u64))
+    v.key(.Char { ch: '2' }, cmd_mods, .ActivateIndex(1u64))
+    v.key(.Char { ch: '3' }, cmd_mods, .ActivateIndex(2u64))
+    v.key(.Char { ch: '4' }, cmd_mods, .ActivateIndex(3u64))
+    v.key(.Char { ch: '5' }, cmd_mods, .ActivateIndex(4u64))
+    v.key(.Char { ch: '6' }, cmd_mods, .ActivateIndex(5u64))
+    v.key(.Char { ch: '7' }, cmd_mods, .ActivateIndex(6u64))
+    v.key(.Char { ch: '8' }, cmd_mods, .ActivateIndex(7u64))
+    v.key(.Char { ch: '9' }, cmd_mods, .ActivateIndex(8u64))
+    v.key(.Hotkey { id: 1u32 }, no_mods, .HotkeyPressed)
+
+    let field_spec = ui.FieldSpec {
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Fixed { pt: 36.0 }
+        font: .Some(ui.Font.sized(17.0, ui.FACE_MEDIUM))
+        style: field_style
+    }
+
+    v.col("panel_root", ui.Box.fill().with_style(panel_style), |mut v| {
+        v.row("search_row", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fixed { pt: 56.0 }
+            gap: 12.0
+            align: ui.Align.Center
+            justify: ui.Justify.Start
+            pad: ui.Insets.xy(18.0, 10.0)
+        }, |mut v| {
+            v.rect("indicator_dot", ui.Box.fixed(8.0, 8.0).with_style(dot_style))
+            v.text_field("query_field", "Search apps and commands", state.field, field_spec, |move ch| .QueryChanged(move ch))
+            if liquid {
+                v.button_styled("mode_pill", "GLASS", pill_on_style, .QuickToggleGlass)
+            } else {
+                v.button_styled("mode_pill", "INK", pill_off_style, .QuickToggleGlass)
+            }
+        })
+        v.rect("top_divider", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }.with_style(divider_style))
+        v.scroll("results_scroll", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fill
+            gap: 2.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        }, |mut v| {
+            let count = std.num.min<u64>(state.results.len(), 9u64)
+            for i in 0..count {
+                let .Some(ranked) = state.results.get_cloned(i) else { continue }
+                let is_selected = i == state.selected
+                let row_style = if is_selected { selected_row_style } else { plain_row_style }
+                let item = ranked.item
+                let icon_path = item.icon_path.clone()
+                let kind = if icon_path.contains("/") { ui.IconKind.File } else { ui.IconKind.Symbol }
+                let icon_color: ui.Color = if is_selected {
+                    ui.Color.from_rgb(0xE8324Cu32, 1.0)
+                } else {
+                    ui.Color.from_rgb(0xF2F2F2u32, 1.0)
+                }
+                let spans = highlight_spans(item.title.clone(), ranked.match_positions.clone())
+                let hint: str = if is_selected {
+                    "↵".clone()
+                } else if i < 9u64 {
+                    "⌘${i + 1u64}".clone()
+                } else {
+                    "".clone()
+                }
+                v.row_ix(i, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Fixed { pt: 48.0 }
+                    gap: 12.0
+                    align: ui.Align.Center
+                    justify: ui.Justify.Start
+                    style: row_style
+                }, |mut v| {
+                    v.icon("row_icon", icon_path, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec {
+                        kind: kind
+                        pt_size: 15.0
+                        tint: ui.IconTint.Color { color: icon_color }
+                    })
+                    v.col("row_text", ui.Box {
+                        w: ui.Sizing.Fill
+                        h: ui.Sizing.Hug
+                        gap: 2.0
+                    }, |mut v| {
+                        v.row("title_runs", ui.Box {
+                            w: ui.Sizing.Hug
+                            h: ui.Sizing.Hug
+                            gap: 0.0
+                            align: ui.Align.Center
+                        }, |mut v| {
+                            let k: u64 = 0
+                            while k < spans.len() {
+                                let .Some(span) = spans.get_view(k) else { break }
+                                let st = if span.matched { matched_style } else { unmatched_style }
+                                v.text("title_span_$k", span.text, st)
+                                k += 1
+                            }
+                        })
+                        v.text("row_subtitle", item.subtitle, subtitle_style)
+                    })
+                    v.spacer("row_meta_space", ui.Sizing.Fill, ui.Sizing.Fill)
+                    v.text("row_hint", hint, hint_style)
+                })
+                v.on_click(.ActivateIndex(i))
+            }
+        })
+        v.row("footer_bar", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fixed { pt: 30.0 }
+            align: ui.Align.Center
+            pad: ui.Insets.xy(18.0, 8.0)
+        }, |mut v| {
+            v.text("footer_text", "⌥Space toggle · ⌘G glass · ↵ open · esc hide", footer_style)
+        })
+    })
+}
