@@ -15,22 +15,16 @@
 - Have OpenCode write plugins with `create plugin <description>`
 - TypeScript plugins that run in a sandbox
 - Compact mode that shows only the search bar
-- A solid or glass look
+- A solid or liquid glass look
 - Scriptable through `./scripts/splatter-ctl`
 
 <p>
-<img src="docs/images/search.png" width="49%" alt="Results for &quot;se&quot; grouped into applications, web and commands, with the matching letters in red.">
-<img src="docs/images/calculator-web.png" width="49%" alt="1840 * 1.0825 answered with 1991.8 in a large red block, above a GitHub search for &quot;blood&quot;.">
+<img src="docs/images/search.png" width="100%" align="top" alt="Results for &quot;se&quot; grouped into applications, web and commands. Beside them, 1840 * 1.0825 answered with 1991.8 in a large red block, and a GitHub search for &quot;blood&quot;.">
+<img src="docs/images/ask.png" width="100%" align="top" alt="Ask AI working on &quot;why is the sky blue&quot; with a red heartbeat trace, then its answer with a row to copy it. Beside them, the model list with an effort row reading low, high and max.">
+<img src="docs/images/actions.png" width="100%" align="top" alt="The actions menu for Calendar: open, remove from favorites, hide from results.">
+<img src="docs/images/settings.png" width="100%" align="top" alt="Settings, with the general tab on the left and the appearance tab on the right.">
+<img src="docs/images/glass.png" width="100%" align="top" alt="The launcher twice: with the solid look on the left, and in liquid glass on the right with the splatter showing through.">
 </p>
-
-<p>
-<img src="docs/images/ask.png" width="49%" alt="Two panels. The top one shows the question &quot;why is the sky blue&quot;, a red heartbeat trace, and rows for going back to search and cancelling the request. The bottom one shows the answer and a row to copy it.">
-<img src="docs/images/models.png" width="49%" alt="The model list with DeepSeek V4.1 Flash selected, and an effort row reading low, high and max with high selected.">
-</p>
-
-<img src="docs/images/actions.png" width="100%" alt="The actions menu for Calendar: open, remove from favorites, hide from results.">
-
-<img src="docs/images/settings.png" width="100%" alt="Settings, with the general tab on the left and the appearance tab on the right.">
 
 ## Install
 
