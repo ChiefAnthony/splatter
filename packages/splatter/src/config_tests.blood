@@ -92,3 +92,22 @@ test "config saves to a new directory and missing files use defaults" {
         assert load_config(path) == cfg
     }
 }
+
+test "config round trips compact mode favorites and hidden apps" {
+    let cfg = SplatterConfig {}
+    assert toggle_compact_mode(mut cfg) == true
+    assert toggle_favorite(mut cfg, "app:/Applications/Ghostty.app") == true
+    assert toggle_favorite(mut cfg, "app:/Applications/Zed.app") == true
+    assert hide_item(mut cfg, "app:/Applications/Zed.app") == true
+    assert cfg.favorites.len() == 1u64
+    assert cfg.hidden_apps.len() == 1u64
+
+    let round_tripped = parse_config_toml(encode_config_toml(cfg))
+    assert round_tripped == cfg
+    assert round_tripped.compact_mode
+    assert round_tripped.favorites == ["app:/Applications/Ghostty.app"]
+    assert round_tripped.hidden_apps == ["app:/Applications/Zed.app"]
+
+    assert clear_hidden_items(mut round_tripped) == 1u64
+    assert round_tripped.hidden_apps.is_empty()
+}

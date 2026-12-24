@@ -6,6 +6,7 @@ extern service SplatterMacSys {
     fn worker_size(wait_ms: i32) -> i64 = "splatter_mac_worker_size"
     fn worker_take(mut result: [u8]) -> i32 = "splatter_mac_worker_take"
     fn frontmost_pid() -> i32 = "splatter_mac_frontmost_pid"
+    fn running_apps(mut out_buf: [u8]) -> i64 = "splatter_mac_running_apps"
     fn read_app_bundle(path: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_read_app_bundle"
     fn launch_app(path: [u8]) -> i32 = "splatter_mac_launch_app"
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
@@ -24,6 +25,7 @@ extern service SplatterMacSys {
 pub struct AppBundleMeta {
     pub name: str
     pub bundle_id: str
+    pub is_background: bool = false
 }
 
 priv const META_INITIAL_BYTES: u64 = 256u64
@@ -34,6 +36,41 @@ priv const ERR_OVERFLOW: i64 = -4i64
 
 pub fn frontmost_pid() -> i32 needs { SplatterMacSys } {
     SplatterMacSys.frontmost_pid()
+}
+
+pub fn running_app_paths() -> Vec<str> needs { SplatterMacSys } {
+    let cap: u64 = 4096u64
+    while cap <= CLIPBOARD_MAX_BYTES {
+        let raw = std.bytes.Bytes.zeroed(cap)
+        let dst: [u8] = raw.slice_mut(0u64, cap)
+        let n: i64 = SplatterMacSys.running_apps(mut dst)
+        if n == ERR_OVERFLOW {
+            cap = cap * 2u64
+            continue
+        }
+        if n <= 0i64 {
+            return []
+        }
+        let len: u64 = n.to_u64()
+        if len > cap {
+            return []
+        }
+        let bytes: [u8] = raw.view_range(0u64, len)
+        let text: str = try {
+            std.bytes.to_str(bytes)?
+        } catch {
+            std.Malformed { .. } => return []
+        }
+        let out: Vec<str> = []
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+        return out
+    }
+    []
 }
 
 pub fn activate_self() -> bool needs { SplatterMacSys } {
@@ -109,7 +146,14 @@ pub fn read_app_meta(bundle_path: str) -> Option<AppBundleMeta> needs { Splatter
         } catch {
             std.NotFound { .. } => return .None
         }
-        return .Some(AppBundleMeta { name: move pair.before, bundle_id: move pair.after })
+        let name = move pair.before
+        let rest = move pair.after
+        let rest_pair: Option<std.text.Pair> = (try std.text.split_once(rest, "\t")).ok()
+        let (bundle_id, is_background) = match move rest_pair {
+            .Some(p) => (move p.before, p.after == "1"),
+            .None => (move rest, false),
+        }
+        return .Some(AppBundleMeta { name, bundle_id, is_background })
     }
     .None
 }

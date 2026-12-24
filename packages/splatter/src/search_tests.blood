@@ -64,12 +64,14 @@ test "fuzzy positions are byte offsets and highlights preserve Unicode scalars" 
 test "core actions reflect the current glass setting" {
     for on in [true, false] {
         let items = core_builtins(on)
-        assert items.len() == 4
+        assert items.len() == 6
         for item in items { assert item.source == .Builtin }
         assert items[0].action == .ToggleGlass
-        assert items[1].action == .ReloadIndex
-        assert items[2].action == .OpenConfigDir
-        assert items[3].action == .QuitApp
+        assert items[1].action == .ToggleCompactMode
+        assert items[2].action == .ResetHiddenItems
+        assert items[3].action == .ReloadIndex
+        assert items[4].action == .OpenConfigDir
+        assert items[5].action == .QuitApp
         if on { assert items[0].subtitle == "Currently On — switch to Opaque Blood" }
         else { assert items[0].subtitle == "Currently Off — switch to Liquid Glass" }
     }
@@ -98,4 +100,68 @@ test "calculator ignores ordinary queries invalid arithmetic and zero divisors" 
     for query in ["10 / 0", "7 % (2 - 2)", "safari", "42", "", "=", "2+", "(1+2", "1 + 2x", "1..2 + 3"] {
         assert eval_inline_math(query).is_none()
     }
+}
+
+priv fn app_item(path: str, title: str) -> CommandItem {
+    CommandItem {
+        id: "app:$path"
+        title: title.clone()
+        subtitle: path.clone()
+        keywords: std.text.lower(title)
+        icon_path: path.clone()
+        source: .App
+        action: .LaunchApp { bundle_path: path.clone(), bundle_id: "" }
+    }
+}
+
+test "empty root search orders favorites suggestions running and curated apps while excluding utilities and background clutter" {
+    let items: Vec<CommandItem> = [
+        app_item("/System/Applications/Utilities/Audio MIDI Setup.app", "Audio MIDI Setup"),
+        app_item("/Applications/Karabiner-EventViewer.app", "Karabiner-EventViewer"),
+        app_item("/Applications/Ghostty.app", "Ghostty"),
+        app_item("/Applications/Zed.app", "Zed"),
+        app_item("/Applications/Cursor.app", "Cursor"),
+        app_item("/Applications/Safari.app", "Safari"),
+    ]
+    let opts = SearchOptions {
+        compact_mode: false
+        favorites: ["app:/Applications/Ghostty.app"]
+        hidden: ["app:/Applications/Safari.app"]
+        running_ids: ["app:/Applications/Cursor.app"]
+        background_ids: ["app:/Applications/Karabiner-EventViewer.app"]
+    }
+    let ranked = rank_root_search("", items.view_of(), { id => if id == "app:/Applications/Zed.app" { 400i64 } else { 0i64 } }, opts, 9u64)
+    assert ranked.len() == 3u64
+    assert ranked[0].item.title == "Ghostty" && ranked[0].group is .Favorites && ranked[0].is_favorite
+    assert ranked[1].item.title == "Zed" && ranked[1].group is .Suggestions
+    assert ranked[2].item.title == "Cursor" && ranked[2].group is .Running && ranked[2].is_running
+
+    let typed = rank_root_search("audio midi", items.view_of(), { _ => 0i64 }, SearchOptions {
+        hidden: ["app:/Applications/Safari.app"]
+        background_ids: ["app:/Applications/Karabiner-EventViewer.app"]
+    }, 9u64)
+    assert typed.len() == 1u64
+    assert typed[0].item.title == "Audio MIDI Setup"
+
+    let hidden_typed = rank_root_search("safari", items.view_of(), { _ => 0i64 }, SearchOptions {
+        hidden: ["app:/Applications/Safari.app"]
+    }, 9u64)
+    assert hidden_typed.len() == 0u64
+}
+
+test "compact mode returns empty list with no favorites and only pinned favorites when present" {
+    let items: Vec<CommandItem> = [
+        app_item("/Applications/Ghostty.app", "Ghostty"),
+        app_item("/Applications/Zed.app", "Zed"),
+    ]
+    let empty_compact = rank_root_search("", items.view_of(), { _ => 500i64 }, SearchOptions { compact_mode: true }, 9u64)
+    assert empty_compact.is_empty()
+
+    let pinned_compact = rank_root_search("", items.view_of(), { _ => 0i64 }, SearchOptions {
+        compact_mode: true
+        favorites: ["app:/Applications/Ghostty.app"]
+    }, 9u64)
+    assert pinned_compact.len() == 1u64
+    assert pinned_compact[0].item.title == "Ghostty"
+    assert pinned_compact[0].group is .Favorites
 }

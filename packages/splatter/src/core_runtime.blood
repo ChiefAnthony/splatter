@@ -2,6 +2,7 @@ namespace splatter
 
 pub const PANEL_WIDTH: f32 = 680.0
 pub const PANEL_HEIGHT: f32 = 440.0
+pub const PANEL_COMPACT_HEIGHT: f32 = 86.0
 pub const HOTKEY_TOGGLE_ID: u32 = 1u32
 
 pub struct CoreApp {
@@ -10,6 +11,8 @@ pub struct CoreApp {
     pub kv_dir: str
     pub app_roots: Vec<str>
     pub app_items: Vec<CommandItem>
+    pub background_app_ids: Vec<str> = []
+    pub running_app_ids: Vec<str> = []
     pub plugin_items: Vec<CommandItem>
     pub frecency: FrecencyStore
     pub panel: PanelState
@@ -48,10 +51,26 @@ pub fn unix_epoch_secs() -> u64 needs { std.sys.Clock } {
     (ts.ns / 1_000_000_000i64).to_u64()
 }
 
-pub fn core_panel_spec_for(visible: bool, origin: Option<ui.app.Point> = .None) -> ui.app.WindowSpec {
+pub fn panel_height_for(panel: PanelState) -> f32 {
+    if !panel.compact_mode || !panel.query.trim().is_empty() {
+        return PANEL_HEIGHT
+    }
+    let n = panel.results.len()
+    if n == 0u64 {
+        return PANEL_COMPACT_HEIGHT
+    }
+    let estimated = PANEL_COMPACT_HEIGHT + 28.0 + n.to_f32() * 50.0 + 16.0
+    if estimated < PANEL_HEIGHT { estimated } else { PANEL_HEIGHT }
+}
+
+pub fn core_panel_spec_for(
+    visible: bool,
+    origin: Option<ui.app.Point> = .None,
+    height: f32 = PANEL_HEIGHT,
+) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .FloatingPanel {
-            size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+            size: ui.app.Size.new(PANEL_WIDTH, height)
             origin
             focus: .NonActivating
             close: .Hide
@@ -62,7 +81,7 @@ pub fn core_panel_spec_for(visible: bool, origin: Option<ui.app.Point> = .None) 
 }
 
 pub fn core_panel_spec(origin: Option<ui.app.Point> = .None) -> ui.app.WindowSpec {
-    core_panel_spec_for(true, origin)
+    core_panel_spec_for(true, origin, PANEL_HEIGHT)
 }
 
 pub fn apply_window_style(app: CoreApp, mut win: ui.Window) needs { ui.WindowHost } {
@@ -74,6 +93,7 @@ pub fn apply_window_style(app: CoreApp, mut win: ui.Window) needs { ui.WindowHos
 
 pub fn sync_panel_theme(mut app: CoreApp) {
     app.panel.liquid_glass = app.cfg.liquid_glass
+    app.panel.compact_mode = app.cfg.compact_mode
     app.panel.corner_radius = app.cfg.corner_radius
     app.panel.glass_tint_rgb = app.cfg.glass_tint_rgb
     app.panel.glass_tint_alpha = app.cfg.glass_tint_alpha
@@ -105,15 +125,30 @@ pub fn new_core_app_with(
     app
 }
 
-priv fn load_app_items(roots: [str]) -> Vec<CommandItem> needs { std.sys.Fs, SplatterMacSys } {
+priv fn load_app_items(roots: [str]) -> (Vec<CommandItem>, Vec<str>) needs { std.sys.Fs, SplatterMacSys } {
     let app_items = discover_apps_in_dirs(roots)
+    let bg_ids: Vec<str> = []
     enrich_app_items(mut app_items, { path =>
         match read_app_meta(path) {
-            .Some(meta) => .Some((meta.name, meta.bundle_id)),
+            .Some(meta) => {
+                if meta.is_background {
+                    bg_ids.push("app:$path")
+                }
+                .Some((meta.name, meta.bundle_id))
+            }
             .None => .None,
         }
     })
-    app_items
+    (app_items, bg_ids)
+}
+
+pub fn refresh_running_apps(mut app: CoreApp) needs { SplatterMacSys } {
+    let paths = running_app_paths()
+    let ids: Vec<str> = []
+    for p in paths {
+        ids.push("app:$p")
+    }
+    app.running_app_ids = move ids
 }
 
 pub fn new_core_app(home: str, now_ts: u64) -> CoreApp needs { std.sys.Fs, SplatterMacSys } {
@@ -121,9 +156,13 @@ pub fn new_core_app(home: str, now_ts: u64) -> CoreApp needs { std.sys.Fs, Splat
     let kv_dir = default_kv_dir(home)
     let cfg = load_config(config_path)
     let roots = default_app_roots(home)
-    let app_items = load_app_items(roots.view_of())
+    let (app_items, bg_ids) = load_app_items(roots.view_of())
     let frecency = load_frecency_from_kv(kv_dir)
-    new_core_app_with(cfg, config_path, kv_dir, roots, app_items, frecency, now_ts)
+    let app = new_core_app_with(cfg, config_path, kv_dir, roots, app_items, frecency, now_ts)
+    app.background_app_ids = move bg_ids
+    refresh_running_apps(mut app)
+    rebuild_results(mut app, now_ts)
+    app
 }
 
 pub fn set_plugin_items(mut app: CoreApp, move items: Vec<CommandItem>, now_ts: u64) {
@@ -132,22 +171,33 @@ pub fn set_plugin_items(mut app: CoreApp, move items: Vec<CommandItem>, now_ts: 
 }
 
 pub fn reload_apps(mut app: CoreApp, now_ts: u64) needs { std.sys.Fs, SplatterMacSys } {
-    app.app_items = load_app_items(app.app_roots.view_of())
+    let (items, bg_ids) = load_app_items(app.app_roots.view_of())
+    app.app_items = move items
+    app.background_app_ids = move bg_ids
+    refresh_running_apps(mut app)
     rebuild_results(mut app, now_ts)
 }
 
 pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
-    let catalog: Vec<CommandItem> = core_builtins(app.cfg.liquid_glass)
+    let catalog: Vec<CommandItem> = core_builtins(app.cfg.liquid_glass, app.cfg.compact_mode, app.cfg.hidden_apps.len())
     for item in app.app_items {
         catalog.push(item.clone())
     }
     for item in app.plugin_items {
         catalog.push(item.clone())
     }
-    let ranked = rank_catalog(
+    let opts = SearchOptions {
+        compact_mode: app.cfg.compact_mode
+        favorites: app.cfg.favorites.clone()
+        hidden: app.cfg.hidden_apps.clone()
+        running_ids: app.running_app_ids.clone()
+        background_ids: app.background_app_ids.clone()
+    }
+    let ranked = rank_root_search(
         app.panel.query,
         catalog.view_of(),
         { id => frecency_boost(app.frecency, id, now_ts) },
+        opts,
         app.cfg.max_results,
     )
     if eval_inline_math(app.panel.query) is .Some(calc_item) {
@@ -225,6 +275,36 @@ pub fn execute_core_action(
             }
         }
         .ToggleGlass => {
+            if !app.config_path.is_empty() {
+                let _ = save_config(app.config_path, app.cfg)
+            }
+        }
+        .ToggleCompactMode => {
+            let _ = toggle_compact_mode(mut app.cfg)
+            sync_panel_theme(mut app)
+            rebuild_results(mut app, now_ts)
+            if !app.config_path.is_empty() {
+                let _ = save_config(app.config_path, app.cfg)
+            }
+        }
+        .ToggleFavorite { item_id } => {
+            let _ = toggle_favorite(mut app.cfg, item_id)
+            rebuild_results(mut app, now_ts)
+            if !app.config_path.is_empty() {
+                let _ = save_config(app.config_path, app.cfg)
+            }
+        }
+        .HideItem { item_id } => {
+            if hide_item(mut app.cfg, item_id) {
+                rebuild_results(mut app, now_ts)
+                if !app.config_path.is_empty() {
+                    let _ = save_config(app.config_path, app.cfg)
+                }
+            }
+        }
+        .ResetHiddenItems => {
+            let _ = clear_hidden_items(mut app.cfg)
+            rebuild_results(mut app, now_ts)
             if !app.config_path.is_empty() {
                 let _ = save_config(app.config_path, app.cfg)
             }

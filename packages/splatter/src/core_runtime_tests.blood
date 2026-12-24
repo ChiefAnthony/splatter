@@ -51,6 +51,7 @@ test "core runtime toggles liquid glass and updates builtin subtitle" {
         new_frecency_store(),
         1_000u64,
     )
+    let _ = handle_core_msg(mut app, .SetQuery("glass"), 1_000u64)
     let act = handle_core_msg(mut app, .QuickToggleGlass, 1_000u64)
     assert act is .Some(.ToggleGlass)
     assert !app.cfg.liquid_glass

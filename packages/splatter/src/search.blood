@@ -6,10 +6,194 @@ pub struct TextSegment {
     pub matched: bool
 }
 
+pub struct SearchOptions {
+    pub compact_mode: bool = false
+    pub favorites: Vec<str> = []
+    pub hidden: Vec<str> = []
+    pub running_ids: Vec<str> = []
+    pub background_ids: Vec<str> = []
+}
+
 priv struct Candidate {
     index: u64
     score: i64
     positions: Vec<u64>
+}
+
+priv fn is_default_view_clutter(item: CommandItem, background_set: Set<str>) -> bool {
+    if !(item.source is .App) {
+        return false
+    }
+    if background_set.contains(item.id) {
+        return true
+    }
+    item.icon_path.starts_with("/System/Applications/Utilities/")
+        || item.icon_path.starts_with("/System/Library/")
+}
+
+priv fn is_user_app(item: CommandItem) -> bool {
+    if !(item.source is .App) {
+        return false
+    }
+    !item.icon_path.starts_with("/System/") && item.icon_path.contains("/Applications/")
+}
+
+priv fn is_hidden_item(id: str, hidden_set: Set<str>) -> bool {
+    if id == "builtin:reset_hidden" {
+        return false
+    }
+    hidden_set.contains(id)
+}
+
+pub fn rank_root_search(
+    query: str,
+    items: [CommandItem],
+    frecency_lookup: (str) -> i64,
+    opts: SearchOptions,
+    limit: u64,
+) -> Vec<RankedItem> {
+    if limit == 0 { return [] }
+    let q = query.trim()
+    let fav_set: Set<str> = Set.new<str>()
+    for id in opts.favorites { fav_set.insert(id.clone()) }
+    let run_set: Set<str> = Set.new<str>()
+    for id in opts.running_ids { run_set.insert(id.clone()) }
+    let hidden_set: Set<str> = Set.new<str>()
+    for id in opts.hidden { hidden_set.insert(id.clone()) }
+    let bg_set: Set<str> = Set.new<str>()
+    for id in opts.background_ids { bg_set.insert(id.clone()) }
+
+    if q.is_empty() {
+        let out: Vec<RankedItem> = []
+        let placed: Set<str> = Set.new<str>()
+
+        for fav_id in opts.favorites {
+            if out.len() >= limit { break }
+            if is_hidden_item(fav_id, hidden_set) || placed.contains(fav_id) { continue }
+            for i in 0..items.len {
+                if items[i].id == fav_id {
+                    placed.insert(fav_id.clone())
+                    out.push(RankedItem {
+                        item: items[i].clone()
+                        score: 1_000_000i64
+                        match_positions: []
+                        group: .Favorites
+                        is_favorite: true
+                        is_running: run_set.contains(fav_id)
+                    })
+                    break
+                }
+            }
+        }
+        if opts.compact_mode || out.len() >= limit {
+            return out
+        }
+
+        let rem = limit - out.len()
+        let suggestions: Vec<Candidate> = []
+        for i in 0..items.len {
+            let id = items[i].id
+            if placed.contains(id) || is_hidden_item(id, hidden_set) || bg_set.contains(id) { continue }
+            let boost = frecency_lookup(id)
+            if boost <= 0i64 { continue }
+            suggestions.insert_top_k(Candidate { index: i, score: boost, positions: [] }, rem) { a, b =>
+                if a.score != b.score { a.score > b.score }
+                else if items[a.index].title != items[b.index].title { items[a.index].title < items[b.index].title }
+                else { items[a.index].id < items[b.index].id }
+            }
+        }
+        for entry in suggestions {
+            if out.len() >= limit { break }
+            let id = items[entry.index].id
+            placed.insert(id.clone())
+            out.push(RankedItem {
+                item: items[entry.index].clone()
+                score: entry.score
+                match_positions: []
+                group: .Suggestions
+                is_favorite: fav_set.contains(id)
+                is_running: run_set.contains(id)
+            })
+        }
+        if out.len() >= limit { return out }
+
+        let running_rem = limit - out.len()
+        let running: Vec<Candidate> = []
+        for i in 0..items.len {
+            let id = items[i].id
+            if placed.contains(id) || is_hidden_item(id, hidden_set) || !run_set.contains(id) { continue }
+            running.insert_top_k(Candidate { index: i, score: 100i64, positions: [] }, running_rem) { a, b =>
+                if items[a.index].title != items[b.index].title { items[a.index].title < items[b.index].title }
+                else { items[a.index].id < items[b.index].id }
+            }
+        }
+        for entry in running {
+            if out.len() >= limit { break }
+            let id = items[entry.index].id
+            placed.insert(id.clone())
+            out.push(RankedItem {
+                item: items[entry.index].clone()
+                score: entry.score
+                match_positions: []
+                group: .Running
+                is_favorite: fav_set.contains(id)
+                is_running: true
+            })
+        }
+        if out.len() >= limit { return out }
+
+        let fallback_rem = limit - out.len()
+        let fallback: Vec<Candidate> = []
+        for i in 0..items.len {
+            let id = items[i].id
+            if placed.contains(id) || is_hidden_item(id, hidden_set) { continue }
+            if !(items[i].source is .App) { continue }
+            if is_default_view_clutter(items[i], bg_set) { continue }
+            let tier: i64 = if is_user_app(items[i]) { 20i64 } else { 10i64 }
+            fallback.insert_top_k(Candidate { index: i, score: tier, positions: [] }, fallback_rem) { a, b =>
+                if a.score != b.score { a.score > b.score }
+                else if items[a.index].title != items[b.index].title { items[a.index].title < items[b.index].title }
+                else { items[a.index].id < items[b.index].id }
+            }
+        }
+        for entry in fallback {
+            if out.len() >= limit { break }
+            let id = items[entry.index].id
+            placed.insert(id.clone())
+            out.push(RankedItem {
+                item: items[entry.index].clone()
+                score: entry.score
+                match_positions: []
+                group: .Apps
+                is_favorite: fav_set.contains(id)
+                is_running: run_set.contains(id)
+            })
+        }
+        return out
+    }
+
+    let visible_items: Vec<CommandItem> = []
+    for i in 0..items.len {
+        if !is_hidden_item(items[i].id, hidden_set) {
+            visible_items.push(items[i].clone())
+        }
+    }
+    let results = rank_catalog(
+        q,
+        visible_items.view_of(),
+        { id =>
+            let base = frecency_lookup(id)
+            let fav_bonus: i64 = if fav_set.contains(id) { 250i64 } else { 0i64 }
+            let run_bonus: i64 = if run_set.contains(id) { 100i64 } else { 0i64 }
+            base.saturating_add(fav_bonus).saturating_add(run_bonus)
+        },
+        limit,
+    )
+    for r in mut results {
+        r.is_favorite = fav_set.contains(r.item.id)
+        r.is_running = run_set.contains(r.item.id)
+    }
+    results
 }
 
 pub fn rank_catalog(query: str, items: [CommandItem], frecency_lookup: (str) -> i64, limit: u64) -> Vec<RankedItem> {

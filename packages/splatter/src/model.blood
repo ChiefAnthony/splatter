@@ -1,10 +1,23 @@
 namespace splatter
 
+@derive(Copy, Eq, Show)
+pub enum ResultGroup {
+    None
+    Favorites
+    Suggestions
+    Running
+    Apps
+    Commands
+}
+
 @derive(Eq, Show)
 pub struct RankedItem {
     pub item: CommandItem
     pub score: i64
     pub match_positions: Vec<u64>
+    pub group: ResultGroup = .None
+    pub is_favorite: bool = false
+    pub is_running: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -19,6 +32,7 @@ pub struct HotkeySpec {
 @derive(Eq, Show)
 pub struct SplatterConfig {
     pub liquid_glass: bool = true
+    pub compact_mode: bool = false
     pub glass_tint_rgb: u32 = 0x3A0D16u32
     pub glass_tint_alpha: f32 = 0.22
     pub glass_opacity: f32 = 0.82
@@ -27,4 +41,6 @@ pub struct SplatterConfig {
     pub max_results: u64 = 9u64
     pub hotkey: HotkeySpec = HotkeySpec {}
     pub plugins_dir: str = ""
+    pub favorites: Vec<str> = []
+    pub hidden_apps: Vec<str> = []
 }

@@ -149,6 +149,7 @@ pub fn step_runtime_msg(
     if opening {
         if !was_visible {
             rt.core.prev_pid = frontmost_pid()
+            refresh_running_apps(mut rt.core)
             rt.plugins.session += 1
         }
         if centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT) is .Some(pt) {
@@ -233,10 +234,11 @@ pub fn PanelState.plugin_row_count(s: PanelState) -> u64 {
 }
 
 pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMsg>) {
-    let spec = if state.core.panel.visible {
+    let height = panel_height_for(state.core.panel)
+    let spec = if state.core.panel.visible && height == PANEL_HEIGHT {
         core_panel_spec(state.panel_origin)
     } else {
-        core_panel_spec_for(false, state.panel_origin)
+        core_panel_spec_for(state.core.panel.visible, state.panel_origin, height)
     }
     sh.window_with(.Launcher, "Splatter", spec)
     sh.on_change({ info => PanelMsg.FocusChanged(info.focused) })

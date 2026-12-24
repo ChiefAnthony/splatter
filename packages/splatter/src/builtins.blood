@@ -11,12 +11,24 @@ priv fn builtin(id: str, title: str, subtitle: str, keywords: str, move action: 
     builtin_icon(id, title, subtitle, keywords, "sparkles", move action)
 }
 
-pub fn core_builtins(liquid_glass_on: bool) -> Vec<CommandItem> {
+pub fn core_builtins(
+    liquid_glass_on: bool,
+    compact_mode_on: bool = false,
+    hidden_count: u64 = 0u64,
+) -> Vec<CommandItem> {
     let state = if liquid_glass_on { "Currently On — switch to Opaque Blood" }
         else { "Currently Off — switch to Liquid Glass" }
+    let compact_state = if compact_mode_on { "Currently On — show Suggestions on open" }
+        else { "Currently Off — collapse empty view to search bar" }
+    let hidden_state = if hidden_count == 0u64 { "No hidden apps" }
+        else { "$hidden_count hidden — restore all to search" }
     [
         builtin_icon("builtin:toggle_glass", "Toggle Liquid Glass", state,
             "glass theme liquid blood opaque appearance ui", "sparkles", .ToggleGlass),
+        builtin_icon("builtin:toggle_compact", "Toggle Compact Mode", compact_state,
+            "compact minimal spotlight empty bar mode appearance ui", "rectangle.compress.vertical", .ToggleCompactMode),
+        builtin_icon("builtin:reset_hidden", "Reset Hidden Apps", hidden_state,
+            "hidden unhide blacklist reset clutter apps", "eye", .ResetHiddenItems),
         builtin_icon("builtin:reload_index", "Reload Applications", "Rescan app roots and plugins",
             "refresh reload rescan index apps plugins", "arrow.clockwise", .ReloadIndex),
         builtin_icon("builtin:open_config", "Open Splatter Config", "Open ~/.config/splatter",

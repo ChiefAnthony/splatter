@@ -94,10 +94,47 @@ priv fn config_number(doc: toml.Value, key: str, fallback: f32, opacity: bool) -
     value.to_f32()
 }
 
+priv fn config_str_list(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str { v } {
+                let s = v.trim()
+                if !s.is_empty() && !out.contains(s) {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn quote_toml_str(value: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, value, std.json.PutStrOptions { escape_del: true })
+    buf.to_str() ?? "\"\""
+}
+
+priv fn encode_toml_str_array(items: [str]) -> str {
+    if items.len == 0u64 {
+        return "[]"
+    }
+    let out = "["
+    for i in 0u64..items.len {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(quote_toml_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
 pub fn parse_config_toml(text: str) -> SplatterConfig {
     let doc = toml.parse(text) ?? return default_config()
     let cfg = default_config()
     cfg.liquid_glass = doc.get_bool("liquid_glass") ?? cfg.liquid_glass
+    cfg.compact_mode = doc.get_bool("compact_mode") ?? cfg.compact_mode
     if doc.get_str("glass_tint_rgb") is .Some(hex) {
         cfg.glass_tint_rgb = parse_hex_rgb(hex) ?? cfg.glass_tint_rgb
     } else if doc.get_int("glass_tint_rgb") is .Some(rgb) {
@@ -114,6 +151,8 @@ pub fn parse_config_toml(text: str) -> SplatterConfig {
         cfg.hotkey = parse_hotkey_spec(spec) ?? cfg.hotkey
     }
     cfg.plugins_dir = doc.get_str("plugins_dir") ?? ""
+    cfg.favorites = config_str_list(doc, "favorites")
+    cfg.hidden_apps = config_str_list(doc, "hidden_apps")
     cfg
 }
 
@@ -125,6 +164,7 @@ priv fn config_decimal(value: f32) -> str {
 
 pub fn encode_config_toml(cfg: SplatterConfig) -> str {
     let out = "liquid_glass = ${cfg.liquid_glass}\n"
+    out.push("compact_mode = ${cfg.compact_mode}\n")
     out.push("glass_tint_rgb = \"${format_hex_rgb(cfg.glass_tint_rgb)}\"\n")
     out.push("glass_tint_alpha = ${config_decimal(cfg.glass_tint_alpha)}\n")
     out.push("glass_opacity = ${config_decimal(cfg.glass_opacity)}\n")
@@ -132,10 +172,9 @@ pub fn encode_config_toml(cfg: SplatterConfig) -> str {
     out.push("corner_radius = ${config_decimal(cfg.corner_radius)}\n")
     out.push("max_results = ${cfg.max_results}\n")
     out.push("hotkey = \"${format_hotkey_spec(cfg.hotkey)}\"\n")
-    let path = std.bytes.Bytes.new()
-    std.json.push_str_with(mut path, cfg.plugins_dir, std.json.PutStrOptions { escape_del: true })
-    let quoted = path.to_str() ?? "\"\""
-    out.push("plugins_dir = $quoted\n")
+    out.push("plugins_dir = ${quote_toml_str(cfg.plugins_dir)}\n")
+    out.push("favorites = ${encode_toml_str_array(cfg.favorites.view_of())}\n")
+    out.push("hidden_apps = ${encode_toml_str_array(cfg.hidden_apps.view_of())}\n")
     out
 }
 
@@ -156,4 +195,53 @@ pub fn save_config(path: str, cfg: SplatterConfig) -> bool needs { std.sys.Fs } 
 pub fn toggle_liquid_glass(mut cfg: SplatterConfig) -> bool {
     cfg.liquid_glass = !cfg.liquid_glass
     cfg.liquid_glass
+}
+
+pub fn toggle_compact_mode(mut cfg: SplatterConfig) -> bool {
+    cfg.compact_mode = !cfg.compact_mode
+    cfg.compact_mode
+}
+
+pub fn toggle_favorite(mut cfg: SplatterConfig, item_id: str) -> bool {
+    if item_id.is_empty() {
+        return false
+    }
+    let next: Vec<str> = []
+    let removed = false
+    for id in cfg.favorites {
+        if id == item_id {
+            removed = true
+        } else {
+            next.push(id.clone())
+        }
+    }
+    if !removed {
+        next.push(item_id.clone())
+    }
+    cfg.favorites = move next
+    !removed
+}
+
+pub fn hide_item(mut cfg: SplatterConfig, item_id: str) -> bool {
+    if item_id.is_empty() || item_id == "builtin:reset_hidden" {
+        return false
+    }
+    if cfg.hidden_apps.contains(item_id) {
+        return false
+    }
+    cfg.hidden_apps.push(item_id.clone())
+    let kept_favs: Vec<str> = []
+    for fav in cfg.favorites {
+        if fav != item_id {
+            kept_favs.push(fav.clone())
+        }
+    }
+    cfg.favorites = move kept_favs
+    true
+}
+
+pub fn clear_hidden_items(mut cfg: SplatterConfig) -> u64 {
+    let n = cfg.hidden_apps.len()
+    cfg.hidden_apps.clear()
+    n
 }

@@ -8,6 +8,7 @@ pub struct PanelState {
     pub visible: bool
     pub window_focused: bool
     pub liquid_glass: bool
+    pub compact_mode: bool = false
     pub corner_radius: f32
     pub glass_tint_rgb: u32
     pub glass_tint_alpha: f32
@@ -22,6 +23,9 @@ pub enum PanelMsg {
     ActivateSelected
     ActivateIndex(u64)
     QuickToggleGlass
+    QuickToggleCompact
+    ToggleFavoriteSelected
+    HideSelected
     HotkeyPressed
     Blur
     Dismiss
@@ -45,6 +49,7 @@ pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
         visible: true
         window_focused: false
         liquid_glass: cfg.liquid_glass
+        compact_mode: cfg.compact_mode
         corner_radius: cfg.corner_radius
         glass_tint_rgb: cfg.glass_tint_rgb
         glass_tint_alpha: cfg.glass_tint_alpha
@@ -99,6 +104,21 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             if ix < state.results.len() { action_at(state, ix) } else { .None }
         }
         .QuickToggleGlass => .Some(.ToggleGlass),
+        .QuickToggleCompact => .Some(.ToggleCompactMode),
+        .ToggleFavoriteSelected => {
+            if state.results.get_view(state.selected) is .Some(ranked) {
+                .Some(.ToggleFavorite { item_id: ranked.item.id.clone() })
+            } else {
+                .None
+            }
+        }
+        .HideSelected => {
+            if state.results.get_view(state.selected) is .Some(ranked) {
+                .Some(.HideItem { item_id: ranked.item.id.clone() })
+            } else {
+                .None
+            }
+        }
         .HotkeyPressed => {
             let now_visible = !state.visible
             state.visible = now_visible
@@ -136,6 +156,17 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             .None
         }
         .PollAppWatcher | .PluginReady => .None
+    }
+}
+
+priv fn group_label(g: ResultGroup) -> str {
+    match g {
+        .Favorites => "FAVORITES"
+        .Suggestions => "SUGGESTIONS"
+        .Running => "RUNNING"
+        .Apps => "APPLICATIONS"
+        .Commands => "COMMANDS"
+        .None => ""
     }
 }
 
@@ -226,11 +257,15 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
 
     let no_mods: ui.Mods = ui.Mods {}
     let cmd_mods: ui.Mods = ui.Mods { cmd: true }
+    let cmd_shift_mods: ui.Mods = ui.Mods { cmd: true, shift: true }
     v.key(.Up, no_mods, .MoveUp)
     v.key(.Down, no_mods, .MoveDown)
     v.key(.Enter, no_mods, .ActivateSelected)
     v.key(.Escape, no_mods, .Dismiss)
     v.key(.Char { ch: 'g' }, cmd_mods, .QuickToggleGlass)
+    v.key(.Char { ch: 'c' }, cmd_shift_mods, .QuickToggleCompact)
+    v.key(.Char { ch: 'p' }, cmd_mods, .ToggleFavoriteSelected)
+    v.key(.Backspace, cmd_mods, .HideSelected)
     v.key(.Char { ch: '1' }, cmd_mods, .ActivateIndex(0u64))
     v.key(.Char { ch: '2' }, cmd_mods, .ActivateIndex(1u64))
     v.key(.Char { ch: '3' }, cmd_mods, .ActivateIndex(2u64))
@@ -266,93 +301,114 @@ pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
                 v.button_styled("mode_pill", "INK", pill_off_style, .QuickToggleGlass)
             }
         })
-        v.rect("top_divider", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }.with_style(divider_style))
-        v.scroll("results_scroll", ui.Box {
-            w: ui.Sizing.Fill
-            h: ui.Sizing.Fill
-            gap: 2.0
-            pad: ui.Insets.xy(10.0, 8.0)
-        }, |mut v| {
-            let count = std.num.min<u64>(state.results.len(), 9u64)
-            for i in 0..count {
-                let .Some(ranked) = state.results.get_cloned(i) else { continue }
-                let is_selected = i == state.selected
-                let row_style = if is_selected { selected_row_style } else { plain_row_style }
-                let item = ranked.item
-                let raw_icon = item.icon_path.clone()
-                let icon_path = if raw_icon.is_empty() {
-                    match item.source {
-                        .App => "app",
-                        .Builtin => "sparkles",
-                        .Plugin => "puzzlepiece.extension",
+        let show_results = !(state.compact_mode && state.query.trim().is_empty() && state.results.is_empty())
+        if show_results {
+            let section_style = v.style(ui.Style {
+                color: .Some(ui.Color.from_rgb(0x8A8A8Au32, 1.0))
+                font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                pad: ui.Insets.xy(12.0, 4.0)
+            })
+            v.rect("top_divider", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }.with_style(divider_style))
+            v.scroll("results_scroll", ui.Box {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Fill
+                gap: 2.0
+                pad: ui.Insets.xy(10.0, 8.0)
+            }, |mut v| {
+                let count = std.num.min<u64>(state.results.len(), 9u64)
+                let last_group: ResultGroup = .None
+                for i in 0..count {
+                    let .Some(ranked) = state.results.get_cloned(i) else { continue }
+                    if !(ranked.group is .None) && (i == 0u64 || ranked.group != last_group) {
+                        v.text("section_$i", group_label(ranked.group), section_style)
+                        last_group = ranked.group
                     }
-                } else {
-                    raw_icon
-                }
-                let is_file_icon = icon_path.contains("/")
-                let kind = if is_file_icon { ui.IconKind.File } else { ui.IconKind.Symbol }
-                let icon_tint: ui.IconTint = if is_file_icon {
-                    ui.IconTint.Native { alpha: 1.0 }
-                } else if is_selected {
-                    ui.IconTint.Color { color: ui.Color.from_rgb(0xE8324Cu32, 1.0) }
-                } else {
-                    ui.IconTint.Color { color: ui.Color.from_rgb(0xF2F2F2u32, 1.0) }
-                }
-                let spans = split_highlighted_segments(item.title, ranked.match_positions.view_of())
-                let hint: str = if is_selected {
-                    "↵"
-                } else if i < 9u64 {
-                    "⌘${i + 1u64}"
-                } else {
-                    ""
-                }
-                v.row_ix(i, ui.Box {
-                    w: ui.Sizing.Fill
-                    h: ui.Sizing.Fixed { pt: 48.0 }
-                    gap: 12.0
-                    align: ui.Align.Center
-                    justify: ui.Justify.Start
-                    style: row_style
-                }, |mut v| {
-                    v.icon("row_icon", icon_path, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec {
-                        kind: kind
-                        pt_size: 15.0
-                        tint: icon_tint
-                    })
-                    v.col("row_text", ui.Box {
+                    let is_selected = i == state.selected
+                    let row_style = if is_selected { selected_row_style } else { plain_row_style }
+                    let item = ranked.item
+                    let raw_icon = item.icon_path.clone()
+                    let icon_path = if raw_icon.is_empty() {
+                        match item.source {
+                            .App => "app",
+                            .Builtin => "sparkles",
+                            .Plugin => "puzzlepiece.extension",
+                        }
+                    } else {
+                        raw_icon
+                    }
+                    let is_file_icon = icon_path.contains("/")
+                    let kind = if is_file_icon { ui.IconKind.File } else { ui.IconKind.Symbol }
+                    let icon_tint: ui.IconTint = if is_file_icon {
+                        ui.IconTint.Native { alpha: 1.0 }
+                    } else if is_selected {
+                        ui.IconTint.Color { color: ui.Color.from_rgb(0xE8324Cu32, 1.0) }
+                    } else {
+                        ui.IconTint.Color { color: ui.Color.from_rgb(0xF2F2F2u32, 1.0) }
+                    }
+                    let spans = split_highlighted_segments(item.title, ranked.match_positions.view_of())
+                    let badge = if ranked.is_favorite {
+                        "★ "
+                    } else if ranked.is_running {
+                        "● "
+                    } else {
+                        ""
+                    }
+                    let key_hint: str = if is_selected {
+                        "↵"
+                    } else if i < 9u64 {
+                        "⌘${i + 1u64}"
+                    } else {
+                        ""
+                    }
+                    let hint = "${badge}${key_hint}"
+                    v.row_ix(i, ui.Box {
                         w: ui.Sizing.Fill
-                        h: ui.Sizing.Hug
-                        gap: 2.0
+                        h: ui.Sizing.Fixed { pt: 48.0 }
+                        gap: 12.0
+                        align: ui.Align.Center
+                        justify: ui.Justify.Start
+                        style: row_style
                     }, |mut v| {
-                        v.row("title_runs", ui.Box {
-                            w: ui.Sizing.Hug
-                            h: ui.Sizing.Hug
-                            gap: 0.0
-                            align: ui.Align.Center
-                        }, |mut v| {
-                            let k: u64 = 0
-                            while k < spans.len() {
-                                let .Some(span) = spans.get_view(k) else { break }
-                                let st = if span.matched { matched_style } else { unmatched_style }
-                                v.text("title_span_$k", span.text, st)
-                                k += 1
-                            }
+                        v.icon("row_icon", icon_path, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec {
+                            kind: kind
+                            pt_size: 15.0
+                            tint: icon_tint
                         })
-                        v.text("row_subtitle", item.subtitle, subtitle_style)
+                        v.col("row_text", ui.Box {
+                            w: ui.Sizing.Fill
+                            h: ui.Sizing.Hug
+                            gap: 2.0
+                        }, |mut v| {
+                            v.row("title_runs", ui.Box {
+                                w: ui.Sizing.Hug
+                                h: ui.Sizing.Hug
+                                gap: 0.0
+                                align: ui.Align.Center
+                            }, |mut v| {
+                                let k: u64 = 0
+                                while k < spans.len() {
+                                    let .Some(span) = spans.get_view(k) else { break }
+                                    let st = if span.matched { matched_style } else { unmatched_style }
+                                    v.text("title_span_$k", span.text, st)
+                                    k += 1
+                                }
+                            })
+                            v.text("row_subtitle", item.subtitle, subtitle_style)
+                        })
+                        v.spacer("row_meta_space", ui.Sizing.Fill, ui.Sizing.Fill)
+                        v.text("row_hint", hint, hint_style)
                     })
-                    v.spacer("row_meta_space", ui.Sizing.Fill, ui.Sizing.Fill)
-                    v.text("row_hint", hint, hint_style)
-                })
-                v.on_click(.ActivateIndex(i))
-            }
-        })
+                    v.on_click(.ActivateIndex(i))
+                }
+            })
+        }
         v.row("footer_bar", ui.Box {
             w: ui.Sizing.Fill
             h: ui.Sizing.Fixed { pt: 30.0 }
             align: ui.Align.Center
             pad: ui.Insets.xy(18.0, 8.0)
         }, |mut v| {
-            v.text("footer_text", "${hotkey_label(state.hotkey)} toggle · ⌘G glass · ↵ open · esc hide", footer_style)
+            v.text("footer_text", "${hotkey_label(state.hotkey)} toggle · ⌘P pin · ⌘⌫ hide · ⌘G glass · ⇧⌘C compact", footer_style)
         })
     })
 }

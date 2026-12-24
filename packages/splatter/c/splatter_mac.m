@@ -27,6 +27,26 @@ static int g_reopen_fds[2] = {-1, -1};
 }
 @end
 
+static bool splatter_plist_bool(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (!value) {
+        return false;
+    }
+    CFTypeID tid = CFGetTypeID(value);
+    if (tid == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)value);
+    }
+    if (tid == CFNumberGetTypeID()) {
+        int n = 0;
+        return CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &n) && n != 0;
+    }
+    if (tid == CFStringGetTypeID()) {
+        NSString *s = (__bridge NSString *)value;
+        return [s isEqualToString:@"1"] || [[s lowercaseString] isEqualToString:@"true"] || [[s lowercaseString] isEqualToString:@"yes"];
+    }
+    return false;
+}
+
 static CFStringRef splatter_copy_string(CFDictionaryRef dict, CFStringRef key) {
     CFTypeRef value = CFDictionaryGetValue(dict, key);
     if (value && CFGetTypeID(value) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)value) > 0) {
@@ -64,6 +84,41 @@ int32_t splatter_mac_frontmost_pid(void) {
             return -1;
         }
         return (int32_t)[app processIdentifier];
+    }
+}
+
+int64_t splatter_mac_running_apps(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (!out_buf || out_cap == 0) {
+            return -1;
+        }
+        NSMutableString *joined = [NSMutableString string];
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) {
+                continue;
+            }
+            NSURL *url = app.bundleURL;
+            NSString *path = url ? url.path : nil;
+            if (!path || path.length == 0) {
+                continue;
+            }
+            if (joined.length > 0) {
+                [joined appendString:@"\n"];
+            }
+            [joined appendString:path];
+        }
+        if (joined.length == 0) {
+            return 0;
+        }
+        NSData *data = [joined dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            return -1;
+        }
+        if (data.length > (NSUInteger)out_cap) {
+            return -4;
+        }
+        memcpy(out_buf, data.bytes, data.length);
+        return (int64_t)data.length;
     }
 }
 
@@ -111,6 +166,8 @@ int64_t splatter_mac_read_app_bundle(const uint8_t *path_ptr, size_t path_len, u
             display = splatter_bundle_stem(path_ptr, path_len);
         }
         CFStringRef bundle_id = splatter_copy_string(dict, CFSTR("CFBundleIdentifier"));
+        bool is_bg = splatter_plist_bool(dict, CFSTR("LSBackgroundOnly")) ||
+                     splatter_plist_bool(dict, CFSTR("LSUIElement"));
         CFRelease(plist);
         if (!display) {
             if (bundle_id) {
@@ -119,7 +176,7 @@ int64_t splatter_mac_read_app_bundle(const uint8_t *path_ptr, size_t path_len, u
             return -3;
         }
         CFStringRef line = CFStringCreateWithFormat(
-            kCFAllocatorDefault, NULL, CFSTR("%@\t%@"), display, bundle_id ? bundle_id : CFSTR(""));
+            kCFAllocatorDefault, NULL, CFSTR("%@\t%@\t%d"), display, bundle_id ? bundle_id : CFSTR(""), is_bg ? 1 : 0);
         CFRelease(display);
         if (bundle_id) {
             CFRelease(bundle_id);
