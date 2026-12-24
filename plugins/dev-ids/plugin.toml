@@ -1,0 +1,6 @@
+id = "dev-ids"
+name = "Dev IDs & Converters"
+description = "Epoch/ISO timestamps, radix conversions, slugs & tokens"
+entry = "index.ts"
+keyword = ""
+timeout_ms = 80

@@ -1,0 +1,200 @@
+namespace splatter
+
+pub struct PluginHostState {
+    pub storage: Map<str, str>
+    pub storage_dirty: bool
+}
+
+pub fn plugin_host_state_new() -> PluginHostState {
+    PluginHostState { storage: Map.new(), storage_dirty: false }
+}
+
+pub fn plugin_limits_for(manifest: PluginManifest) -> ps.Limits {
+    ps.Limits {
+        timeout_ms: .Some(manifest.timeout_ms),
+        slice_ms: .None,
+        max_array_length: .Some(1024u64),
+        max_source_bytes: .Some(262_144u64),
+        max_value_depth: .Some(16u64),
+        max_heap_bytes: .Some(manifest.max_heap_bytes),
+        max_output_bytes: .Some(65_536u64),
+        max_steps: .Some(250_000u64),
+        max_objects: .Some(32_768u64),
+        max_strings: .Some(32_768u64),
+        max_result_bytes: .Some(262_144u64),
+    }
+}
+
+priv fn plugin_denied(message: str) -> ps.Return {
+    ps.Return.Fail { failure: ps.failure("PermissionDenied", message) }
+}
+
+priv fn plugin_bad_args() -> ps.Return {
+    ps.Return.Fail { failure: ps.failure("TypeError", "Storage keys and values must be strings") }
+}
+
+priv layer SplatterHost(caps: PluginCaps, clipboard: str, shared: std.sync.Shared<std.sync.Mutex<PluginHostState>>): ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "splatter_read_clipboard" {
+            if !caps.clipboard_read {
+                return plugin_denied("PermissionDenied: clipboard_read not granted in plugin.toml")
+            }
+            return ps.Return.Value { value: ps.str(clipboard) }
+        }
+        if name != "splatter_storage_get" && name != "splatter_storage_set" {
+            return plugin_denied("Unknown host function")
+        }
+        if !caps.storage {
+            return plugin_denied("PermissionDenied: storage not granted in plugin.toml")
+        }
+        if args.is_empty() { return plugin_bad_args() }
+        let .Some(key) = args[0].text() else { return plugin_bad_args() }
+        if name == "splatter_storage_get" {
+            let found = shared.with_mutex { mut st => st.storage.lookup(key) }
+            let .Some(text) = found else { return ps.Return.Value { value: ps.Value.Null } }
+            return ps.Return.Value { value: ps.str(text) }
+        }
+        if args.len() < 2 { return plugin_bad_args() }
+        let .Some(text) = args[1].text() else { return plugin_bad_args() }
+        shared.with_mutex { mut st =>
+            st.storage.insert(key.clone(), text.clone())
+            st.storage_dirty = true
+        }
+        ps.Return.Value { value: ps.Value.Null }
+    }
+
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("PermissionDenied", "Namespaces disabled") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("PermissionDenied", "Modules disabled") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn plugin_field(obj: ps.Value, key: str) -> ps.Value {
+    if obj is .Labeled { value, .. } { return plugin_field(value, key) }
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key && i < values.len() { return values[i].clone() }
+        }
+    }
+    ps.Value.Undefined
+}
+
+priv fn plugin_optional_text(obj: ps.Value, key: str) -> Option<str> {
+    let field = plugin_field(obj, key)
+    if field is .Undefined { return .Some("") }
+    field.text()
+}
+
+priv fn plugin_action(obj: ps.Value, manifest: PluginManifest) -> Option<Action> {
+    let .Some(kind) = plugin_field(obj, "kind").text() else { return .None }
+    if kind == "copy" {
+        let .Some(text) = plugin_field(obj, "text").text() else { return .None }
+        return .Some(Action.CopyText { text: move text })
+    }
+    if kind == "open_url" && manifest.caps.open_url {
+        let .Some(url) = plugin_field(obj, "url").text() else { return .None }
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return .Some(Action.OpenUrl { url: move url })
+        }
+    }
+    if kind == "run" {
+        let id = plugin_field(obj, "actionId").text() ?? (plugin_field(obj, "action_id").text() ?? "")
+        if id.is_empty() { return .None }
+        let .Some(payload) = plugin_optional_text(obj, "payload") else { return .None }
+        return .Some(Action.RunPluginAction { plugin_id: manifest.id.clone(), action_id: move id, payload: move payload })
+    }
+    .None
+}
+
+pub fn plugin_decode_items(value: ps.Value, manifest: PluginManifest) -> Vec<CommandItem> {
+    if value is .Labeled { value: inner, .. } { return plugin_decode_items(inner, manifest) }
+    let .Array { items } = value else { return [] }
+    let result: Vec<CommandItem> = []
+    let prefix = "${manifest.id}:"
+    for item in items {
+        let .Some(id) = plugin_field(item, "id").text() else { continue }
+        let .Some(title) = plugin_field(item, "title").text() else { continue }
+        if id.is_empty() || title.is_empty() { continue }
+        let .Some(subtitle) = plugin_optional_text(item, "subtitle") else { continue }
+        let .Some(keywords) = plugin_optional_text(item, "keywords") else { continue }
+        let .Some(action) = plugin_action(plugin_field(item, "action"), manifest) else { continue }
+        result.push(CommandItem {
+            id: if id.starts_with(prefix) { id.clone() } else { "$prefix$id" },
+            title: move title, subtitle: move subtitle, keywords: move keywords,
+            icon_path: "", source: ItemSource.Plugin, action: move action,
+        })
+    }
+    result
+}
+
+priv fn plugin_spec(manifest: PluginManifest, mode: str, query: str, action_id: str, payload: str) -> ps.RunSpec {
+    let spec = ps.run_spec_default()
+    spec.limits = plugin_limits_for(manifest)
+    spec.globals = [
+        ps.Global.Value { name: "splatter_query", value: ps.str(query) },
+        ps.Global.Value { name: "splatter_mode", value: ps.str(mode) },
+        ps.Global.Value { name: "splatter_action_id", value: ps.str(action_id) },
+        ps.Global.Value { name: "splatter_payload", value: ps.str(payload) },
+        ps.Global.HostFn { name: "splatter_read_clipboard" },
+        ps.Global.HostFn { name: "splatter_storage_get" },
+        ps.Global.HostFn { name: "splatter_storage_set" },
+    ]
+    spec
+}
+
+priv fn plugin_run(caps: PluginCaps, clipboard: str, mut state: PluginHostState,
+    spec: ps.RunSpec, script: ps.Script, compiled: Option<view ps.Compiled>
+) -> Result<ps.Value, str> needs { std.sys.Clock } {
+    let shared = std.sync.Shared.new_mutex(std.mem.replace(mut state, plugin_host_state_new()))
+    let outcome = provide { ps.InternalSecrets, SplatterHost(caps, clipboard, shared) } {
+        match compiled {
+            .Some(program) => ps.run_pure_compiled(spec, program),
+            .None => ps.run_pure(spec, script),
+        }
+    }
+    state = shared.with_mutex { mut st => std.mem.replace(mut st, plugin_host_state_new()) }
+    shared.release_mutex()
+    match move outcome.result {
+        .Done { value } => .Ok(move value),
+        .Failed { error } => .Err("${error.kind}: ${error.message}"),
+    }
+}
+
+pub fn plugin_eval_source(manifest: PluginManifest, source_code: str, is_ts: bool, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
+    let spec = plugin_spec(manifest, "query", query, "", "")
+    spec.typescript = is_ts
+    let script = ps.Script { name: manifest.entry.clone(), code: source_code.clone() }
+    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, script, .None)
+    match result {
+        .Ok(value) => .Ok(plugin_decode_items(value, manifest)),
+        .Err(message) => .Err(message.clone()),
+    }
+}
+
+pub fn plugin_eval_compiled(manifest: PluginManifest, compiled: ps.Compiled, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
+    let spec = plugin_spec(manifest, "query", query, "", "")
+    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
+    match result {
+        .Ok(value) => .Ok(plugin_decode_items(value, manifest)),
+        .Err(message) => .Err(message.clone()),
+    }
+}
+
+pub fn plugin_eval_action(manifest: PluginManifest, compiled: ps.Compiled, action_id: str, payload: str, clipboard_text: str, mut state: PluginHostState) -> Result<Action, str> needs { std.sys.Clock } {
+    let spec = plugin_spec(manifest, "action", "", action_id, payload)
+    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
+    match result {
+        .Err(message) => .Err(message.clone()),
+        .Ok(value) => {
+            if plugin_action(value, manifest) is .Some(action) { return .Ok(move action) }
+            let items = plugin_decode_items(value, manifest)
+            if items.is_empty() { return .Ok(Action.Noop) }
+            .Ok(items[0].action.clone())
+        },
+    }
+}

@@ -1,0 +1,9 @@
+id = "text-tools"
+name = "Text Tools"
+description = "Case transforms, counts, Base64 & URL encode/decode"
+entry = "index.ts"
+keyword = "txt"
+timeout_ms = 80
+
+[caps]
+clipboard_read = true

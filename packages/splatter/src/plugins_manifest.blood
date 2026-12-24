@@ -1,0 +1,117 @@
+namespace splatter
+
+@derive(Copy, Eq, Show)
+pub struct PluginCaps {
+    pub clipboard_read: bool = false
+    pub clipboard_write: bool = false
+    pub storage: bool = false
+    pub open_url: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub entry: str = "index.ts"
+    pub keyword: str = ""
+    pub timeout_ms: u64 = 80u64
+    pub max_heap_bytes: u64 = 8388608u64
+    pub caps: PluginCaps = PluginCaps {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    InvalidToml
+    MissingId
+    InvalidId
+    InvalidEntry
+    InvalidTimeout
+}
+
+priv fn valid_plugin_id(id: str) -> bool {
+    let b: [u8] = id
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_entry_path(entry: str) -> bool {
+    if entry.len() == 0u64 { return false }
+    let b: [u8] = entry
+    if b[0] == '/' { return false }
+    if entry.contains("\\") { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' {
+            if i - seg_start == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn parse_plugin_manifest(toml_text: str) -> PluginManifest fails { ManifestError } {
+    let doc: toml.Value = try {
+        toml.parse(toml_text)?
+    } catch {
+        toml.Error { .. } => { fail ManifestError.InvalidToml }
+    }
+
+    let id: str = doc.get_str("id") ?? ""
+    if id.len() == 0u64 { fail ManifestError.MissingId }
+    if !valid_plugin_id(id) { fail ManifestError.InvalidId }
+
+    let entry: str = doc.get_str("entry") ?? "index.ts"
+    if !valid_entry_path(entry) { fail ManifestError.InvalidEntry }
+
+    let raw_timeout: i64 = doc.get_int("timeout_ms") ?? 80
+    if raw_timeout < 0 { fail ManifestError.InvalidTimeout }
+    let timeout_ms: u64 = if raw_timeout == 0 {
+        1u64
+    } else if raw_timeout > 2000 {
+        2000u64
+    } else {
+        raw_timeout.to_u64()
+    }
+
+    let raw_heap: i64 = doc.get_int("max_heap_bytes") ?? 8388608
+    let max_heap_bytes: u64 = if raw_heap < 262144 {
+        262144u64
+    } else if raw_heap > 67108864 {
+        67108864u64
+    } else {
+        raw_heap.to_u64()
+    }
+
+    let caps: PluginCaps = match doc.get_table("caps") {
+        .Some(t) => PluginCaps {
+            clipboard_read: t.get_bool("clipboard_read") ?? false
+            clipboard_write: t.get_bool("clipboard_write") ?? false
+            storage: t.get_bool("storage") ?? false
+            open_url: t.get_bool("open_url") ?? false
+        },
+        .None => PluginCaps {}
+    }
+
+    let name: str = doc.get_str("name") ?? id.clone()
+    let description: str = doc.get_str("description") ?? ""
+    let keyword: str = doc.get_str("keyword") ?? ""
+    PluginManifest {
+        id: id
+        name: name
+        description: description
+        entry: entry
+        keyword: keyword
+        timeout_ms: timeout_ms
+        max_heap_bytes: max_heap_bytes
+        caps: caps
+    }
+}

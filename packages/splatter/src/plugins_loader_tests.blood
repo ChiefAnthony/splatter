@@ -1,0 +1,233 @@
+namespace splatter
+
+priv const LOADER_TEST_TOML_ALPHA: str = """
+id = "alpha"
+name = "Alpha Tool"
+description = "alpha plugin"
+entry = "index.ts"
+keyword = "alpha"
+"""
+
+priv const LOADER_TEST_TOML_BETA: str = """
+id = "beta"
+name = "Beta Helper"
+description = "beta plugin"
+entry = "index.js"
+keyword = ""
+"""
+
+priv fn loader_test_alpha_source(title: str) -> str {
+    "return [{id:'one', title:'$title', action:{kind:'copy', text:splatter_query}}];"
+}
+
+test "loader discovers multiple plugins and deduplicates user override" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/bundled/alpha")?
+        std.sys.write_text("/bundled/alpha/plugin.toml", LOADER_TEST_TOML_ALPHA)?
+        std.sys.write_text("/bundled/alpha/index.ts", loader_test_alpha_source("Bundled Alpha"))?
+        std.sys.Fs.make_dir_all("/bundled/beta")?
+        std.sys.write_text("/bundled/beta/plugin.toml", LOADER_TEST_TOML_BETA)?
+        std.sys.write_text("/bundled/beta/index.js", "return [{id:'b', title:'Beta Item', action:{kind:'copy', text:'b'}}];")?
+        std.sys.Fs.make_dir_all("/user/alpha")?
+        std.sys.write_text("/user/alpha/plugin.toml", LOADER_TEST_TOML_ALPHA)?
+        std.sys.write_text("/user/alpha/index.ts", loader_test_alpha_source("User Alpha"))?
+
+        let reg = PluginRegistry.new()
+        reg.discover(["/bundled", "/missing"])
+        assert reg.len() == 2u64
+        assert reg.plugin_errors().is_empty()
+
+        let reg2 = PluginRegistry.new()
+        reg2.discover(["/bundled", "/user"])
+        assert reg2.len() == 2u64
+        assert reg2.plugin_errors().is_empty()
+        let items = reg2.query_all("", "")
+        assert items.len() == 2u64
+        let saw_user_alpha = false
+        let saw_bundled_alpha = false
+        for item in items {
+            if item.id == "alpha:one" && item.title == "User Alpha" { saw_user_alpha = true }
+            if item.id == "alpha:one" && item.title == "Bundled Alpha" { saw_bundled_alpha = true }
+        }
+        assert saw_user_alpha
+        assert !saw_bundled_alpha
+    }
+}
+
+test "loader keyword routing skips unrelated keyword plugins" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/plugins/calc")?
+        std.sys.write_text("/plugins/calc/plugin.toml", """
+id = "calc"
+name = "Calculator"
+description = "math"
+entry = "index.ts"
+keyword = "calc"
+""")?
+        std.sys.write_text("/plugins/calc/index.ts", "return [{id:'calc', title:'Calc Result', action:{kind:'copy', text:splatter_query}}];")?
+        std.sys.Fs.make_dir_all("/plugins/notes")?
+        std.sys.write_text("/plugins/notes/plugin.toml", """
+id = "notes"
+name = "Notes"
+description = "notes"
+entry = "index.js"
+keyword = "note"
+""")?
+        std.sys.write_text("/plugins/notes/index.js", "return [{id:'note', title:'Note Result', action:{kind:'copy', text:splatter_query}}];")?
+        std.sys.Fs.make_dir_all("/plugins/generic")?
+        std.sys.write_text("/plugins/generic/plugin.toml", """
+id = "generic"
+name = "Generic"
+description = "generic"
+entry = "index.js"
+keyword = ""
+""")?
+        std.sys.write_text("/plugins/generic/index.js", "return [{id:'gen', title:'Generic Result', action:{kind:'copy', text:splatter_query}}];")?
+
+        let reg = PluginRegistry.new()
+        reg.discover(["/plugins"])
+        assert reg.len() == 3u64
+        assert reg.plugin_errors().is_empty()
+
+        let a = reg.query_all("calc 2+2", "")
+        assert a.len() == 2u64
+        assert a[0].id == "calc:calc"
+        assert a[1].id == "generic:gen"
+
+        let b = reg.query_all("note hello", "")
+        assert b.len() == 2u64
+        assert b[0].id == "notes:note"
+        assert b[1].id == "generic:gen"
+
+        let c = reg.query_all("cal", "")
+        assert c.len() == 2u64
+        assert c[0].id == "calc:calc"
+
+        let d = reg.query_all("calculator", "")
+        assert d.len() == 2u64
+        assert d[0].id == "calc:calc"
+
+        let e = reg.query_all("zzz-unrelated", "")
+        assert e.len() == 1u64
+        assert e[0].id == "generic:gen"
+    }
+}
+
+test "loader hot reload recompiles changed source and keeps valid bytecode on failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/plugins/live")?
+        std.sys.write_text("/plugins/live/plugin.toml", """
+id = "live"
+name = "Live"
+description = "live"
+entry = "index.ts"
+keyword = ""
+""")?
+        std.sys.write_text("/plugins/live/index.ts", loader_test_alpha_source("Title v1"))?
+
+        let reg = PluginRegistry.new()
+        reg.discover(["/plugins"])
+        assert reg.len() == 1u64
+        assert reg.plugin_errors().is_empty()
+        let before = reg.query_all("", "")
+        assert before.len() == 1u64 && before[0].title == "Title v1"
+        assert reg.reload_if_changed() == 0u64
+
+        std.sys.write_text("/plugins/live/index.ts", loader_test_alpha_source("Title v2"))?
+        assert reg.reload_if_changed() == 1u64
+        let after = reg.query_all("", "")
+        assert after.len() == 1u64 && after[0].title == "Title v2"
+
+        std.sys.write_text("/plugins/live/index.ts", "return [;")?
+        assert reg.reload_if_changed() == 0u64
+        assert reg.plugin_errors().len() == 1u64
+        let kept = reg.query_all("", "")
+        assert kept.len() == 1u64 && kept[0].title == "Title v2"
+    }
+}
+
+test "loader isolates broken plugins and reports errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/plugins/healthy")?
+        std.sys.write_text("/plugins/healthy/plugin.toml", LOADER_TEST_TOML_BETA)?
+        std.sys.write_text("/plugins/healthy/index.js", "return [{id:'ok', title:'Healthy Item', action:{kind:'copy', text:'ok'}}];")?
+        std.sys.Fs.make_dir_all("/plugins/bad_manifest")?
+        std.sys.write_text("/plugins/bad_manifest/plugin.toml", "this is not valid toml")?
+        std.sys.write_text("/plugins/bad_manifest/index.js", "return [];")?
+        std.sys.Fs.make_dir_all("/plugins/bad_js")?
+        std.sys.write_text("/plugins/bad_js/plugin.toml", """
+id = "bad-js"
+name = "Bad JS"
+description = "broken"
+entry = "index.js"
+keyword = ""
+""")?
+        std.sys.write_text("/plugins/bad_js/index.js", "return [;")?
+        std.sys.Fs.make_dir_all("/plugins/no_entry")?
+        std.sys.write_text("/plugins/no_entry/plugin.toml", """
+id = "no-entry"
+name = "No Entry"
+description = "missing entry"
+entry = "index.js"
+keyword = ""
+""")?
+        std.sys.Fs.make_dir_all("/plugins/not_a_plugin")?
+
+        let reg = PluginRegistry.new()
+        reg.discover(["/plugins"])
+        assert reg.len() == 1u64
+        let errors = reg.plugin_errors()
+        assert errors.len() == 3u64
+        let items = reg.query_all("", "")
+        assert items.len() == 1u64
+        assert items[0].id == "beta:ok"
+        assert items[0].title == "Healthy Item"
+    }
+}
+
+test "loader run_action persists escaped storage across registries" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/plugins/kv")?
+        std.sys.write_text("/plugins/kv/plugin.toml", """
+id = "kv"
+name = "KV"
+description = "storage"
+entry = "index.js"
+keyword = ""
+[caps]
+storage = true
+""")?
+        std.sys.write_text("/plugins/kv/index.js", """
+if (splatter_mode === 'query') {
+    const v = splatter_storage_get('note');
+    return [{id:'n', title: v === null ? 'empty' : v, action:{kind:'copy', text: v === null ? '' : v}}];
+}
+if (splatter_action_id === 'save') {
+    splatter_storage_set('note', splatter_payload);
+    return {kind:'copy', text:'saved'};
+}
+return {kind:'copy', text:'noop'};
+""")?
+
+        let reg = PluginRegistry.new()
+        reg.set_storage_dir("/data")
+        reg.discover(["/plugins"])
+        assert reg.len() == 1u64
+        assert reg.plugin_errors().is_empty()
+        let initial = reg.query_all("", "")
+        assert initial.len() == 1u64 && initial[0].title == "empty"
+
+        let saved = reg.run_action("kv", "save", "line1\twith\ttabs\nand \\slash", "")
+        assert saved == Action.CopyText { text: "saved" }
+        assert reg.plugin_errors().is_empty()
+        assert std.sys.Fs.read_text("/data/kv.kv")? == "note\tline1\\twith\\ttabs\\nand \\\\slash\n"
+
+        let reg2 = PluginRegistry.new()
+        reg2.set_storage_dir("/data")
+        reg2.discover(["/plugins"])
+        let restored = reg2.query_all("", "")
+        assert restored.len() == 1u64
+        assert restored[0].title == "line1\twith\ttabs\nand \\slash"
+        assert reg.run_action("missing-plugin", "save", "x", "") == Action.Noop
+    }
+}
