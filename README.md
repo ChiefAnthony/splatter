@@ -1,6 +1,6 @@
 <h1><img src="docs/images/hero.png" width="100%" alt="Splatter, a Mac launcher written in Blood."></h1>
 
-<img src="docs/images/launcher.png" width="100%" alt="The panel before typing: three favorite apps, then the running apps, with Calendar selected in red.">
+https://github.com/user-attachments/assets/23065344-f9ab-46df-b540-2578a7d40f04
 
 ## Features
 
