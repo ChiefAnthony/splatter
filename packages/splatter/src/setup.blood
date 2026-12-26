@@ -298,6 +298,18 @@ pub fn refuse_login(mut s: SetupState) {
     s.nope("macOS said no. Allow Splatter in System Settings, General, Login Items.")
 }
 
+/// Syncs the login valve with macOS. True once Login Items approval enables it.
+pub fn set_login(mut s: SetupState, on: bool) -> bool {
+    if on == s.on[0u64] { return false }
+    s.on[0u64] = on
+    if on {
+        s.note = ""
+        s.warn = false
+        s.after(260u64, .Flow(0u64))
+    }
+    on
+}
+
 priv fn SetupState.type_line(mut s: SetupState) {
     s.typed = 0u64
     let line = ASK_LINES[s.asking]

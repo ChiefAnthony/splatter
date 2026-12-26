@@ -123,6 +123,10 @@ test "valves ask for their own change and click as they turn" {
     assert update_setup(mut s, .Valve(0u64), 0.0).login
     refuse_login(mut s)
     assert !s.on[0u64] && !s.note.is_empty()
+    assert !set_login(mut s, false)
+    assert set_login(mut s, true)
+    assert s.on[0u64] && s.note.is_empty() && !s.warn
+    assert !set_login(mut s, true)
 }
 
 test "Ask AI adds three plugins and then rests" {

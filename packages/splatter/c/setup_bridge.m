@@ -149,18 +149,33 @@ int32_t splatter_mac_login_enabled(void) {
     return 0;
 }
 
-/// Returns 1 when macOS now reports the wanted state, 0 when it refused.
+/// Returns 1 when macOS now reports the wanted state, 2 when approval in Login Items is needed, 0 otherwise.
 int32_t splatter_mac_login_set(int32_t on) {
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
             SMAppService *app = SMAppService.mainAppService;
             if (on) {
                 [app registerAndReturnError:nil];
+                if (app.status == SMAppServiceStatusEnabled) {
+                    return 1;
+                }
+                if (app.status == SMAppServiceStatusRequiresApproval) {
+                    return 2;
+                }
+                return 0;
             } else {
                 [app unregisterAndReturnError:nil];
+                return app.status != SMAppServiceStatusEnabled ? 1 : 0;
             }
-            return (app.status == SMAppServiceStatusEnabled) == (on != 0) ? 1 : 0;
         }
         return 0;
+    }
+}
+
+void splatter_mac_open_login_settings(void) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            [SMAppService openSystemSettingsLoginItems];
+        }
     }
 }

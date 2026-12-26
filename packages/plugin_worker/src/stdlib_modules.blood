@@ -1,0 +1,599 @@
+namespace splatter
+
+priv const STDLIB_BASE64_JS: str = """
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function utf8Encode(text) {
+  if (text === null || text === undefined) return [];
+  const s = typeof text === "string" ? text : String(text);
+  const out = [];
+  let i = 0;
+  while (i < s.length) {
+    let cp = s.charCodeAt(i);
+    i += 1;
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i < s.length) {
+        const low = s.charCodeAt(i);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+          i += 1;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6));
+      out.push(0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12));
+      out.push(0x80 | ((cp >> 6) & 0x3f));
+      out.push(0x80 | (cp & 0x3f));
+    } else {
+      out.push(0xf0 | (cp >> 18));
+      out.push(0x80 | ((cp >> 12) & 0x3f));
+      out.push(0x80 | ((cp >> 6) & 0x3f));
+      out.push(0x80 | (cp & 0x3f));
+    }
+  }
+  return out;
+}
+
+function utf8Decode(bytes) {
+  if (!bytes || !bytes.length) return "";
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  while (i < n) {
+    const b0 = bytes[i] & 0xff;
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf && i + 1 < n) {
+      const b1 = bytes[i + 1] & 0xff;
+      if ((b1 & 0xc0) === 0x80) {
+        const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+        out += String.fromCharCode(cp);
+        i += 2;
+      } else {
+        out += String.fromCharCode(0xfffd);
+        i += 1;
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef && i + 2 < n) {
+      const b1 = bytes[i + 1] & 0xff;
+      const b2 = bytes[i + 2] & 0xff;
+      const validCont = (b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80;
+      const overlong = b0 === 0xe0 && b1 < 0xa0;
+      const surrogate = b0 === 0xed && b1 >= 0xa0;
+      if (validCont && !overlong && !surrogate) {
+        const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+        out += String.fromCharCode(cp);
+        i += 3;
+      } else {
+        out += String.fromCharCode(0xfffd);
+        i += 1;
+      }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4 && i + 3 < n) {
+      const b1 = bytes[i + 1] & 0xff;
+      const b2 = bytes[i + 2] & 0xff;
+      const b3 = bytes[i + 3] & 0xff;
+      const validCont = (b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80;
+      const overlong = b0 === 0xf0 && b1 < 0x90;
+      const tooHigh = b0 === 0xf4 && b1 > 0x8f;
+      if (validCont && !overlong && !tooHigh) {
+        const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+        const v = cp - 0x10000;
+        out += String.fromCharCode(0xd800 + (v >> 10)) + String.fromCharCode(0xdc00 + (v & 0x3ff));
+        i += 4;
+      } else {
+        out += String.fromCharCode(0xfffd);
+        i += 1;
+      }
+    } else {
+      out += String.fromCharCode(0xfffd);
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function encodeBytes(bytes) {
+  if (!bytes || !bytes.length) return "";
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  while (i + 2 < n) {
+    const num = ((bytes[i] & 0xff) << 16) | ((bytes[i + 1] & 0xff) << 8) | (bytes[i + 2] & 0xff);
+    out += B64[(num >> 18) & 63] + B64[(num >> 12) & 63] + B64[(num >> 6) & 63] + B64[num & 63];
+    i += 3;
+  }
+  if (i < n) {
+    const b0 = bytes[i] & 0xff;
+    const hasB1 = i + 1 < n;
+    const b1 = hasB1 ? (bytes[i + 1] & 0xff) : 0;
+    const num = (b0 << 16) | (b1 << 8);
+    out += B64[(num >> 18) & 63] + B64[(num >> 12) & 63];
+    if (hasB1) {
+      out += B64[(num >> 6) & 63] + "=";
+    } else {
+      out += "==";
+    }
+  }
+  return out;
+}
+
+function decodeBytes(b64) {
+  if (typeof b64 !== "string") return [];
+  let clean = "";
+  for (let i = 0; i < b64.length; i += 1) {
+    const c = b64.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) continue;
+    clean += b64.charAt(i);
+  }
+  if (clean.length === 0) return [];
+  let pad = 0;
+  let dataLen = clean.length;
+  while (dataLen > 0 && clean.charAt(dataLen - 1) === "=") {
+    pad += 1;
+    dataLen -= 1;
+  }
+  if (pad > 2) return [];
+  if (pad > 0 && clean.length % 4 !== 0) return [];
+  if (dataLen % 4 === 1) return [];
+  let bits = 0;
+  let count = 0;
+  const bytes = [];
+  for (let i = 0; i < dataLen; i += 1) {
+    const idx = B64.indexOf(clean.charAt(i));
+    if (idx < 0) return [];
+    bits = (bits << 6) | idx;
+    count += 6;
+    if (count >= 8) {
+      count -= 8;
+      bytes.push((bits >> count) & 0xff);
+      bits = bits & ((1 << count) - 1);
+    }
+  }
+  return bytes;
+}
+
+function encode(text) {
+  return encodeBytes(utf8Encode(text));
+}
+
+function decode(b64) {
+  return utf8Decode(decodeBytes(b64));
+}
+
+return { encode, decode, encodeBytes, decodeBytes, utf8Encode, utf8Decode };
+"""
+
+priv const STDLIB_URL_JS: str = """
+function safeDecode(text) {
+  if (text === null || text === undefined) return "";
+  const s = typeof text === "string" ? text : String(text);
+  try {
+    return decodeURIComponent(s);
+  } catch (e) {
+    return "";
+  }
+}
+
+function encodeQuery(params) {
+  if (!params || typeof params !== "object") return "";
+  const parts = [];
+  if (Array.isArray(params)) {
+    for (let i = 0; i < params.length; i += 1) {
+      const entry = params[i];
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const k = entry[0];
+      const v = entry[1];
+      if (k === null || k === undefined || v === null || v === undefined) continue;
+      parts.push(encodeURIComponent(String(k)) + "=" + encodeURIComponent(String(v)));
+    }
+    return parts.join("&");
+  }
+  const keys = Object.keys(params);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = params[k];
+    if (v === null || v === undefined) continue;
+    if (Array.isArray(v)) {
+      for (let j = 0; j < v.length; j += 1) {
+        if (v[j] === null || v[j] === undefined) continue;
+        parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v[j])));
+      }
+    } else {
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v)));
+    }
+  }
+  return parts.join("&");
+}
+
+function decodeQueryPart(raw) {
+  const spaced = raw.split("+").join(" ");
+  try {
+    return decodeURIComponent(spaced);
+  } catch (e) {
+    return spaced;
+  }
+}
+
+function parseQuery(qs) {
+  const out = {};
+  if (typeof qs !== "string") return out;
+  let body = qs;
+  if (body.length > 0 && body.charAt(0) === "?") {
+    body = body.slice(1);
+  }
+  if (body.length === 0) return out;
+  const pairs = body.split("&");
+  for (let i = 0; i < pairs.length; i += 1) {
+    const pair = pairs[i];
+    if (pair.length === 0) continue;
+    const eq = pair.indexOf("=");
+    const rawKey = eq < 0 ? pair : pair.slice(0, eq);
+    const rawVal = eq < 0 ? "" : pair.slice(eq + 1);
+    const key = decodeQueryPart(rawKey);
+    if (key.length === 0 || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = decodeQueryPart(rawVal);
+  }
+  return out;
+}
+
+function buildUrl(base, params) {
+  const baseStr = base === null || base === undefined ? "" : (typeof base === "string" ? base : String(base));
+  const qs = encodeQuery(params);
+  if (qs.length === 0) return baseStr;
+  const hashIdx = baseStr.indexOf("#");
+  const beforeHash = hashIdx < 0 ? baseStr : baseStr.slice(0, hashIdx);
+  const hash = hashIdx < 0 ? "" : baseStr.slice(hashIdx);
+  let sep = "?";
+  if (beforeHash.indexOf("?") >= 0) {
+    const last = beforeHash.charAt(beforeHash.length - 1);
+    sep = (last === "?" || last === "&") ? "" : "&";
+  }
+  return beforeHash + sep + qs + hash;
+}
+
+return { encodeQuery, parseQuery, safeDecode, buildUrl };
+"""
+
+priv const STDLIB_TEXT_JS: str = """
+function toStr(text) {
+  if (text === null || text === undefined) return "";
+  return typeof text === "string" ? text : String(text);
+}
+
+function isLowerCode(c) {
+  return c >= 97 && c <= 122;
+}
+
+function isUpperCode(c) {
+  return c >= 65 && c <= 90;
+}
+
+function isDigitCode(c) {
+  return c >= 48 && c <= 57;
+}
+
+function isAlnumCode(c) {
+  return isLowerCode(c) || isUpperCode(c) || isDigitCode(c);
+}
+
+function isSpaceCode(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function splitWords(text) {
+  const s = toStr(text);
+  const words = [];
+  let start = -1;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (!isAlnumCode(c)) {
+      if (start >= 0) {
+        words.push(s.slice(start, i));
+        start = -1;
+      }
+      continue;
+    }
+    if (start < 0) {
+      start = i;
+      continue;
+    }
+    const prev = s.charCodeAt(i - 1);
+    const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+    const camelSplit = isUpperCode(c) && (isLowerCode(prev) || isDigitCode(prev));
+    const acronymSplit = isUpperCode(prev) && isUpperCode(c) && isLowerCode(next);
+    if (camelSplit || acronymSplit) {
+      words.push(s.slice(start, i));
+      start = i;
+    }
+  }
+  if (start >= 0) {
+    words.push(s.slice(start));
+  }
+  return words;
+}
+
+function slugify(text) {
+  const words = splitWords(text);
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    out.push(words[i].toLowerCase());
+  }
+  return out.join("-");
+}
+
+function titleCase(text) {
+  const s = toStr(text);
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    if (isSpaceCode(s.charCodeAt(i))) {
+      const wsStart = i;
+      while (i < s.length && isSpaceCode(s.charCodeAt(i))) {
+        i += 1;
+      }
+      out += s.slice(wsStart, i);
+    } else {
+      const wStart = i;
+      while (i < s.length && !isSpaceCode(s.charCodeAt(i))) {
+        i += 1;
+      }
+      const w = s.slice(wStart, i);
+      out += w.slice(0, 1).toUpperCase() + w.slice(1).toLowerCase();
+    }
+  }
+  return out;
+}
+
+function camelCase(text) {
+  const words = splitWords(text);
+  if (words.length === 0) return "";
+  let out = words[0].toLowerCase();
+  for (let i = 1; i < words.length; i += 1) {
+    const w = words[i];
+    out += w.slice(0, 1).toUpperCase() + w.slice(1).toLowerCase();
+  }
+  return out;
+}
+
+function snakeCase(text) {
+  const words = splitWords(text);
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    out.push(words[i].toLowerCase());
+  }
+  return out.join("_");
+}
+
+function wordCount(text) {
+  const s = toStr(text);
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < s.length; i += 1) {
+    if (isSpaceCode(s.charCodeAt(i))) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function byteLength(text) {
+  const s = toStr(text);
+  let total = 0;
+  let i = 0;
+  while (i < s.length) {
+    const cp = s.charCodeAt(i);
+    i += 1;
+    if (cp < 0x80) {
+      total += 1;
+    } else if (cp < 0x800) {
+      total += 2;
+    } else if (cp >= 0xd800 && cp <= 0xdbff && i < s.length) {
+      const low = s.charCodeAt(i);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        total += 4;
+        i += 1;
+      } else {
+        total += 3;
+      }
+    } else {
+      total += 3;
+    }
+  }
+  return total;
+}
+
+function truncate(text, max) {
+  const s = toStr(text);
+  if (typeof max !== "number" || !Number.isFinite(max) || max <= 0) return "";
+  const limit = Math.floor(max);
+  if (s.length <= limit) return s;
+  if (limit <= 3) {
+    let cut = limit;
+    if (cut > 0) {
+      const last = s.charCodeAt(cut - 1);
+      if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+    }
+    return s.slice(0, cut);
+  }
+  let cut = limit - 3;
+  if (cut > 0) {
+    const last = s.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  }
+  return s.slice(0, cut) + "...";
+}
+
+return { slugify, titleCase, camelCase, snakeCase, wordCount, byteLength, truncate };
+"""
+
+priv const STDLIB_DATE_JS: str = """
+function toIso(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toISOString();
+  } catch (e) {
+    return "";
+  }
+}
+
+function parseIso(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+  const neg = ms < 0;
+  const abs = Math.floor(Math.abs(ms));
+  if (abs === 0) return "0ms";
+  if (abs < 1000) return (neg ? "-" : "") + abs + "ms";
+  let rem = abs;
+  const days = Math.floor(rem / 86400000);
+  rem -= days * 86400000;
+  const hours = Math.floor(rem / 3600000);
+  rem -= hours * 3600000;
+  const minutes = Math.floor(rem / 60000);
+  rem -= minutes * 60000;
+  const seconds = Math.floor(rem / 1000);
+  rem -= seconds * 1000;
+  const parts = [];
+  if (days > 0) parts.push(days + "d");
+  if (hours > 0) parts.push(hours + "h");
+  if (minutes > 0) parts.push(minutes + "m");
+  if (seconds > 0) parts.push(seconds + "s");
+  if (rem > 0) parts.push(rem + "ms");
+  return (neg ? "-" : "") + parts.join(" ");
+}
+
+function unixSeconds(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000);
+}
+
+return { toIso, parseIso, formatDuration, unixSeconds };
+"""
+
+priv const STDLIB_FUZZY_JS: str = """
+function isBoundary(target, idx) {
+  if (idx === 0) return true;
+  const prev = target.charCodeAt(idx - 1);
+  if (prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 46 || prev === 58) return true;
+  const curr = target.charCodeAt(idx);
+  const prevLower = prev >= 97 && prev <= 122;
+  const currUpper = curr >= 65 && curr <= 90;
+  return prevLower && currUpper;
+}
+
+function score(query, target) {
+  const q = query === null || query === undefined ? "" : (typeof query === "string" ? query : String(query));
+  const t = target === null || target === undefined ? "" : (typeof target === "string" ? target : String(target));
+  if (q.length === 0) return 0;
+  if (t.length === 0 || q.length > t.length) return -1;
+  const ql = q.toLowerCase();
+  const tl = t.toLowerCase();
+  let qi = 0;
+  let total = 0;
+  let prevIdx = -2;
+  for (let ti = 0; ti < tl.length && qi < ql.length; ti += 1) {
+    if (tl.charCodeAt(ti) === ql.charCodeAt(qi)) {
+      total += 100;
+      if (ti === prevIdx + 1) {
+        total += 120;
+      } else if (prevIdx >= 0) {
+        total -= (ti - prevIdx - 1) * 5;
+      }
+      if (isBoundary(t, ti)) {
+        total += 150;
+      }
+      if (t.charCodeAt(ti) === q.charCodeAt(qi)) {
+        total += 10;
+      }
+      prevIdx = ti;
+      qi += 1;
+    }
+  }
+  if (qi < ql.length) return -1;
+  if (tl === ql) {
+    total += 1000;
+  } else if (tl.startsWith(ql)) {
+    total += 500;
+  } else {
+    const subIdx = tl.indexOf(ql);
+    if (subIdx >= 0) {
+      total += 200;
+      if (isBoundary(t, subIdx)) total += 100;
+    }
+  }
+  total -= (t.length - q.length);
+  return total < 1 ? 1 : total;
+}
+
+function defaultKey(item) {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && typeof item.title === "string") return item.title;
+  return item === null || item === undefined ? "" : String(item);
+}
+
+function filter(query, items, getKey) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const q = query === null || query === undefined ? "" : (typeof query === "string" ? query : String(query));
+  if (q.length === 0) return items.slice();
+  const keyFn = typeof getKey === "function" ? getKey : defaultKey;
+  const ranked = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const s = score(q, keyFn(items[i]));
+    if (s >= 0) {
+      ranked.push({ item: items[i], score: s, idx: i });
+    }
+  }
+  ranked.sort(function(a, b) {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.idx - b.idx;
+  });
+  const out = [];
+  for (let i = 0; i < ranked.length; i += 1) {
+    out.push(ranked[i].item);
+  }
+  return out;
+}
+
+return { score, filter };
+"""
+
+pub fn splatter_stdlib_module(name: str) -> ps.ModuleSource {
+    if name == "splatter/base64" {
+        return ps.ModuleSource.Code { name: "splatter/base64", code: STDLIB_BASE64_JS }
+    }
+    if name == "splatter/url" {
+        return ps.ModuleSource.Code { name: "splatter/url", code: STDLIB_URL_JS }
+    }
+    if name == "splatter/text" {
+        return ps.ModuleSource.Code { name: "splatter/text", code: STDLIB_TEXT_JS }
+    }
+    if name == "splatter/date" {
+        return ps.ModuleSource.Code { name: "splatter/date", code: STDLIB_DATE_JS }
+    }
+    if name == "splatter/fuzzy" {
+        return ps.ModuleSource.Code { name: "splatter/fuzzy", code: STDLIB_FUZZY_JS }
+    }
+    ps.ModuleSource.Missing {
+        failure: ps.failure("ModuleNotFound", "Unknown Splatter module: ${name}"),
+    }
+}

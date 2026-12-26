@@ -1,0 +1,23 @@
+{
+  "fixtures": [
+    {
+      "name": "txt transform",
+      "mode": "query",
+      "query": "txt hello",
+      "expect_min_items": 8,
+      "expect_ids": ["text-tools:uppercase", "text-tools:lowercase", "text-tools:base64-encode"],
+      "expect_visible_ids": ["text-tools:uppercase", "text-tools:lowercase", "text-tools:base64-encode"],
+      "expect_action_kind": "copy"
+    },
+    {
+      "name": "clipboard fallback on bare txt",
+      "mode": "query",
+      "query": "txt",
+      "clipboard": "Sample Clip",
+      "expect_min_items": 8,
+      "expect_ids": ["text-tools:uppercase"],
+      "expect_visible_ids": ["text-tools:uppercase"],
+      "expect_action_kind": "copy"
+    }
+  ]
+}

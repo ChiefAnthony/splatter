@@ -213,11 +213,254 @@ int32_t splatter_mac_agent_cancel(void) {
     return 1;
 }
 
-int32_t splatter_mac_agent_start(
+static int agent_append_sbpl_str(char **buf, size_t *len, size_t *cap, const char *s) {
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        size_t next = (*cap == 0) ? 1024 : *cap * 2;
+        while (next < *len + slen + 1) next *= 2;
+        char *grown = realloc(*buf, next);
+        if (!grown) return -1;
+        *buf = grown;
+        *cap = next;
+    }
+    memcpy(*buf + *len, s, slen);
+    *len += slen;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+static int agent_append_sbpl_path_expr(char **buf, size_t *len, size_t *cap, const char *kind, const char *raw_path) {
+    if (!raw_path || raw_path[0] == '\0') return 0;
+    size_t plen = strlen(raw_path);
+    while (plen > 1 && raw_path[plen - 1] == '/') plen -= 1;
+
+    if (agent_append_sbpl_str(buf, len, cap, " (") != 0 ||
+        agent_append_sbpl_str(buf, len, cap, kind) != 0 ||
+        agent_append_sbpl_str(buf, len, cap, " \"") != 0) return -1;
+    for (size_t i = 0; i < plen; i++) {
+        char c = raw_path[i];
+        if (c == '"' || c == '\\') {
+            char esc[3] = {'\\', c, '\0'};
+            if (agent_append_sbpl_str(buf, len, cap, esc) != 0) return -1;
+        } else {
+            char ch[2] = {c, '\0'};
+            if (agent_append_sbpl_str(buf, len, cap, ch) != 0) return -1;
+        }
+    }
+    return agent_append_sbpl_str(buf, len, cap, "\")");
+}
+
+static int agent_append_sbpl_subpath(char **buf, size_t *len, size_t *cap, const char *raw_path) {
+    return agent_append_sbpl_path_expr(buf, len, cap, "subpath", raw_path);
+}
+
+static int agent_append_sbpl_literal(char **buf, size_t *len, size_t *cap, const char *raw_path) {
+    return agent_append_sbpl_path_expr(buf, len, cap, "literal", raw_path);
+}
+
+static int agent_append_home_variants(char **buf, size_t *len, size_t *cap, const char *kind, const char *home, const char *real_home, const char *rel) {
+    char p[PATH_MAX];
+    int n = snprintf(p, sizeof(p), "%s/%s", home, rel);
+    if (n > 0 && (size_t)n < sizeof(p)) {
+        if (agent_append_sbpl_path_expr(buf, len, cap, kind, p) != 0) return -1;
+    }
+    if (real_home && real_home[0] != '\0' && strcmp(real_home, home) != 0) {
+        n = snprintf(p, sizeof(p), "%s/%s", real_home, rel);
+        if (n > 0 && (size_t)n < sizeof(p)) {
+            if (agent_append_sbpl_path_expr(buf, len, cap, kind, p) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int agent_write_deny_opencode_json(const char *stage_dir) {
+    char cfg_path[PATH_MAX];
+    int n = snprintf(cfg_path, sizeof(cfg_path), "%s/opencode.json", stage_dir);
+    if (n <= 0 || (size_t)n >= sizeof(cfg_path)) return -1;
+    struct stat lst;
+    if (lstat(cfg_path, &lst) == 0) {
+        if (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) {
+            return -1;
+        }
+        if (unlink(cfg_path) != 0) {
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    int fd = open(cfg_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0400);
+    if (fd < 0) return -1;
+    const char *body = "{\"permission\":{\"*\":\"deny\"}}\n";
+    size_t blen = strlen(body);
+    size_t off = 0;
+    while (off < blen) {
+        ssize_t w = write(fd, body + off, blen - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    (void)fchmod(fd, 0400);
+    return close(fd) == 0 ? 0 : -1;
+}
+
+static char *agent_build_sandbox_profile(const char *stage_dir, const char *real_stage) {
+    char *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    // Deny all file writes globally, then allow only the isolated stage dir and narrow OpenCode state dirs.
+    if (agent_append_sbpl_str(&buf, &len, &cap, "(version 1)\n(allow default)\n(deny file-write*)\n") != 0) {
+        free(buf);
+        return NULL;
+    }
+
+    const char *home = getenv("HOME");
+    char real_home[PATH_MAX];
+    real_home[0] = '\0';
+    if (home && home[0] != '\0') {
+        (void)realpath(home, real_home);
+    }
+
+    if (agent_append_sbpl_str(&buf, &len, &cap, "(allow file-write*") != 0 ||
+        agent_append_sbpl_literal(&buf, &len, &cap, "/dev/null") != 0 ||
+        agent_append_sbpl_literal(&buf, &len, &cap, "/dev/tty") != 0 ||
+        agent_append_sbpl_literal(&buf, &len, &cap, "/dev/dtracehelper") != 0 ||
+        agent_append_sbpl_subpath(&buf, &len, &cap, stage_dir) != 0) {
+        free(buf);
+        return NULL;
+    }
+    if (real_stage && real_stage[0] != '\0' && strcmp(real_stage, stage_dir) != 0) {
+        if (agent_append_sbpl_subpath(&buf, &len, &cap, real_stage) != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+
+    // Allow only narrow OpenCode cache/state dirs (never ~/.opencode/bin, /tmp, or arbitrary paths).
+    if (home && home[0] != '\0') {
+        const char *write_dirs[] = {
+            ".cache/opencode",
+            ".local/share/opencode",
+            ".local/state/opencode",
+            NULL
+        };
+        for (int i = 0; write_dirs[i]; i++) {
+            if (agent_append_home_variants(&buf, &len, &cap, "subpath", home, real_home, write_dirs[i]) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+    }
+    if (agent_append_sbpl_str(&buf, &len, &cap, ")\n") != 0) {
+        free(buf);
+        return NULL;
+    }
+
+    // Protect stage_dir/opencode.json and ~/.local/share/opencode/auth.json from modification.
+    char cfg_stage[PATH_MAX];
+    int n1 = snprintf(cfg_stage, sizeof(cfg_stage), "%s/opencode.json", stage_dir);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(cfg_stage) ||
+        agent_append_sbpl_str(&buf, &len, &cap, "(deny file-write*") != 0 ||
+        agent_append_sbpl_literal(&buf, &len, &cap, cfg_stage) != 0) {
+        free(buf);
+        return NULL;
+    }
+    if (real_stage && real_stage[0] != '\0' && strcmp(real_stage, stage_dir) != 0) {
+        char cfg_real[PATH_MAX];
+        int n2 = snprintf(cfg_real, sizeof(cfg_real), "%s/opencode.json", real_stage);
+        if (n2 > 0 && (size_t)n2 < sizeof(cfg_real)) {
+            if (agent_append_sbpl_literal(&buf, &len, &cap, cfg_real) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+    }
+    if (home && home[0] != '\0') {
+        if (agent_append_home_variants(&buf, &len, &cap, "literal", home, real_home, ".local/share/opencode/auth.json") != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+    if (agent_append_sbpl_str(&buf, &len, &cap, ")\n") != 0) {
+        free(buf);
+        return NULL;
+    }
+
+    // Block connecting to user Unix domain sockets (including Splatter's control.sock) while
+    // keeping macOS system daemon sockets under /private/var/run (DNS/mDNSResponder) working.
+    if (agent_append_sbpl_str(&buf, &len, &cap,
+                              "(deny network-outbound (remote unix-socket))\n"
+                              "(allow network-outbound (remote unix-socket (subpath \"/private/var/run\")))\n"
+                              "(allow network-outbound (remote unix-socket (subpath \"/var/run\")))\n") != 0) {
+        free(buf);
+        return NULL;
+    }
+
+    // Block reading sensitive credential stores and Splatter private config/state/storage.
+    if (home && home[0] != '\0') {
+        const char *deny_read_dirs[] = {
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            "Library/Keychains",
+            ".config/splatter",
+            ".local/share/splatter",
+            NULL
+        };
+        const char *deny_read_files[] = {
+            ".netrc",
+            NULL
+        };
+        if (agent_append_sbpl_str(&buf, &len, &cap, "(deny file-read*") != 0) {
+            free(buf);
+            return NULL;
+        }
+        for (int i = 0; deny_read_dirs[i]; i++) {
+            if (agent_append_home_variants(&buf, &len, &cap, "subpath", home, real_home, deny_read_dirs[i]) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+        for (int i = 0; deny_read_files[i]; i++) {
+            if (agent_append_home_variants(&buf, &len, &cap, "literal", home, real_home, deny_read_files[i]) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+        if (agent_append_sbpl_str(&buf, &len, &cap, ")\n") != 0) {
+            free(buf);
+            return NULL;
+        }
+        // Re-allow reading the isolated stage_dir (which lives under ~/.config/splatter/.staging).
+        if (agent_append_sbpl_str(&buf, &len, &cap, "(allow file-read*") != 0 ||
+            agent_append_sbpl_subpath(&buf, &len, &cap, stage_dir) != 0) {
+            free(buf);
+            return NULL;
+        }
+        if (real_stage && real_stage[0] != '\0' && strcmp(real_stage, stage_dir) != 0) {
+            if (agent_append_sbpl_subpath(&buf, &len, &cap, real_stage) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+        if (agent_append_sbpl_str(&buf, &len, &cap, ")\n") != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+
+    return buf;
+}
+
+static int32_t agent_start_common(
     const uint8_t *cmd_ptr, size_t cmd_len,
     const uint8_t *model_ptr, size_t model_len,
     const uint8_t *cwd_ptr, size_t cwd_len,
-    const uint8_t *prompt_ptr, size_t prompt_len
+    const uint8_t *prompt_ptr, size_t prompt_len,
+    int isolated
 ) {
     if (!prompt_ptr || prompt_len == 0) return -1;
 
@@ -233,6 +476,8 @@ int32_t splatter_mac_agent_start(
     char *model = agent_copy_str(model_ptr, model_len);
     char *cwd = agent_copy_str(cwd_ptr, cwd_len);
     char *prompt = agent_copy_str(prompt_ptr, prompt_len);
+    char *profile = NULL;
+
     if (!bin || !model || !cwd || !prompt) {
         free(bin);
         free(model);
@@ -241,12 +486,42 @@ int32_t splatter_mac_agent_start(
         return -1;
     }
 
+    if (isolated) {
+        struct stat st;
+        if (cwd[0] == '\0' || stat(cwd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            !agent_is_exec("/usr/bin/sandbox-exec")) {
+            free(bin);
+            free(model);
+            free(cwd);
+            free(prompt);
+            return -1;
+        }
+        char real_stage[PATH_MAX];
+        const char *stage_eff = realpath(cwd, real_stage) ? real_stage : cwd;
+        if (agent_write_deny_opencode_json(stage_eff) != 0) {
+            free(bin);
+            free(model);
+            free(cwd);
+            free(prompt);
+            return -1;
+        }
+        profile = agent_build_sandbox_profile(cwd, stage_eff);
+        if (!profile) {
+            free(bin);
+            free(model);
+            free(cwd);
+            free(prompt);
+            return -1;
+        }
+    }
+
     if (!g_agent_queue) {
         if (pipe(g_agent_ready) != 0) {
             free(bin);
             free(model);
             free(cwd);
             free(prompt);
+            free(profile);
             return -1;
         }
         (void)fcntl(g_agent_ready[0], F_SETFD, FD_CLOEXEC);
@@ -310,14 +585,29 @@ int32_t splatter_mac_agent_start(
             }
         }
 
-        char *argv[12];
+        char *argv[16];
         int argc = 0;
-        argv[argc++] = bin;
-        argv[argc++] = "run";
-        argv[argc++] = "--auto";
-        argv[argc++] = "--format";
-        argv[argc++] = "default";
-        argv[argc++] = "--archived";
+        const char *spawn_path = bin;
+        if (isolated) {
+            spawn_path = "/usr/bin/sandbox-exec";
+            argv[argc++] = "/usr/bin/sandbox-exec";
+            argv[argc++] = "-p";
+            argv[argc++] = profile;
+            argv[argc++] = "--";
+            argv[argc++] = bin;
+            argv[argc++] = "run";
+            argv[argc++] = "--standalone";
+            argv[argc++] = "--format";
+            argv[argc++] = "default";
+            argv[argc++] = "--archived";
+        } else {
+            argv[argc++] = bin;
+            argv[argc++] = "run";
+            argv[argc++] = "--auto";
+            argv[argc++] = "--format";
+            argv[argc++] = "default";
+            argv[argc++] = "--archived";
+        }
         if (model[0] != '\0') {
             argv[argc++] = "--model";
             argv[argc++] = model;
@@ -327,7 +617,7 @@ int32_t splatter_mac_agent_start(
 
         char **envp = agent_build_env();
         pid_t pid = -1;
-        int spawn_rc = posix_spawn(&pid, bin, &io, &attr, argv, envp ? envp : environ);
+        int spawn_rc = posix_spawn(&pid, spawn_path, &io, &attr, argv, envp ? envp : environ);
         agent_free_env(envp);
         posix_spawnattr_destroy(&attr);
         posix_spawn_file_actions_destroy(&io);
@@ -472,9 +762,28 @@ int32_t splatter_mac_agent_start(
         free(model);
         free(cwd);
         free(prompt);
+        free(profile);
     });
 
     return g_agent_ready[0];
+}
+
+int32_t splatter_mac_agent_start(
+    const uint8_t *cmd_ptr, size_t cmd_len,
+    const uint8_t *model_ptr, size_t model_len,
+    const uint8_t *cwd_ptr, size_t cwd_len,
+    const uint8_t *prompt_ptr, size_t prompt_len
+) {
+    return agent_start_common(cmd_ptr, cmd_len, model_ptr, model_len, cwd_ptr, cwd_len, prompt_ptr, prompt_len, 0);
+}
+
+int32_t splatter_mac_agent_start_isolated(
+    const uint8_t *cmd_ptr, size_t cmd_len,
+    const uint8_t *model_ptr, size_t model_len,
+    const uint8_t *stage_dir, size_t stage_len,
+    const uint8_t *prompt_ptr, size_t prompt_len
+) {
+    return agent_start_common(cmd_ptr, cmd_len, model_ptr, model_len, stage_dir, stage_len, prompt_ptr, prompt_len, 1);
 }
 
 int32_t splatter_mac_agent_poll(void) {

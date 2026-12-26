@@ -1,0 +1,274 @@
+namespace splatter
+
+@derive(Eq, Show)
+pub struct ThemePalette {
+    pub id: str
+    pub name: str
+    pub surface: u32 = BLOOD_SURFACE_HEX
+    pub glass: u32 = BLOOD_GLASS_HEX
+    pub footer: u32 = BLOOD_FOOTER_HEX
+    pub glass_footer: u32 = 0x0A0908u32
+    pub menu: u32 = BLOOD_MENU_HEX
+    pub hover: u32 = BLOOD_HOVER_HEX
+    pub control: u32 = BLOOD_CONTROL_HEX
+    pub track: u32 = BLOOD_TRACK_HEX
+    pub border: u32 = BLOOD_BORDER_HEX
+    pub menu_border: u32 = BLOOD_MENU_BORDER_HEX
+    pub crimson: u32 = BLOOD_CRIMSON_HEX
+    pub stamp: u32 = BLOOD_STAMP_HEX
+    pub match_hl: u32 = BLOOD_MATCH_HEX
+    pub burgundy: u32 = BLOOD_BURGUNDY_HEX
+    pub bone: u32 = BLOOD_BONE_HEX
+    pub active_text: u32 = 0xFFFFFFu32
+    pub title_text: u32 = 0xF2F2F2u32
+    pub dim: u32 = BLOOD_DIM_HEX
+    pub muted: u32 = BLOOD_MUTED_HEX
+    pub gold: u32 = BLOOD_GOLD_HEX
+    pub stamp_ink: u32 = BLOOD_STAMP_INK_HEX
+    pub use_brand_stamps: bool = true
+}
+
+pub fn ThemePalette.blood() -> ThemePalette {
+    ThemePalette {
+        id: "blood"
+        name: "Blood"
+        use_brand_stamps: true
+    }
+}
+
+pub fn ThemePalette.obsidian() -> ThemePalette {
+    ThemePalette {
+        id: "obsidian"
+        name: "Obsidian"
+        surface: 0x0D1117u32
+        glass: 0x131922u32
+        footer: 0x11161Eu32
+        glass_footer: 0x090C11u32
+        menu: 0x161D27u32
+        hover: 0x1E2836u32
+        control: 0x263242u32
+        track: 0x334155u32
+        border: 0x243040u32
+        menu_border: 0x2F3E52u32
+        crimson: 0x22D3EEu32
+        stamp: 0x06B6D4u32
+        match_hl: 0x67E8F9u32
+        burgundy: 0x123342u32
+        bone: 0xE6EDF3u32
+        active_text: 0xFFFFFFu32
+        title_text: 0xF0F6FCu32
+        dim: 0xB6C2CFu32
+        muted: 0x8B98A8u32
+        gold: 0x7DD3FCu32
+        stamp_ink: 0x051014u32
+        use_brand_stamps: false
+    }
+}
+
+pub fn ThemePalette.bone_amber() -> ThemePalette {
+    ThemePalette {
+        id: "bone-amber"
+        name: "Bone Amber"
+        surface: 0x14120Fu32
+        glass: 0x1D1A15u32
+        footer: 0x181511u32
+        glass_footer: 0x0D0B09u32
+        menu: 0x201C17u32
+        hover: 0x2A251Eu32
+        control: 0x362F26u32
+        track: 0x473E33u32
+        border: 0x332C24u32
+        menu_border: 0x41382Eu32
+        crimson: 0xE09F3Eu32
+        stamp: 0xF2B14Eu32
+        match_hl: 0xF7C978u32
+        burgundy: 0x3B2A14u32
+        bone: 0xF3ECE0u32
+        active_text: 0xFFFBF2u32
+        title_text: 0xF7F1E5u32
+        dim: 0xD2C7B5u32
+        muted: 0xA39682u32
+        gold: 0xE9C46Au32
+        stamp_ink: 0x120E08u32
+        use_brand_stamps: false
+    }
+}
+
+priv fn parse_optional_hex_field(
+    doc: toml.Value,
+    colors: Option<toml.Value>,
+    key: str,
+    fallback: u32,
+) -> Result<u32, str> {
+    let raw_val: Option<toml.Value> = match doc.get(key) {
+        .Some(v) => .Some(v),
+        .None => match colors {
+            .Some(tbl) => tbl.get(key),
+            .None => .None,
+        },
+    }
+    let .Some(val) = raw_val else { return .Ok(fallback) }
+    let toml.Value.Str { v: hex } = val else {
+        return .Err("theme field '${key}' must be a hex color string")
+    }
+    let .Some(rgb) = parse_hex_rgb(hex.trim()) else {
+        return .Err("invalid hex color for '${key}': '${hex}'")
+    }
+    .Ok(rgb)
+}
+
+pub fn parse_theme_preset(toml_text: str) -> Result<ThemePalette, str> {
+    let doc = match (try toml.parse(toml_text)) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("invalid theme TOML: ${e}"),
+    }
+    let .Some(id_val) = doc.get("id") else {
+        return .Err("theme missing required field 'id'")
+    }
+    let toml.Value.Str { v: id } = id_val else {
+        return .Err("theme field 'id' must be a string")
+    }
+    if !valid_plugin_id(id) {
+        return .Err("invalid theme id '${id}'")
+    }
+
+    let name = match doc.get("name") {
+        .Some(v) => {
+            let toml.Value.Str { v: s } = v else {
+                return .Err("theme field 'name' must be a string")
+            }
+            let trimmed = s.trim()
+            if trimmed.is_empty() { id.clone() } else { trimmed }
+        }
+        .None => id.clone(),
+    }
+
+    let use_brand_stamps = match doc.get("use_brand_stamps") {
+        .Some(v) => {
+            let toml.Value.Bool { v: b } = v else {
+                return .Err("theme field 'use_brand_stamps' must be a boolean")
+            }
+            b
+        }
+        .None => id == "blood",
+    }
+
+    let colors_tbl: Option<toml.Value> = match doc.get("colors") {
+        .Some(v) => {
+            if v is toml.Value.Table { .. } {
+                .Some(v)
+            } else {
+                return .Err("theme field 'colors' must be a table")
+            }
+        }
+        .None => .None,
+    }
+
+    let base = ThemePalette.blood()
+    let surface = parse_optional_hex_field(doc, colors_tbl, "surface", base.surface)?
+    let glass = parse_optional_hex_field(doc, colors_tbl, "glass", base.glass)?
+    let footer = parse_optional_hex_field(doc, colors_tbl, "footer", base.footer)?
+    let glass_footer = parse_optional_hex_field(doc, colors_tbl, "glass_footer", base.glass_footer)?
+    let menu = parse_optional_hex_field(doc, colors_tbl, "menu", base.menu)?
+    let hover = parse_optional_hex_field(doc, colors_tbl, "hover", base.hover)?
+    let control = parse_optional_hex_field(doc, colors_tbl, "control", base.control)?
+    let track = parse_optional_hex_field(doc, colors_tbl, "track", base.track)?
+    let border = parse_optional_hex_field(doc, colors_tbl, "border", base.border)?
+    let menu_border = parse_optional_hex_field(doc, colors_tbl, "menu_border", base.menu_border)?
+    let crimson = parse_optional_hex_field(doc, colors_tbl, "crimson", base.crimson)?
+    let stamp = parse_optional_hex_field(doc, colors_tbl, "stamp", base.stamp)?
+    let match_hl = parse_optional_hex_field(doc, colors_tbl, "match_hl", base.match_hl)?
+    let burgundy = parse_optional_hex_field(doc, colors_tbl, "burgundy", base.burgundy)?
+    let bone = parse_optional_hex_field(doc, colors_tbl, "bone", base.bone)?
+    let active_text = parse_optional_hex_field(doc, colors_tbl, "active_text", base.active_text)?
+    let title_text = parse_optional_hex_field(doc, colors_tbl, "title_text", base.title_text)?
+    let dim = parse_optional_hex_field(doc, colors_tbl, "dim", base.dim)?
+    let muted = parse_optional_hex_field(doc, colors_tbl, "muted", base.muted)?
+    let gold = parse_optional_hex_field(doc, colors_tbl, "gold", base.gold)?
+    let stamp_ink = parse_optional_hex_field(doc, colors_tbl, "stamp_ink", base.stamp_ink)?
+
+    .Ok(ThemePalette {
+        id
+        name
+        surface
+        glass
+        footer
+        glass_footer
+        menu
+        hover
+        control
+        track
+        border
+        menu_border
+        crimson
+        stamp
+        match_hl
+        burgundy
+        bone
+        active_text
+        title_text
+        dim
+        muted
+        gold
+        stamp_ink
+        use_brand_stamps
+    })
+}
+
+pub fn discover_themes(themes_dir: str, mut errors: Vec<str>) -> Vec<ThemePalette> needs { std.sys.Fs } {
+    let themes: Vec<ThemePalette> = [
+        ThemePalette.blood(),
+        ThemePalette.obsidian(),
+        ThemePalette.bone_amber(),
+    ]
+    let entries = std.sys.Fs.list(themes_dir) ?? []
+    let names: Vec<str> = []
+    for child in entries {
+        if !(child.kind is .File | .Symlink) { continue }
+        if child.name.starts_with(".") || !child.name.ends_with(".toml") { continue }
+        names.push(child.name.clone())
+    }
+    names.sort()
+
+    let seen_user: Set<str> = Set.new<str>()
+    for name in names {
+        let path = std.path.join(themes_dir, name)
+        let content: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = content else {
+            errors.push("${path}: cannot read theme file")
+            continue
+        }
+        match parse_theme_preset(text) {
+            .Ok(palette) => {
+                if palette.id == "blood" {
+                    errors.push("${path}: cannot overwrite built-in theme 'blood'")
+                    continue
+                }
+                if !seen_user.insert(palette.id.clone()) {
+                    errors.push("${path}: duplicate theme id '${palette.id}'")
+                    continue
+                }
+                let replaced = for i in 0u64..themes.len() {
+                    if themes[i].id == palette.id {
+                        themes[i] = palette.clone()
+                        break true
+                    }
+                } else { false }
+                if !replaced {
+                    themes.push(palette)
+                }
+            }
+            .Err(err) => errors.push("${path}: ${err}"),
+        }
+    }
+    themes
+}
+
+pub fn resolve_theme(themes: [ThemePalette], id: str) -> ThemePalette {
+    for theme in themes {
+        if theme.id == id {
+            return theme.clone()
+        }
+    }
+    ThemePalette.blood()
+}

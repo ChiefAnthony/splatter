@@ -1,0 +1,389 @@
+namespace splatter
+
+priv fn assert_valid_tests_json(
+    raw: str,
+    want_plugin_id: str,
+    want_action_kind: str,
+    want_id: str,
+    expect_mock_http: bool,
+) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    assert parsed.is_ok()
+    let .Ok(doc) = parsed else { return }
+    assert doc.is_object()
+    let .Some(pid_v) = doc.get_view("plugin_id") else { assert false; return }
+    assert pid_v.as_str() is .Some(pid_s) && pid_s == want_plugin_id
+
+    let .Some(cases_v) = doc.get_view("cases") else { assert false; return }
+    assert cases_v.is_array()
+    assert cases_v.len() >= 1u64
+
+    let found_want_id: bool = false
+    let found_action: bool = false
+    let found_mock: bool = false
+    for i in 0..cases_v.len() {
+        let .Some(c) = cases_v.at_view(i) else { assert false; return }
+        assert c.is_object()
+        let .Some(min_v) = c.get_view("expect_min_items") else { assert false; return }
+        let .Some(min_n) = min_v.as_u64() else { assert false; return }
+        assert min_n >= 1u64
+
+        let .Some(ids_v) = c.get_view("expect_ids") else { assert false; return }
+        assert ids_v.is_array()
+        assert ids_v.len() >= 1u64
+        for j in 0..ids_v.len() {
+            let .Some(id_elem) = ids_v.at_view(j) else { assert false; return }
+            if id_elem.as_str() is .Some(id_s) && id_s == want_id {
+                found_want_id = true
+            }
+        }
+
+        let .Some(act_v) = c.get_view("expect_action_kind") else { assert false; return }
+        let .Some(act_s) = act_v.as_str() else { assert false; return }
+        assert !act_s.is_empty()
+        if act_s == want_action_kind {
+            found_action = true
+        }
+
+        if c.get_view("mock_http") is .Some(mh) {
+            assert mh.is_array()
+            assert mh.len() >= 1u64
+            let .Some(entry) = mh.at_view(0u64) else { assert false; return }
+            let .Some(body_v) = entry.get_view("body") else { assert false; return }
+            let .Some(body_s) = body_v.as_str() else { assert false; return }
+            let body_json: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body_s)
+            assert body_json.is_ok()
+            found_mock = true
+        }
+    }
+    assert found_want_id
+    assert found_action
+    if expect_mock_http {
+        assert found_mock
+    }
+}
+
+test "generate url-shortcut produces valid manifest, TS, and tests.json" {
+    let spec = GenerateSpec {
+        template: "url-shortcut",
+        id: "docs-rs",
+        name: "Docs.rs",
+        description: "Search Rust crate docs",
+        keyword: "docs",
+        url_template: "https://docs.rs/releases/search?query={{query}}",
+        sample_query: "serde",
+    }
+    let res = generate_plugin_files(spec)
+    assert res.is_ok()
+    let .Ok(files) = res else { return }
+
+    assert files.plugin_id == "docs-rs"
+    let manifest_res = try parse_plugin_manifest(files.plugin_toml)
+    assert manifest_res.is_ok()
+    let .Ok(m) = manifest_res else { return }
+    assert m.id == "docs-rs"
+    assert m.name == "Docs.rs"
+    assert m.description == "Search Rust crate docs"
+    assert m.keyword == "docs"
+    assert m.caps.open_url
+    assert !m.caps.clipboard_read
+    assert !m.caps.storage
+
+    assert files.index_ts.contains("encodeURIComponent(body)")
+    assert files.index_ts.contains("kind: \"open_url\"")
+    assert files.index_ts.contains("splatter_query")
+    assert !files.index_ts.contains("import ")
+
+    assert_valid_tests_json(files.tests_json, "docs-rs", "open_url", "docs-rs:open", false)
+    assert files.tests_json.contains("docs serde")
+}
+
+test "generate url-shortcut allows http localhost and 127.0.0.1" {
+    let local_spec = GenerateSpec {
+        template: "url-shortcut",
+        id: "local-dev",
+        name: "Local Dev",
+        keyword: "dev",
+        url_template: "http://localhost:8080/search?q={{query}}",
+    }
+    assert generate_plugin_files(local_spec).is_ok()
+
+    let loopback_spec = GenerateSpec {
+        template: "url-shortcut",
+        id: "loopback-dev",
+        name: "Loopback Dev",
+        keyword: "lb",
+        url_template: "http://127.0.0.1:3000/find?q={{query}}",
+    }
+    assert generate_plugin_files(loopback_spec).is_ok()
+}
+
+test "generate text-transform supports all transforms and clipboard fallback" {
+    let transforms: Vec<str> = ["upper", "lower", "slug", "reverse", "trim-lines"]
+    for t in transforms {
+        let spec = GenerateSpec {
+            template: "text-transform",
+            id: "fmt-text",
+            name: "Format Text",
+            keyword: "fmt",
+            transform: t.clone(),
+            sample_query: "Hello World",
+        }
+        let res = generate_plugin_files(spec)
+        assert res.is_ok()
+        let .Ok(files) = res else { return }
+
+        let manifest_res = try parse_plugin_manifest(files.plugin_toml)
+        assert manifest_res.is_ok()
+        let .Ok(m) = manifest_res else { return }
+        assert m.caps.clipboard_read
+        assert !m.caps.open_url
+        assert !m.caps.storage
+
+        assert files.index_ts.contains("splatter_read_clipboard()")
+        assert files.index_ts.contains("kind: \"copy\"")
+        assert_valid_tests_json(files.tests_json, "fmt-text", "copy", "fmt-text:${t}", false)
+    }
+}
+
+test "generate kv-list produces storage caps, action mode, and tests" {
+    let spec = GenerateSpec {
+        template: "kv-list",
+        id: "quick-todo",
+        name: "Quick Todo",
+        description: "Save short todos",
+        keyword: "todo",
+        sample_query: "ship phase 2",
+    }
+    let res = generate_plugin_files(spec)
+    assert res.is_ok()
+    let .Ok(files) = res else { return }
+
+    let manifest_res = try parse_plugin_manifest(files.plugin_toml)
+    assert manifest_res.is_ok()
+    let .Ok(m) = manifest_res else { return }
+    assert m.caps.storage
+    assert !m.caps.open_url
+    assert !m.caps.clipboard_read
+
+    assert files.index_ts.contains("splatter_storage_get")
+    assert files.index_ts.contains("splatter_storage_set")
+    assert files.index_ts.contains("splatter_mode === \"action\"")
+    assert files.index_ts.contains("splatter_action_id === \"add\"")
+    assert files.index_ts.contains("splatter_action_id === \"clear\"")
+    assert files.index_ts.contains("splatter_payload")
+
+    assert_valid_tests_json(files.tests_json, "quick-todo", "run", "quick-todo:add", false)
+    assert_valid_tests_json(files.tests_json, "quick-todo", "copy", "quick-todo:item-0", false)
+}
+
+test "generate http-json produces net_hosts, timeout 2500, splatter_http, splatter_url, and mock_http" {
+    let spec = GenerateSpec {
+        template: "http-json",
+        id: "crates-api",
+        name: "Crates API",
+        description: "Query crates.io JSON API",
+        keyword: "crate",
+        url_template: "https://crates.io/api/v1/crates?q={{query}}",
+        host: "crates.io",
+        title_field: "name",
+        subtitle_field: "meta.description",
+        url_field: "homepage",
+        sample_query: "blood lang",
+    }
+    let res = generate_plugin_files(spec)
+    assert res.is_ok()
+    let .Ok(files) = res else { return }
+
+    let manifest_res = try parse_plugin_manifest(files.plugin_toml)
+    assert manifest_res.is_ok()
+    let .Ok(m) = manifest_res else { return }
+    assert m.id == "crates-api"
+    assert m.caps.open_url
+    assert files.plugin_toml.contains("timeout_ms = 2500")
+    assert files.plugin_toml.contains("net_hosts = [\"crates.io\"]")
+
+    assert files.index_ts.contains("splatter_http({ method: \"GET\", url: reqUrl })")
+    assert files.index_ts.contains("splatter_url(rawUrl)")
+    assert files.index_ts.contains("const TITLE_FIELD = \"name\"")
+    assert files.index_ts.contains("const SUBTITLE_FIELD = \"meta.description\"")
+
+    assert_valid_tests_json(files.tests_json, "crates-api", "open_url", "crates-api:item-0", true)
+    assert files.tests_json.contains("https://crates.io/api/v1/crates?q=blood%20lang")
+}
+
+test "generate http-json infers host from url_template when host is omitted" {
+    let spec = GenerateSpec {
+        template: "http-json",
+        id: "hn-search",
+        name: "HN Search",
+        keyword: "hn",
+        url_template: "https://HN.Algolia.com/api/v1/search?query={{query}}",
+    }
+    let res = generate_plugin_files(spec)
+    assert res.is_ok()
+    let .Ok(files) = res else { return }
+    assert files.plugin_toml.contains("net_hosts = [\"hn.algolia.com\"]")
+    assert (try parse_plugin_manifest(files.plugin_toml)).is_ok()
+}
+
+test "determinism: identical specs produce byte-identical outputs across all templates" {
+    let specs: Vec<GenerateSpec> = [
+        GenerateSpec {
+            template: "url-shortcut",
+            id: "det-url",
+            name: "Det URL",
+            keyword: "du",
+            url_template: "https://example.com/search?q={{query}}",
+        },
+        GenerateSpec {
+            template: "text-transform",
+            id: "det-txt",
+            name: "Det Text",
+            keyword: "dt",
+            transform: "slug",
+        },
+        GenerateSpec {
+            template: "kv-list",
+            id: "det-kv",
+            name: "Det KV",
+            keyword: "dk",
+        },
+        GenerateSpec {
+            template: "http-json",
+            id: "det-http",
+            name: "Det HTTP",
+            keyword: "dh",
+            url_template: "https://api.example.com/items?q={{query}}",
+        },
+    ]
+    for s in specs {
+        let a = generate_plugin_files(s.clone())
+        let b = generate_plugin_files(s)
+        assert a.is_ok()
+        assert b.is_ok()
+        assert a == b
+    }
+}
+
+test "invalid ids, keywords, URL schemes, hosts, transforms, and unknown templates are rejected" {
+    // Invalid IDs
+    let bad_ids: Vec<str> = ["", "BadUpper", "has space", "a/b", "a.b"]
+    for bad_id in bad_ids {
+        let s = GenerateSpec {
+            template: "kv-list",
+            id: bad_id.clone(),
+            name: "Valid",
+            keyword: "kv",
+        }
+        assert generate_plugin_files(s).is_err()
+    }
+
+    // Invalid keywords
+    assert generate_plugin_files(GenerateSpec {
+        template: "kv-list", id: "ok-id", name: "Valid", keyword: "",
+    }).is_err()
+    assert generate_plugin_files(GenerateSpec {
+        template: "kv-list", id: "ok-id", name: "Valid", keyword: "two words",
+    }).is_err()
+
+    // Empty name
+    assert generate_plugin_files(GenerateSpec {
+        template: "kv-list", id: "ok-id", name: "   ", keyword: "ok",
+    }).is_err()
+
+    // Unknown template
+    assert generate_plugin_files(GenerateSpec {
+        template: "shell-exec", id: "ok-id", name: "Nope", keyword: "no",
+    }).is_err()
+
+    // Invalid transform
+    assert generate_plugin_files(GenerateSpec {
+        template: "text-transform", id: "ok-id", name: "Txt", keyword: "tx", transform: "rot13",
+    }).is_err()
+
+    // Invalid URL schemes & smuggling attempts
+    let bad_urls: Vec<str> = [
+        "",
+        "http://example.com/search?q={{query}}",
+        "http://localhost.evil.com/x",
+        "http://127.0.0.1.evil.com/x",
+        "http://localhost@evil.com/x",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://{{query}}.example.com/x",
+        "https://*.example.com/x",
+        "https://example.com/has space",
+        "https://example.com:99999/x",
+    ]
+    for bad_url in bad_urls {
+        assert generate_plugin_files(GenerateSpec {
+            template: "url-shortcut",
+            id: "ok-url",
+            name: "Bad URL",
+            keyword: "bu",
+            url_template: bad_url.clone(),
+        }).is_err()
+    }
+
+    // Mismatched host on http-json
+    assert generate_plugin_files(GenerateSpec {
+        template: "http-json",
+        id: "bad-host",
+        name: "Bad Host",
+        keyword: "bh",
+        url_template: "https://api.example.com/v1?q={{query}}",
+        host: "other.example.com",
+    }).is_err()
+}
+
+test "parse_generate_spec_json parses partial JSON with defaults" {
+    let raw = "{\"template\":\"url-shortcut\",\"id\":\"crates\",\"name\":\"Crates\",\"keyword\":\"cr\",\"url_template\":\"https://crates.io/search?q={{query}}\"}"
+    let res = parse_generate_spec_json(raw)
+    assert res.is_ok()
+    let .Ok(spec) = res else { return }
+
+    assert spec.template == "url-shortcut"
+    assert spec.id == "crates"
+    assert spec.name == "Crates"
+    assert spec.description == ""
+    assert spec.keyword == "cr"
+    assert spec.url_template == "https://crates.io/search?q={{query}}"
+    assert spec.transform == "upper"
+    assert spec.host == ""
+    assert spec.title_field == "title"
+    assert spec.subtitle_field == "subtitle"
+    assert spec.url_field == "url"
+    assert spec.sample_query == "example"
+
+    let gen_res = generate_plugin_files(spec)
+    assert gen_res.is_ok()
+}
+
+test "parse_generate_spec_json rejects invalid JSON, non-objects, and missing required fields" {
+    assert parse_generate_spec_json("not json").is_err()
+    assert parse_generate_spec_json("[]").is_err()
+    assert parse_generate_spec_json("{\"template\":\"kv-list\"}").is_err()
+    assert parse_generate_spec_json("{\"template\":\"kv-list\",\"id\":123,\"name\":\"X\",\"keyword\":\"x\"}").is_err()
+}
+
+test "escaping special quotes and backslashes keeps generated TOML and JSON valid" {
+    let spec = GenerateSpec {
+        template: "url-shortcut",
+        id: "quote_test",
+        name: "Search \"Quoted\" \\ Path",
+        description: "Line1\nLine2 \"quoted\"",
+        keyword: "qt",
+        url_template: "https://example.com/q={{query}}",
+        sample_query: "a\"b\\c",
+    }
+    let res = generate_plugin_files(spec)
+    assert res.is_ok()
+    let .Ok(files) = res else { return }
+    let manifest_res = try parse_plugin_manifest(files.plugin_toml)
+    assert manifest_res.is_ok()
+    let .Ok(m) = manifest_res else { return }
+    assert m.name == "Search \"Quoted\" \\ Path"
+    assert m.description == "Line1\nLine2 \"quoted\""
+    assert (try std.json.Value.parse(files.tests_json)).is_ok()
+}

@@ -101,8 +101,13 @@ keyword = ""
 
         let b = reg.query_all("note hello", "")
         assert b.len() == 2u64
-        assert b[0].id == "notes:note"
-        assert b[1].id == "generic:gen"
+        let saw_note = false
+        let saw_gen = false
+        for item in b {
+            if item.id == "notes:note" { saw_note = true }
+            if item.id == "generic:gen" { saw_gen = true }
+        }
+        assert saw_note && saw_gen
 
         let c = reg.query_all("cal", "")
         assert c.len() == 2u64
@@ -118,7 +123,7 @@ keyword = ""
     }
 }
 
-test "loader hot reload recompiles changed source and keeps valid bytecode on failure" {
+test "loader hot reload recompiles changed source and evicts stale bytecode on failure" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/plugins/live")?
         std.sys.write_text("/plugins/live/plugin.toml", """
@@ -146,8 +151,9 @@ keyword = ""
         std.sys.write_text("/plugins/live/index.ts", "return [;")?
         assert reg.reload_if_changed() == 0u64
         assert reg.errors.len() == 1u64
-        let kept = reg.query_all("", "")
-        assert kept.len() == 1u64 && kept[0].title == "Title v2"
+        let evicted = reg.query_all("", "")
+        assert evicted.is_empty()
+        assert reg.run_action("live", "any", "", "") == Action.Noop
     }
 }
 

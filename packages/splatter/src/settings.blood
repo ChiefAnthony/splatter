@@ -21,6 +21,7 @@ pub enum SettingsMsg {
     GlassOpacity(f32)
     CornerRadius(f32)
     ToggleCompact
+    SelectTheme(str)
     Rows(u64)
     StartRecording
     StopRecording
@@ -28,6 +29,19 @@ pub enum SettingsMsg {
     ShowHidden
     ReloadIndex
     PluginClipboard
+    ClipboardHistory
+    TogglePluginEnabled(str)
+    InspectPlugin(str)
+    ApprovePlugin(str)
+    RevokePlugin(str)
+    RollbackPlugin(str)
+    EditPluginSetting(str)
+    EditPluginSecret(str)
+    CancelPluginEdit
+    PluginFieldChanged(ui.FieldChange)
+    SavePluginSetting
+    SavePluginSecret
+    DeletePluginSecret(str)
     StartAtLogin
     RunSetup
     OpenConfig
@@ -52,10 +66,16 @@ pub struct SettingsState {
     pub art: BrandArt = BrandArt {}
     pub login: bool = false
     pub ai: AiSettingsState = AiSettingsState {}
+    pub available_themes: Vec<ThemePalette> = [ThemePalette.blood(), ThemePalette.obsidian(), ThemePalette.bone_amber()]
+    pub selected_plugin_id: str = ""
+    pub editing_plugin_key: str = ""
+    pub editing_plugin_is_secret: bool = false
+    pub plugin_field: ui.TextField = ui.TextField {}
+    pub plugin_setting_values: Map<str, str> = Map.new()
 }
 
 /// Host work a settings change asks for, done by the runtime after the state is updated.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct SettingsEffects {
     pub save: bool = false
     /// The change comes from a drag, so writing the file can wait for the next tick.
@@ -73,12 +93,25 @@ pub struct SettingsEffects {
     pub open_oauth_url: bool = false
     pub submit_oauth_code: bool = false
     pub submit_api_key: bool = false
+    pub approve_plugin: str = ""
+    pub revoke_plugin: str = ""
+    pub rollback_plugin: str = ""
+    pub save_plugin_setting_plugin: str = ""
+    pub save_plugin_setting_key: str = ""
+    pub save_plugin_setting_val: str = ""
+    pub save_plugin_secret_plugin: str = ""
+    pub save_plugin_secret_key: str = ""
+    pub save_plugin_secret_val: str = ""
+    pub delete_plugin_secret_plugin: str = ""
+    pub delete_plugin_secret_key: str = ""
 }
 
 pub fn open_settings(mut s: SettingsState) {
     s.open = true
     s.recording = false
     s.note = ""
+    s.editing_plugin_key = ""
+    s.editing_plugin_is_secret = false
 }
 
 /// Turns a key press into a shortcut. Needs ⌘, ⌥ or ⌃ plus a letter, Space or Return.
@@ -128,6 +161,14 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
             let _ = toggle_compact_mode(mut app.cfg)
             fx.save = true
         }
+        .SelectTheme(id) => {
+            let resolved = resolve_theme(app.settings.available_themes.view_of(), id)
+            if app.cfg.theme != resolved.id {
+                app.cfg.theme = resolved.id.clone()
+                fx.save = true
+            }
+            app.panel.palette = resolved
+        }
         .Rows(n) => {
             app.cfg.max_results = std.num.clamp<u64>(n, MIN_ROWS, MAX_ROWS)
             fx.save = true
@@ -150,6 +191,115 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
         .PluginClipboard => {
             app.cfg.plugin_clipboard = !app.cfg.plugin_clipboard
             fx.save = true
+        }
+        .ClipboardHistory => {
+            app.cfg.clipboard_history = !app.cfg.clipboard_history
+            fx.save = true
+        }
+        .TogglePluginEnabled(id) => {
+            if !id.is_empty() {
+                let next: Vec<str> = []
+                let was_disabled = false
+                for existing in app.cfg.disabled_plugins {
+                    if existing == id {
+                        was_disabled = true
+                    } else {
+                        next.push(existing.clone())
+                    }
+                }
+                if !was_disabled {
+                    next.push(id.clone())
+                }
+                app.cfg.disabled_plugins = move next
+                fx.save = true
+                fx.reload = true
+            }
+        }
+        .InspectPlugin(id) => {
+            app.settings.selected_plugin_id = id.clone()
+            app.settings.editing_plugin_key = ""
+            app.settings.editing_plugin_is_secret = false
+            app.settings.plugin_field.set("")
+        }
+        .ApprovePlugin(id) => {
+            if !id.is_empty() {
+                fx.approve_plugin = id.clone()
+                fx.reload = true
+                app.settings.note = "approved plugin '$id'"
+            }
+        }
+        .RevokePlugin(id) => {
+            if !id.is_empty() {
+                fx.revoke_plugin = id.clone()
+                fx.reload = true
+                app.settings.note = "revoked approval for '$id'"
+            }
+        }
+        .RollbackPlugin(id) => {
+            if !id.is_empty() {
+                fx.rollback_plugin = id.clone()
+                fx.reload = true
+                app.settings.note = "rolled back plugin '$id'"
+            }
+        }
+        .EditPluginSetting(key) => {
+            app.settings.editing_plugin_key = key.clone()
+            app.settings.editing_plugin_is_secret = false
+            let current = app.settings.plugin_setting_values.lookup("${app.settings.selected_plugin_id}:$key") ?? ""
+            app.settings.plugin_field.set(current)
+        }
+        .EditPluginSecret(key) => {
+            app.settings.editing_plugin_key = key.clone()
+            app.settings.editing_plugin_is_secret = true
+            app.settings.plugin_field.set("")
+        }
+        .CancelPluginEdit => {
+            app.settings.editing_plugin_key = ""
+            app.settings.editing_plugin_is_secret = false
+            app.settings.plugin_field.set("")
+        }
+        .PluginFieldChanged(ch) => {
+            let _ = app.settings.plugin_field.apply_change(ch)
+        }
+        .SavePluginSetting => {
+            if !app.settings.selected_plugin_id.is_empty() && !app.settings.editing_plugin_key.is_empty() {
+                let pid = app.settings.selected_plugin_id.clone()
+                let key = app.settings.editing_plugin_key.clone()
+                let val = app.settings.plugin_field.value.clone()
+                app.settings.plugin_setting_values.insert("$pid:$key", val.clone())
+                fx.save_plugin_setting_plugin = pid
+                fx.save_plugin_setting_key = key
+                fx.save_plugin_setting_val = val
+                app.settings.editing_plugin_key = ""
+                app.settings.editing_plugin_is_secret = false
+                app.settings.plugin_field.set("")
+                app.settings.note = "plugin setting saved"
+            }
+        }
+        .SavePluginSecret => {
+            if !app.settings.selected_plugin_id.is_empty() && !app.settings.editing_plugin_key.is_empty() {
+                let pid = app.settings.selected_plugin_id.clone()
+                let key = app.settings.editing_plugin_key.clone()
+                let val = app.settings.plugin_field.value.trim()
+                if val.is_empty() {
+                    app.settings.note = "enter a secret value first"
+                } else {
+                    fx.save_plugin_secret_plugin = pid
+                    fx.save_plugin_secret_key = key
+                    fx.save_plugin_secret_val = val
+                    app.settings.editing_plugin_key = ""
+                    app.settings.editing_plugin_is_secret = false
+                    app.settings.plugin_field.set("")
+                    app.settings.note = "plugin secret saved"
+                }
+            }
+        }
+        .DeletePluginSecret(key) => {
+            if !app.settings.selected_plugin_id.is_empty() && !key.is_empty() {
+                fx.delete_plugin_secret_plugin = app.settings.selected_plugin_id.clone()
+                fx.delete_plugin_secret_key = key.clone()
+                app.settings.note = "plugin secret deleted"
+            }
         }
         .StartAtLogin => {
             app.settings.login = !app.settings.login
@@ -207,6 +357,9 @@ pub fn update_settings(mut app: CoreApp, msg: SettingsMsg, now_ts: u64) -> Setti
         .SubmitApiKey => fx.submit_api_key = true
     }
     sync_panel_theme(mut app)
+    if app.panel.palette.id != app.cfg.theme {
+        app.panel.palette = resolve_theme(app.settings.available_themes.view_of(), app.cfg.theme)
+    }
     rebuild_results(mut app, now_ts)
     fx
 }
@@ -223,8 +376,8 @@ pub fn oauth_code_field_id() -> ui.Id {
     ui.key("settings").child("body").child("oauth_prompt").child("code_field")
 }
 
-priv fn setting_row(mut v: ui.View<PanelMsg>, key: str, label: str, control: (mut ui.View<PanelMsg>) -> ()) {
-    let words = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
+priv fn setting_row(mut v: ui.View<PanelMsg>, key: str, label: str, pal: ThemePalette, control: (mut ui.View<PanelMsg>) -> ()) {
+    let words = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
     v.row(key, ui.Box { h: .Fixed { pt: 48.0 }, gap: 14.0, align: .Center }) { mut v =>
         v.text("label", label, words)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
@@ -232,15 +385,15 @@ priv fn setting_row(mut v: ui.View<PanelMsg>, key: str, label: str, control: (mu
     }
 }
 
-priv fn chip(mut v: ui.View<PanelMsg>, key: str, label: str, lit: bool, move msg: PanelMsg) {
+priv fn chip(mut v: ui.View<PanelMsg>, key: str, label: str, lit: bool, pal: ThemePalette, move msg: PanelMsg) {
     let shell = v.style(ui.Style {
         radius: 4.0
-        bg: ink(BLOOD_CONTROL_HEX)
-        hover_bg: ink(BLOOD_TRACK_HEX)
+        bg: ink(pal.control)
+        hover_bg: ink(pal.track)
         border_w: if lit { 1.0 } else { 0.0 }
-        border: if lit { ink(BLOOD_CRIMSON_HEX) } else { .None }
+        border: if lit { ink(pal.crimson) } else { .None }
     })
-    let words = v.style(text_style(BLOOD_BONE_HEX, 14.0, FACE_KINKY))
+    let words = v.style(text_style(pal.bone, 14.0, FACE_KINKY))
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: shell }) { mut v =>
         v.text("label", label, words)
     }
@@ -250,14 +403,14 @@ priv fn chip(mut v: ui.View<PanelMsg>, key: str, label: str, lit: bool, move msg
 priv const SLIDER_W: f32 = 180.0
 priv const KNOB: f32 = 16.0
 
-priv fn slider(mut v: ui.View<PanelMsg>, key: str, label: str, value: f32, max: f32, step: f32, send: f32 -> PanelMsg) {
+priv fn slider(mut v: ui.View<PanelMsg>, key: str, label: str, value: f32, max: f32, step: f32, pal: ThemePalette, send: f32 -> PanelMsg) {
     let spec = ui.kit.SliderSpec { min: 0.0, max, step, width: SLIDER_W }
     let left = (SLIDER_W - KNOB) * ui.kit.slider_ratio(value, spec)
     v.stack(key, ui.Box.fixed(SLIDER_W, 24.0)) { mut v =>
         let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(1.0, 0u8), color: .Some(ui.Color.clear()) })
-        let track = v.style(ui.Style { bg: ink(BLOOD_TRACK_HEX), radius: 2.0 })
-        let fill = v.style(ui.Style { bg: ink(BLOOD_CRIMSON_HEX), radius: 2.0 })
-        let knob = v.style(ui.Style { bg: ink(BLOOD_BONE_HEX), radius: 3.0 })
+        let track = v.style(ui.Style { bg: ink(pal.track), radius: 2.0 })
+        let fill = v.style(ui.Style { bg: ink(pal.crimson), radius: 2.0 })
+        let knob = v.style(ui.Style { bg: ink(pal.bone), radius: 3.0 })
         v.col("track_line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 10.0 } }) { mut v =>
             v.rect("track", ui.Box { h: .Fixed { pt: 4.0 }, style: track })
             v.decorative()
@@ -281,18 +434,18 @@ priv fn slider(mut v: ui.View<PanelMsg>, key: str, label: str, value: f32, max: 
     }
 }
 
-priv fn readout(mut v: ui.View<PanelMsg>, text: str) {
+priv fn readout(mut v: ui.View<PanelMsg>, text: str, pal: ThemePalette) {
     let st = v.style(ui.Style {
-        color: ink(BLOOD_MUTED_HEX)
+        color: ink(pal.muted)
         font: ui.Font.aligned(14.0, FACE_KINKY, .Right)
         text_align: .Some(.Right)
     })
     v.text_box("readout", text, .Fixed { pt: 44.0 }, .Fixed { pt: 20.0 }, st)
 }
 
-priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool, thumb: ui.ImageId, tag: ui.ImageId, move msg: PanelMsg) {
-    let words = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_DIM_HEX }, 14.0, if on { FACE_HEAVY } else { FACE_KINKY }))
-    let blank = v.style(ui.Style { bg: ink(BLOOD_CONTROL_HEX), radius: 6.0 })
+priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool, thumb: ui.ImageId, tag: ui.ImageId, pal: ThemePalette, move msg: PanelMsg) {
+    let words = v.style(text_style(if on { pal.stamp_ink } else { pal.dim }, 14.0, if on { FACE_HEAVY } else { FACE_KINKY }))
+    let blank = v.style(ui.Style { bg: ink(pal.control), radius: 6.0 })
     v.col(key, ui.Box { w: .Fixed { pt: 288.0 }, gap: 10.0 }) { mut v =>
         if thumb.is_none() {
             v.rect("thumb", ui.Box.fixed(288.0, 104.0).with_style(blank))
@@ -301,7 +454,7 @@ priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool,
         }
         v.decorative()
         v.stack("tag", ui.Box.fixed(66.0, 30.0)) { mut v =>
-            if on { stamp(mut v, "stamp", 66.0, 30.0, tag) }
+            if on { themed_stamp(mut v, "stamp", 66.0, 30.0, tag, pal) }
             v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.text("label", label, words)
             }
@@ -310,9 +463,9 @@ priv fn surface_choice(mut v: ui.View<PanelMsg>, key: str, label: str, on: bool,
     v.on_click(move msg)
 }
 
-priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>, move msg: PanelMsg) {
-    let track = v.style(ui.Style { bg: ink(if on { BLOOD_CRIMSON_HEX } else { BLOOD_TRACK_HEX }), radius: 4.0 })
-    let knob = v.style(ui.Style { bg: ink(BLOOD_BONE_HEX), radius: 2.0 })
+priv fn draw_switch(on: bool, pal: ThemePalette, mut v: ui.View<PanelMsg>, move msg: PanelMsg) {
+    let track = v.style(ui.Style { bg: ink(if on { pal.crimson } else { pal.track }), radius: 4.0 })
+    let knob = v.style(ui.Style { bg: ink(pal.bone), radius: 2.0 })
     v.col("switch", ui.Box {
         w: .Fixed { pt: 42.0 }
         h: .Fixed { pt: 24.0 }
@@ -325,9 +478,9 @@ priv fn draw_switch(on: bool, mut v: ui.View<PanelMsg>, move msg: PanelMsg) {
     v.describe_switch(on)
 }
 
-priv fn draw_recorder(app: CoreApp, mut v: ui.View<PanelMsg>) {
+priv fn draw_recorder(app: CoreApp, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
     let recording = app.settings.recording
-    chip(mut v, "recorder", if recording { "press new keys" } else { hotkey_label(app.cfg.hotkey) }, recording, .Settings(.StartRecording))
+    chip(mut v, "recorder", if recording { "press new keys" } else { hotkey_label(app.cfg.hotkey) }, recording, pal, .Settings(.StartRecording))
     v.on_input { move ev =>
         if !recording { return .Pass }
         match ev.kind {
@@ -341,70 +494,82 @@ priv fn draw_recorder(app: CoreApp, mut v: ui.View<PanelMsg>) {
     }
 }
 
-priv fn draw_appearance(app: CoreApp, mut v: ui.View<PanelMsg>) {
-    let head = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
+priv fn draw_appearance(app: CoreApp, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    let head = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
     let glass = app.cfg.liquid_glass
-    v.text("surface_label", "SURFACE", head)
-    v.spacer("surface_gap", .Fill, .Fixed { pt: 12.0 })
-    v.row("surface", ui.Box { gap: 20.0 }) { mut v =>
-        surface_choice(mut v, "solid", "solid", !glass, app.settings.art.solid, app.settings.art.tag, .Settings(.Glass(false)))
-        surface_choice(mut v, "glass", "glass", glass, app.settings.art.glass, app.settings.art.tag, .Settings(.Glass(true)))
-    }
-    v.spacer("rows_gap", .Fill, .Fixed { pt: 10.0 })
-    if glass {
-        setting_row(mut v, "opacity", "glass opacity") { mut v =>
-            let pct = std.f32.round(app.cfg.glass_opacity * 100.0)
-            slider(mut v, "slider", "glass opacity", pct, 100.0, 1.0) { n => .Settings(.GlassOpacity(n / 100.0)) }
-            readout(mut v, "${pct.to_u64()}%")
+    v.scroll("appearance", ui.Box.fill()) { mut v =>
+        v.text("surface_label", "SURFACE", head)
+        v.spacer("surface_gap", .Fill, .Fixed { pt: 12.0 })
+        v.row("surface", ui.Box { gap: 20.0 }) { mut v =>
+            surface_choice(mut v, "solid", "solid", !glass, app.settings.art.solid, app.settings.art.tag, pal, .Settings(.Glass(false)))
+            surface_choice(mut v, "glass", "glass", glass, app.settings.art.glass, app.settings.art.tag, pal, .Settings(.Glass(true)))
         }
-    }
-    setting_row(mut v, "radius", "corner radius") { mut v =>
-        slider(mut v, "slider", "corner radius", app.cfg.corner_radius, MAX_RADIUS, 1.0) { n => .Settings(.CornerRadius(n)) }
-        readout(mut v, "${std.f32.round(app.cfg.corner_radius).to_u64()}px")
-    }
-    setting_row(mut v, "compact", "compact mode") { mut v =>
-        draw_switch(app.cfg.compact_mode, mut v, .Settings(.ToggleCompact))
+        v.spacer("rows_gap", .Fill, .Fixed { pt: 10.0 })
+        setting_row(mut v, "theme", "theme", pal) { mut v =>
+            for theme in app.settings.available_themes {
+                chip(mut v, "theme_${theme.id}", theme.name, app.cfg.theme == theme.id, pal, .Settings(.SelectTheme(theme.id.clone())))
+            }
+        }
+        if glass {
+            setting_row(mut v, "opacity", "glass opacity", pal) { mut v =>
+                let pct = std.f32.round(app.cfg.glass_opacity * 100.0)
+                slider(mut v, "slider", "glass opacity", pct, 100.0, 1.0, pal) { n => .Settings(.GlassOpacity(n / 100.0)) }
+                readout(mut v, "${pct.to_u64()}%", pal)
+            }
+        }
+        setting_row(mut v, "radius", "corner radius", pal) { mut v =>
+            slider(mut v, "slider", "corner radius", app.cfg.corner_radius, MAX_RADIUS, 1.0, pal) { n => .Settings(.CornerRadius(n)) }
+            readout(mut v, "${std.f32.round(app.cfg.corner_radius).to_u64()}px", pal)
+        }
+        setting_row(mut v, "compact", "compact mode", pal) { mut v =>
+            draw_switch(app.cfg.compact_mode, pal, mut v, .Settings(.ToggleCompact))
+        }
     }
 }
 
-priv fn draw_general(app: CoreApp, mut v: ui.View<PanelMsg>) {
-    setting_row(mut v, "shortcut", "shortcut") { mut v =>
-        draw_recorder(app, mut v)
-    }
-    setting_row(mut v, "rows", "results shown") { mut v =>
-        let n = std.num.min<u64>(app.cfg.max_results, MAX_ROWS)
-        chip(mut v, "fewer", "-", false, .Settings(.Rows(std.num.max<u64>(n, 1) - 1)))
-        let count = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
-        v.text("count", "$n", count)
-        chip(mut v, "more", "+", false, .Settings(.Rows(n + 1)))
-    }
-    setting_row(mut v, "hidden", "hidden apps") { mut v =>
-        let count = v.style(text_style(BLOOD_MUTED_HEX, 14.0, FACE_KINKY))
-        let n = app.cfg.hidden_apps.len()
-        if n == 0 {
-            v.text("none", "none", count)
-        } else {
-            v.text("count", "$n hidden", count)
-            chip(mut v, "show", "show all again", false, .Settings(.ShowHidden))
+priv fn draw_general(app: CoreApp, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    v.scroll("general", ui.Box.fill()) { mut v =>
+        setting_row(mut v, "shortcut", "shortcut", pal) { mut v =>
+            draw_recorder(app, pal, mut v)
         }
-    }
-    setting_row(mut v, "login", "start at login") { mut v =>
-        draw_switch(app.settings.login, mut v, .Settings(.StartAtLogin))
-    }
-    setting_row(mut v, "clipboard", "clipboard for plugins") { mut v =>
-        draw_switch(app.cfg.plugin_clipboard, mut v, .Settings(.PluginClipboard))
-    }
-    setting_row(mut v, "index", "app index") { mut v =>
-        chip(mut v, "reload", "reload", false, .Settings(.ReloadIndex))
-    }
-    setting_row(mut v, "config", "config file") { mut v =>
-        chip(mut v, "setup", "run setup again", false, .Settings(.RunSetup))
-        chip(mut v, "open", "open config.toml", false, .Settings(.OpenConfig))
-    }
-    if !app.settings.note.is_empty() {
-        let note = v.style(text_style(BLOOD_MUTED_HEX, 14.0, FACE_KINKY))
-        v.spacer("note_gap", .Fill, .Fixed { pt: 10.0 })
-        v.text("note", app.settings.note, note)
+        setting_row(mut v, "rows", "results shown", pal) { mut v =>
+            let n = std.num.min<u64>(app.cfg.max_results, MAX_ROWS)
+            chip(mut v, "fewer", "-", false, pal, .Settings(.Rows(std.num.max<u64>(n, 1) - 1)))
+            let count = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
+            v.text("count", "$n", count)
+            chip(mut v, "more", "+", false, pal, .Settings(.Rows(n + 1)))
+        }
+        setting_row(mut v, "hidden", "hidden apps", pal) { mut v =>
+            let count = v.style(text_style(pal.muted, 14.0, FACE_KINKY))
+            let n = app.cfg.hidden_apps.len()
+            if n == 0 {
+                v.text("none", "none", count)
+            } else {
+                v.text("count", "$n hidden", count)
+                chip(mut v, "show", "show all again", false, pal, .Settings(.ShowHidden))
+            }
+        }
+        setting_row(mut v, "login", "start at login", pal) { mut v =>
+            draw_switch(app.settings.login, pal, mut v, .Settings(.StartAtLogin))
+        }
+        setting_row(mut v, "clipboard", "clipboard for plugins", pal) { mut v =>
+            draw_switch(app.cfg.plugin_clipboard, pal, mut v, .Settings(.PluginClipboard))
+        }
+        setting_row(mut v, "clip_history", "clipboard history", pal) { mut v =>
+            draw_switch(app.cfg.clipboard_history, pal, mut v, .Settings(.ClipboardHistory))
+        }
+        setting_row(mut v, "index", "app index", pal) { mut v =>
+            chip(mut v, "reload", "reload", false, pal, .Settings(.ReloadIndex))
+        }
+        setting_row(mut v, "config", "config file", pal) { mut v =>
+            chip(mut v, "setup", "run setup again", false, pal, .Settings(.RunSetup))
+            chip(mut v, "open", "open config.toml", false, pal, .Settings(.OpenConfig))
+        }
+        if !app.settings.note.is_empty() {
+            let note = v.style(text_style(pal.muted, 14.0, FACE_KINKY))
+            v.spacer("note_gap", .Fill, .Fixed { pt: 10.0 })
+            v.text("note", app.settings.note, note)
+        }
     }
 }
 
@@ -413,43 +578,252 @@ priv fn plugin_words(m: PluginManifest) -> str {
     fit_text(words, 26)
 }
 
-priv fn draw_plugins(routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
-    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
-    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
-    let gold = v.style(text_style(BLOOD_GOLD_HEX, 14.0, FACE_KINKY))
+priv fn plugin_cap_tags(caps: PluginCaps) -> Vec<str> {
+    let tags: Vec<str> = []
+    if !caps.net_hosts.is_empty() { tags.push("net") }
+    if !caps.read_paths.is_empty() { tags.push("files") }
+    if caps.clipboard_read || caps.clipboard_write { tags.push("clipboard") }
+    if caps.storage { tags.push("storage") }
+    if caps.open_url || !caps.url_schemes.is_empty() { tags.push("url") }
+    if caps.paste_text { tags.push("paste") }
+    tags
+}
+
+priv fn plugin_is_disabled(disabled: [str], id: str) -> bool {
+    for d in disabled {
+        if d == id { return true }
+    }
+    false
+}
+
+priv fn find_plugin_route(routes: [PluginRoute], id: str) -> Option<PluginRoute> {
+    for route in routes {
+        if route.manifest.id == id { return .Some(route.clone()) }
+    }
+    .None
+}
+
+priv fn draw_cap_tag(mut v: ui.View<PanelMsg>, key: str, label: str, pal: ThemePalette) {
+    let shell = v.style(ui.Style {
+        radius: 3.0
+        bg: ink(pal.hover)
+        border_w: 1.0
+        border: ink(pal.border)
+    })
+    let text = v.style(text_style(pal.dim, 11.0, FACE_NARROW))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: shell }) { mut v =>
+        v.text("label", label, text)
+    }
+}
+
+priv fn draw_pending_badge(mut v: ui.View<PanelMsg>, pal: ThemePalette) {
+    let shell = v.style(ui.Style {
+        radius: 3.0
+        bg: ink(pal.burgundy)
+        border_w: 1.0
+        border: ink(pal.crimson)
+    })
+    let text = v.style(text_style(pal.bone, 11.0, FACE_NARROW))
+    v.row("pending_badge", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: shell }) { mut v =>
+        v.text("label", "PENDING APPROVAL", text)
+    }
+}
+
+priv fn draw_plugin_inspector(app: CoreApp, route: PluginRoute, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    let head = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
+    let name = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
+    let quiet = v.style(text_style(pal.muted, 13.0, FACE_KINKY))
+    let gold = v.style(text_style(pal.gold, 13.0, FACE_KINKY))
+    let m = route.manifest
+    let input_style = v.style(ui.Style {
+        bg: ink(pal.hover)
+        hover_bg: ink(pal.hover)
+        pressed_bg: ink(pal.hover)
+        border_w: 1.0
+        border: ink(pal.border)
+        radius: 4.0
+        color: ink(pal.bone)
+        caret_ink: ink(pal.crimson)
+        font: ui.Font.sized(14.0, FACE_KINKY)
+    })
+
+    v.row("inspector_head", ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
+        v.text("title", "PLUGIN · ${fit_text(m.name, 28)}", head)
+        if route.pending_approval { draw_pending_badge(mut v, pal) }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if route.pending_approval {
+            chip(mut v, "approve", "approve", true, pal, .Settings(.ApprovePlugin(m.id.clone())))
+        } else if route.origin is .User && m.caps.has_privileged() {
+            chip(mut v, "revoke", "revoke", false, pal, .Settings(.RevokePlugin(m.id.clone())))
+        }
+        if route.origin is .User {
+            chip(mut v, "rollback", "rollback", false, pal, .Settings(.RollbackPlugin(m.id.clone())))
+        }
+        chip(mut v, "back", "back", false, pal, .Settings(.InspectPlugin("")))
+    }
+
+    if !app.settings.editing_plugin_key.is_empty() {
+        let is_secret = app.settings.editing_plugin_is_secret
+        let key = app.settings.editing_plugin_key
+        v.spacer("edit_gap", .Fill, .Fixed { pt: 10.0 })
+        v.col("plugin_edit", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.text("head", if is_secret { "SECRET · $key" } else { "SETTING · $key" }, head)
+            v.text_field(
+                "plugin_field",
+                if is_secret { "enter secret value" } else { "enter setting value" },
+                app.settings.plugin_field,
+                ui.FieldSpec {
+                    h: .Fixed { pt: 36.0 }
+                    font: .Some(ui.Font.sized(14.0, FACE_KINKY))
+                    style: input_style
+                },
+            ) { move ch => .Settings(.PluginFieldChanged(move ch)) }
+            v.on_key(.Enter, ui.Mods {}, if is_secret { .Settings(.SavePluginSecret) } else { .Settings(.SavePluginSetting) })
+            v.row("edit_actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                chip(mut v, "save", "save", true, pal, if is_secret { .Settings(.SavePluginSecret) } else { .Settings(.SavePluginSetting) })
+                chip(mut v, "cancel", "cancel", false, pal, .Settings(.CancelPluginEdit))
+            }
+        }
+        if !app.settings.note.is_empty() {
+            v.spacer("note_gap", .Fill, .Fixed { pt: 8.0 })
+            v.text("note", fit_text(app.settings.note, 68), quiet)
+        }
+        return
+    }
+
+    v.spacer("body_gap", .Fill, .Fixed { pt: 8.0 })
+    v.scroll("plugin_inspector", ui.Box.fill()) { mut v =>
+        if !m.description.is_empty() {
+            v.text("desc", fit_text(m.description, 72), quiet)
+            v.spacer("desc_gap", .Fill, .Fixed { pt: 10.0 })
+        }
+        v.text("settings_head", "SETTINGS", head)
+        v.spacer("settings_gap", .Fill, .Fixed { pt: 6.0 })
+        if m.settings.is_empty() {
+            v.text("no_settings", "no declared settings", quiet)
+        } else {
+            for i in 0u64..m.settings.len() {
+                let spec = m.settings[i]
+                let stored = app.settings.plugin_setting_values.lookup("${m.id}:${spec.key}") ?? spec.default_value
+                let shown_label = if spec.required { "${spec.label} *" } else { spec.label.clone() }
+                v.row("setting_$i", ui.Box { h: .Fixed { pt: 46.0 }, gap: 12.0, align: .Center }) { mut v =>
+                    v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("label", fit_text(shown_label, 34), name)
+                        v.text("val", if stored.is_empty() { "unset" } else { fit_text(stored, 40) }, if stored.is_empty() { quiet } else { gold })
+                    }
+                    chip(mut v, "edit", "edit", false, pal, .Settings(.EditPluginSetting(spec.key.clone())))
+                }
+            }
+        }
+        v.spacer("sec_sep", .Fill, .Fixed { pt: 14.0 })
+        v.text("secrets_head", "SECRETS", head)
+        v.spacer("secrets_gap", .Fill, .Fixed { pt: 6.0 })
+        if m.caps.secrets.is_empty() {
+            v.text("no_secrets", "no declared secrets", quiet)
+        } else {
+            for i in 0u64..m.caps.secrets.len() {
+                let sec = m.caps.secrets[i]
+                v.row("secret_$i", ui.Box { h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center }) { mut v =>
+                    v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("key", fit_text(sec.key, 28), name)
+                        v.text("target", fit_text("${sec.host} · ${sec.header}", 40), quiet)
+                    }
+                    chip(mut v, "set", "set", false, pal, .Settings(.EditPluginSecret(sec.key.clone())))
+                    chip(mut v, "delete", "clear", false, pal, .Settings(.DeletePluginSecret(sec.key.clone())))
+                }
+            }
+        }
+        if !app.settings.note.is_empty() {
+            v.spacer("note_gap", .Fill, .Fixed { pt: 10.0 })
+            v.text("note", fit_text(app.settings.note, 68), quiet)
+        }
+    }
+}
+
+priv fn draw_plugins(app: CoreApp, routes: [PluginRoute], pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    let name = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
+    let quiet = v.style(text_style(pal.muted, 13.0, FACE_KINKY))
+    let gold = v.style(text_style(pal.gold, 13.0, FACE_KINKY))
+    let divider = v.style(ui.Style { bg: ink(pal.border) })
+    if !app.settings.selected_plugin_id.is_empty() {
+        if find_plugin_route(routes, app.settings.selected_plugin_id) is .Some(route) {
+            draw_plugin_inspector(app, route, pal, mut v)
+            return
+        }
+    }
     if routes.len == 0 {
         v.text("empty", "no plugins installed", quiet)
         return
     }
+    if !app.settings.note.is_empty() {
+        v.text("note", fit_text(app.settings.note, 68), quiet)
+        v.spacer("note_gap", .Fill, .Fixed { pt: 8.0 })
+    }
     v.scroll("list", ui.Box.fill()) { mut v =>
         for i in 0..routes.len {
-            let m = routes[i].manifest
-            v.row_ix(i, ui.Box { h: .Fixed { pt: 66.0 }, gap: 24.0, align: .Center }) { mut v =>
-                v.col("about", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    v.text("name", fit_text(m.name, 34), name)
-                    v.text("description", fit_text(m.description, 46), quiet)
+            let route = routes[i]
+            let m = route.manifest
+            let enabled = !plugin_is_disabled(app.cfg.disabled_plugins.view_of(), m.id)
+            let caps = plugin_cap_tags(m.caps)
+            let words = plugin_words(m)
+            let show_configure = !m.settings.is_empty() || !m.caps.secrets.is_empty() || route.origin is .User || m.caps.has_privileged()
+            v.col_ix(i, ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("name", fit_text(m.name, 26), name)
+                    if !words.is_empty() {
+                        v.text("words", words, gold)
+                    }
+                    if route.pending_approval {
+                        draw_pending_badge(mut v, pal)
+                    }
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    draw_switch(enabled, pal, mut v, .Settings(.TogglePluginEnabled(m.id.clone())))
                 }
-                v.text("words", plugin_words(m), gold)
+                if !m.description.is_empty() {
+                    v.text("description", fit_text(m.description, 68), quiet)
+                }
+                if !caps.is_empty() || route.pending_approval || route.origin is .User || show_configure {
+                    v.row("bottom", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        for c_ix in 0u64..caps.len() {
+                            draw_cap_tag(mut v, "cap_$c_ix", caps[c_ix], pal)
+                        }
+                        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                        if route.pending_approval {
+                            chip(mut v, "approve", "approve", true, pal, .Settings(.ApprovePlugin(m.id.clone())))
+                        }
+                        if route.origin is .User {
+                            chip(mut v, "rollback", "rollback", false, pal, .Settings(.RollbackPlugin(m.id.clone())))
+                        }
+                        if show_configure {
+                            chip(mut v, "configure", "configure", false, pal, .Settings(.InspectPlugin(m.id.clone())))
+                        }
+                    }
+                }
+                if i + 1 < routes.len {
+                    v.spacer("div_gap", .Fill, .Fixed { pt: 4.0 })
+                    v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider })
+                    v.decorative()
+                }
             }
         }
     }
 }
 
-priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
-    let head = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
-    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
-    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
-    let gold = v.style(text_style(BLOOD_GOLD_HEX, 13.0, FACE_KINKY))
+priv fn draw_ai_settings(app: CoreApp, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    let head = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
+    let name = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
+    let quiet = v.style(text_style(pal.muted, 13.0, FACE_KINKY))
+    let gold = v.style(text_style(pal.gold, 13.0, FACE_KINKY))
     let ai = app.settings.ai
     let input_style = v.style(ui.Style {
-        bg: ink(BLOOD_HOVER_HEX)
-        hover_bg: ink(BLOOD_HOVER_HEX)
-        pressed_bg: ink(BLOOD_HOVER_HEX)
+        bg: ink(pal.hover)
+        hover_bg: ink(pal.hover)
+        pressed_bg: ink(pal.hover)
         border_w: 1.0
-        border: ink(BLOOD_BORDER_HEX)
+        border: ink(pal.border)
         radius: 4.0
-        color: ink(BLOOD_BONE_HEX)
-        caret_ink: ink(BLOOD_CRIMSON_HEX)
+        color: ink(pal.bone)
+        caret_ink: ink(pal.crimson)
         font: ui.Font.sized(14.0, FACE_KINKY)
     })
 
@@ -462,8 +836,8 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
             v.text("installing", "downloading opencode and starting headless server...", gold)
         } else {
             v.row("install_row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                chip(mut v, "install", "install opencode", true, .Settings(.InstallOpenCode))
-                chip(mut v, "recheck", "check again", false, .Settings(.RefreshProviders))
+                chip(mut v, "install", "install opencode", true, pal, .Settings(.InstallOpenCode))
+                chip(mut v, "recheck", "check again", false, pal, .Settings(.RefreshProviders))
             }
         }
         if !ai.note.is_empty() {
@@ -491,12 +865,12 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
             }
             v.row("oauth_actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 if !att.url.is_empty() {
-                    chip(mut v, "open_url", "open browser", true, .Settings(.OpenOAuthUrl))
+                    chip(mut v, "open_url", "open browser", true, pal, .Settings(.OpenOAuthUrl))
                 }
                 if att.mode == "code" {
-                    chip(mut v, "submit", "submit code", true, .Settings(.SubmitOAuthCode))
+                    chip(mut v, "submit", "submit code", true, pal, .Settings(.SubmitOAuthCode))
                 }
-                chip(mut v, "cancel", "cancel", false, .Settings(.CancelAuthFlow))
+                chip(mut v, "cancel", "cancel", false, pal, .Settings(.CancelAuthFlow))
             }
             if !ai.note.is_empty() {
                 v.text("note", fit_text(ai.note, 68), quiet)
@@ -515,8 +889,8 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
             }) { move ch => .Settings(.ApiKeyChanged(move ch)) }
             v.on_key(.Enter, ui.Mods {}, .Settings(.SubmitApiKey))
             v.row("key_actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                chip(mut v, "save_key", "save key", true, .Settings(.SubmitApiKey))
-                chip(mut v, "cancel", "cancel", false, .Settings(.CancelAuthFlow))
+                chip(mut v, "save_key", "save key", true, pal, .Settings(.SubmitApiKey))
+                chip(mut v, "cancel", "cancel", false, pal, .Settings(.CancelAuthFlow))
             }
             if !ai.note.is_empty() {
                 v.text("note", fit_text(ai.note, 68), quiet)
@@ -528,7 +902,7 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
     v.row("ai_header", ui.Box { h: .Fixed { pt: 32.0 }, gap: 12.0, align: .Center }) { mut v =>
         v.text("head", "PROVIDERS & ACCOUNTS", head)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        chip(mut v, "refresh", if ai.loading { "loading..." } else { "refresh" }, false, .Settings(.RefreshProviders))
+        chip(mut v, "refresh", if ai.loading { "loading..." } else { "refresh" }, false, pal, .Settings(.RefreshProviders))
     }
     if !ai.note.is_empty() {
         v.spacer("note_gap", .Fill, .Fixed { pt: 6.0 })
@@ -551,15 +925,15 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
                     v.text("status", provider_status_text(p), if connected { gold } else { quiet })
                 }
                 if connected {
-                    chip(mut v, "signout", "sign out", false, .Settings(.DisconnectProvider(i)))
+                    chip(mut v, "signout", "sign out", false, pal, .Settings(.DisconnectProvider(i)))
                 }
                 if primary is .Some(m) {
                     if m.kind == "key" {
-                        chip(mut v, "key", "api key", !connected, .Settings(.ConnectProviderKey(i)))
+                        chip(mut v, "key", "api key", !connected, pal, .Settings(.ConnectProviderKey(i)))
                     } else {
-                        chip(mut v, "signin", if connected { "add" } else { "sign in" }, !connected, .Settings(.ConnectProvider(i)))
+                        chip(mut v, "signin", if connected { "add" } else { "sign in" }, !connected, pal, .Settings(.ConnectProvider(i)))
                         if !connected && can_key {
-                            chip(mut v, "key", "key", false, .Settings(.ConnectProviderKey(i)))
+                            chip(mut v, "key", "key", false, pal, .Settings(.ConnectProviderKey(i)))
                         }
                     }
                 }
@@ -568,13 +942,13 @@ priv fn draw_ai_settings(app: CoreApp, mut v: ui.View<PanelMsg>) {
     }
 }
 
-priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current: SettingsTab, art: ui.ImageId) {
-    brush_tab(mut v, name, tab == current, art, .Settings(.Show(tab)))
+priv fn draw_tab(mut v: ui.View<PanelMsg>, name: str, tab: SettingsTab, current: SettingsTab, art: ui.ImageId, pal: ThemePalette) {
+    brush_tab(mut v, name, tab == current, art, .Settings(.Show(tab)), pal)
 }
 
 /// A word that gets a red brush stroke under it while it is the chosen one.
-pub fn brush_tab(mut v: ui.View<PanelMsg>, name: str, on: bool, art: ui.ImageId, move msg: PanelMsg) {
-    let words = v.style(ui.Style { hover_color: ink(0xFFFFFFu32), ..text_style(if on { 0xFFFFFFu32 } else { BLOOD_MUTED_HEX }, 15.0, FACE_KINKY) })
+pub fn brush_tab(mut v: ui.View<PanelMsg>, name: str, on: bool, art: ui.ImageId, move msg: PanelMsg, pal: ThemePalette = ThemePalette.blood()) {
+    let words = v.style(ui.Style { hover_color: ink(pal.active_text), ..text_style(if on { pal.active_text } else { pal.muted }, 15.0, FACE_KINKY) })
     let w = name.len().to_f32() * 15.0 * MONO_ADVANCE + 6.0
     v.stack(name, ui.Box.fixed(w, 44.0)) { mut v =>
         v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -582,8 +956,8 @@ pub fn brush_tab(mut v: ui.View<PanelMsg>, name: str, on: bool, art: ui.ImageId,
         }
         if on {
             v.col("mark", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { bottom: 1.0 } }) { mut v =>
-                if art.is_none() {
-                    let flat = v.style(ui.Style { bg: ink(BLOOD_CRIMSON_HEX) })
+                if !pal.use_brand_stamps || art.is_none() {
+                    let flat = v.style(ui.Style { bg: ink(pal.crimson) })
                     v.rect("stamp", ui.Box.fixed(w, 3.0).with_style(flat))
                 } else {
                     v.image("stamp", ui.Size { w, h: 9.0 }, art)
@@ -596,29 +970,45 @@ pub fn brush_tab(mut v: ui.View<PanelMsg>, name: str, on: bool, art: ui.ImageId,
 }
 
 pub fn draw_settings(app: CoreApp, routes: [PluginRoute], mut v: ui.View<PanelMsg>) {
-    let shell = v.style(ui.Style { bg: ink(BLOOD_SURFACE_HEX) })
-    let title = v.style(text_style(0xF2F2F2u32, 15.0, FACE_NARROW))
+    let pal = if app.panel.palette.id == app.cfg.theme {
+        app.panel.palette
+    } else {
+        resolve_theme(app.settings.available_themes.view_of(), app.cfg.theme)
+    }
+    let shell = v.style(ui.Style { bg: ink(pal.surface) })
+    let title = v.style(text_style(pal.title_text, 15.0, FACE_NARROW))
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Settings(.Close))
     if !app.settings.recording {
         let in_auth_prompt = app.settings.tab is .Ai && (app.settings.ai.active_oauth.is_some() || !app.settings.ai.key_target_id.is_empty())
-        v.key(.Escape, ui.Mods {}, if in_auth_prompt { .Settings(.CancelAuthFlow) } else { .Settings(.Close) })
+        let in_plugin_edit = app.settings.tab is .Plugins && !app.settings.editing_plugin_key.is_empty()
+        let in_plugin_inspect = app.settings.tab is .Plugins && !app.settings.selected_plugin_id.is_empty()
+        let esc_msg: PanelMsg = if in_auth_prompt {
+            .Settings(.CancelAuthFlow)
+        } else if in_plugin_edit {
+            .Settings(.CancelPluginEdit)
+        } else if in_plugin_inspect {
+            .Settings(.InspectPlugin(""))
+        } else {
+            .Settings(.Close)
+        }
+        v.key(.Escape, ui.Mods {}, esc_msg)
     }
     v.col("settings", ui.Box.fill().with_style(shell)) { mut v =>
         v.row("title_bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
             v.text("title", "SETTINGS", title)
         }
         v.row("tabs", ui.Box { h: .Fixed { pt: 48.0 }, gap: 22.0, align: .Center, pad: ui.Insets.xy(SETTINGS_PAD - 3.0, 0.0) }) { mut v =>
-            draw_tab(mut v, "general", .General, app.settings.tab, app.settings.art.tab)
-            draw_tab(mut v, "appearance", .Appearance, app.settings.tab, app.settings.art.tab)
-            draw_tab(mut v, "plugins", .Plugins, app.settings.tab, app.settings.art.tab)
-            draw_tab(mut v, "ai", .Ai, app.settings.tab, app.settings.art.tab)
+            draw_tab(mut v, "general", .General, app.settings.tab, app.settings.art.tab, pal)
+            draw_tab(mut v, "appearance", .Appearance, app.settings.tab, app.settings.art.tab, pal)
+            draw_tab(mut v, "plugins", .Plugins, app.settings.tab, app.settings.art.tab, pal)
+            draw_tab(mut v, "ai", .Ai, app.settings.tab, app.settings.art.tab, pal)
         }
         v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SETTINGS_PAD, top: 20.0, right: SETTINGS_PAD, bottom: 20.0 } }) { mut v =>
             match app.settings.tab {
-                .General => draw_general(app, mut v)
-                .Appearance => draw_appearance(app, mut v)
-                .Plugins => draw_plugins(routes, mut v)
-                .Ai => draw_ai_settings(app, mut v)
+                .General => draw_general(app, pal, mut v)
+                .Appearance => draw_appearance(app, pal, mut v)
+                .Plugins => draw_plugins(app, routes, pal, mut v)
+                .Ai => draw_ai_settings(app, pal, mut v)
             }
         }
     }

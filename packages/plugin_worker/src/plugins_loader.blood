@@ -3,6 +3,8 @@ namespace splatter
 pub struct LoadedPlugin {
     pub dir: str
     pub manifest: PluginManifest
+    pub origin: PluginOrigin = .User
+    pub digest: str = ""
     pub source_code: str
     pub source_hash: u64
 }
@@ -111,13 +113,53 @@ priv fn loader_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
     text
 }
 
+priv fn loader_format_taint(labels: Map<str, Vec<str>>) -> str {
+    let out: str = ""
+    let keys = labels.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(vals) = labels.lookup(key) else { continue }
+        if vals.is_empty() { continue }
+        out.push(loader_escape_kv(key))
+        out.push("\t")
+        out.push(loader_escape_kv(std.text.join(vals, ",")))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn loader_parse_taint(text: str, mut labels: Map<str, Vec<str>>) {
+    for line in text.lines() {
+        let .Ok(tab) = try line.find("\t") else { continue }
+        let key: str = loader_unescape_kv(line[0..tab])
+        let raw_lbls: str = loader_unescape_kv(line[(tab + 1u64)..line.len()])
+        let vec: Vec<str> = []
+        for part in raw_lbls.split(",") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() && !vec.contains(trimmed) {
+                vec.push(trimmed)
+            }
+        }
+        if !vec.is_empty() {
+            labels.insert(key, vec)
+        }
+    }
+}
+
 priv fn loader_load_storage(storage_dir: str, plugin_id: str, mut state: PluginHostState) needs { std.sys.Fs } {
     if storage_dir.len() == 0u64 { return }
     let path: str = std.path.join(storage_dir, "${plugin_id}.kv")
     let exists: bool = std.sys.Fs.exists(path) ?? false
-    if !exists { return }
-    if loader_read_text(path) is .Some(text) {
-        loader_parse_kv(text, mut state.storage)
+    if exists {
+        if loader_read_text(path) is .Some(text) {
+            loader_parse_kv(text, mut state.storage)
+        }
+    }
+    let taint_path: str = std.path.join(storage_dir, "${plugin_id}.kv.taint")
+    if std.sys.Fs.exists(taint_path) ?? false {
+        if loader_read_text(taint_path) is .Some(ttext) {
+            loader_parse_taint(ttext, mut state.storage_labels)
+        }
     }
 }
 
@@ -127,9 +169,9 @@ priv fn loader_compile(manifest: PluginManifest, source_code: str) -> Result<ps.
         code: source_code.clone(),
     }
     let compiled: Result<ps.Compiled, ps.RunError> = if manifest.entry.ends_with(".ts") {
-        ps.compile_ts_script(script, false, .Some(262_144u64))
+        ps.compile_ts_script(script, true, .Some(262_144u64))
     } else {
-        ps.compile_script(script, false, .Some(262_144u64))
+        ps.compile_script(script, true, .Some(262_144u64))
     }
     match compiled {
         .Ok(c) => .Ok(c),
@@ -137,9 +179,30 @@ priv fn loader_compile(manifest: PluginManifest, source_code: str) -> Result<ps.
     }
 }
 
+priv fn loader_digest_is_sha256(d: str) -> bool {
+    if d.len() != 64u64 { return false }
+    let b: [u8] = d
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
 priv fn loader_load_plugin(route: PluginRoute, storage_dir: str) -> Result<PluginEntry, str> needs { std.sys.Fs } {
     let dir = route.dir.clone()
     let manifest = route.manifest.clone()
+    if loader_digest_is_sha256(route.digest) {
+        match plugin_tree_digest(dir) {
+            .Ok(actual) => {
+                if actual != route.digest {
+                    return .Err("${manifest.id}: on-disk digest mismatch (reload plugins to re-approve)")
+                }
+            }
+            .Err(err) => return .Err("${manifest.id}: digest check failed: ${err}"),
+        }
+    }
     let entry_path: str = std.path.join(dir, manifest.entry)
     let .Some(source_code) = loader_read_text(entry_path) else {
         return .Err("${manifest.id}: cannot read entry ${manifest.entry}")
@@ -155,6 +218,8 @@ priv fn loader_load_plugin(route: PluginRoute, storage_dir: str) -> Result<Plugi
         plugin: LoadedPlugin {
             dir: dir.clone(),
             manifest: manifest,
+            origin: route.origin,
+            digest: route.digest.clone(),
             source_code: source_code,
             source_hash: source_hash,
         },
@@ -185,10 +250,38 @@ priv fn PluginRegistry.find_index(r#self: PluginRegistry, id: str) -> Option<u64
     .None
 }
 
+priv fn PluginRegistry.evict_index(mut r#self: PluginRegistry, idx: u64) {
+    let next: Vec<PluginEntry> = []
+    for i in 0..r#self.entries.len() {
+        if i != idx {
+            next.push(r#self.entries[i].clone())
+        }
+    }
+    r#self.entries = move next
+}
+
 pub fn PluginRegistry.load_routes(mut r#self: PluginRegistry, routes: [PluginRoute]) needs { std.sys.Fs } {
+    // Evict any cached plugin entries that are no longer present in the active request routes.
+    let active_ids: Set<str> = Set.new()
+    for route in routes {
+        let _ = active_ids.insert(route.manifest.id.clone())
+    }
+    let kept: Vec<PluginEntry> = []
+    for entry in r#self.entries {
+        if active_ids.contains(entry.plugin.manifest.id) {
+            kept.push(entry.clone())
+        }
+    }
+    r#self.entries = move kept
+
     for route in routes {
         let prior = r#self.find_index(route.manifest.id)
-        if prior is .Some(i) && r#self.entries[i].plugin.dir == route.dir && r#self.entries[i].plugin.manifest == route.manifest {
+        if prior is .Some(i)
+            && r#self.entries[i].plugin.dir == route.dir
+            && r#self.entries[i].plugin.manifest == route.manifest
+            && r#self.entries[i].plugin.origin == route.origin
+            && r#self.entries[i].plugin.digest == route.digest
+        {
             continue
         }
         match loader_load_plugin(route, r#self.storage_dir) {
@@ -199,16 +292,39 @@ pub fn PluginRegistry.load_routes(mut r#self: PluginRegistry, routes: [PluginRou
                     r#self.entries.push(entry)
                 }
             }
-            .Err(msg) => r#self.errors.push(msg),
+            .Err(msg) => {
+                if prior is .Some(i) {
+                    r#self.evict_index(i)
+                }
+                r#self.errors.push(msg)
+            }
         }
     }
 }
 
 priv fn PluginRegistry.reload_entry_if_changed(mut r#self: PluginRegistry, i: u64) -> bool needs { std.sys.Fs } {
     let plugin_id: str = r#self.entries[i].plugin.manifest.id.clone()
+    let expected_digest: str = r#self.entries[i].plugin.digest.clone()
+    if loader_digest_is_sha256(expected_digest) {
+        match plugin_tree_digest(r#self.entries[i].plugin.dir) {
+            .Ok(actual) => {
+                if actual != expected_digest {
+                    r#self.errors.push("${plugin_id}: on-disk digest changed since approval (reload plugins to re-approve)")
+                    r#self.entries[i].compiled = .None
+                    return false
+                }
+            }
+            .Err(err) => {
+                r#self.errors.push("${plugin_id}: digest check failed: ${err}")
+                r#self.entries[i].compiled = .None
+                return false
+            }
+        }
+    }
     let source_path = std.path.join(r#self.entries[i].plugin.dir, r#self.entries[i].plugin.manifest.entry)
     let .Some(new_source) = loader_read_text(source_path) else {
         r#self.errors.push("${plugin_id}: reload read failed")
+        r#self.entries[i].compiled = .None
         return false
     }
     if r#self.entries[i].plugin.source_code == new_source { return false }
@@ -222,6 +338,7 @@ priv fn PluginRegistry.reload_entry_if_changed(mut r#self: PluginRegistry, i: u6
         }
         .Err(msg) => {
             r#self.errors.push("${plugin_id}: reload failed: ${msg}")
+            r#self.entries[i].compiled = .None
             false
         }
     }
@@ -251,10 +368,19 @@ priv fn PluginRegistry.flush_storage(mut r#self: PluginRegistry, i: u64) needs {
     let id: str = r#self.entries[i].plugin.manifest.id.clone()
     let dir: str = r#self.storage_dir.clone()
     let path: str = std.path.join(dir, "${id}.kv")
+    let taint_path: str = std.path.join(dir, "${id}.kv.taint")
     let text: str = loader_format_kv(r#self.entries[i].host_state.storage)
+    let taint_text: str = loader_format_taint(r#self.entries[i].host_state.storage_labels)
     let saved: bool = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.write_text(path, text)?
+        if taint_text.is_empty() {
+            if std.sys.Fs.exists(taint_path) ?? false {
+                std.sys.Fs.remove(taint_path)?
+            }
+        } else {
+            std.sys.write_text(taint_path, taint_text)?
+        }
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -266,22 +392,36 @@ priv fn PluginRegistry.flush_storage(mut r#self: PluginRegistry, i: u64) needs {
     }
 }
 
-pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboard_text: str, routes: Vec<PluginRoute> = []) -> Vec<CommandItem> needs { std.sys.Clock, std.sys.Fs } {
+pub fn PluginRegistry.query_all_with(
+    mut r#self: PluginRegistry,
+    query: str,
+    clipboard_text: str,
+    routes: Vec<PluginRoute>,
+    config: Map<str, str>,
+    net_enabled: bool,
+    clipboard_history: Vec<str> = [],
+) -> Vec<CommandItem> needs { std.sys.Clock, std.sys.Fs, PluginNet } {
     let items: Vec<CommandItem> = []
     let trimmed: str = query.trim()
     for i in 0..r#self.entries.len() {
         let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
-        if !manifest.matches(trimmed) { continue }
         if !routes.is_empty() && !route_contains(routes.view_of(), manifest) { continue }
-        let result = match r#self.entries[i].compiled.clone() {
-            .Some(compiled) => plugin_eval_compiled(
-                manifest, compiled, query, clipboard_text, mut r#self.entries[i].host_state,
+        if routes.is_empty() && !manifest.matches(trimmed) { continue }
+        let ctx = HostRunContext {
+            manifest: manifest.clone(),
+            origin: r#self.entries[i].plugin.origin,
+            digest: r#self.entries[i].plugin.digest.clone(),
+            clipboard: clipboard_text.clone(),
+            clipboard_history: clipboard_history.clone(),
+            config: config.clone(),
+            net_enabled,
+        }
+        let diag: Vec<str> = []
+        let result: Result<Vec<CommandItem>, str> = match r#self.entries[i].compiled.clone() {
+            .Some(compiled) => plugin_eval_compiled_ctx(
+                ctx, compiled, query, mut r#self.entries[i].host_state, mut diag,
             ),
-            .None => {
-                let source = r#self.entries[i].plugin.source_code.clone()
-                plugin_eval_source(manifest, source, manifest.entry.ends_with(".ts"),
-                    query, clipboard_text, mut r#self.entries[i].host_state)
-            }
+            .None => .Err("not compiled"),
         }
         r#self.flush_storage(i)
         match result {
@@ -296,17 +436,42 @@ pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboar
     items
 }
 
-pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, action_id: str, payload: str, clipboard_text: str) -> Action needs { std.sys.Clock, std.sys.Fs } {
+pub fn PluginRegistry.query_all(mut r#self: PluginRegistry, query: str, clipboard_text: str, routes: Vec<PluginRoute> = []) -> Vec<CommandItem> needs { std.sys.Clock, std.sys.Fs } {
+    provide { NoPluginNet } {
+        r#self.query_all_with(query, clipboard_text, routes, Map.new(), false)
+    }
+}
+
+pub fn PluginRegistry.run_action_with(
+    mut r#self: PluginRegistry,
+    plugin_id: str,
+    action_id: str,
+    payload: str,
+    provenance: Vec<str>,
+    clipboard_text: str,
+    config: Map<str, str>,
+    net_enabled: bool,
+) -> Action needs { std.sys.Clock, std.sys.Fs, PluginNet } {
     let .Some(i) = r#self.find_index(plugin_id) else { return Action.Noop }
     let .Some(compiled) = r#self.entries[i].compiled.clone() else { return Action.Noop }
     let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
-    let result: Result<Action, str> = plugin_eval_action(
-        manifest,
+    let ctx = HostRunContext {
+        manifest: manifest.clone(),
+        origin: r#self.entries[i].plugin.origin,
+        digest: r#self.entries[i].plugin.digest.clone(),
+        clipboard: clipboard_text.clone(),
+        config: config.clone(),
+        net_enabled,
+    }
+    let diag: Vec<str> = []
+    let result: Result<Action, str> = plugin_eval_action_ctx(
+        ctx,
         compiled,
         action_id,
         payload,
-        clipboard_text,
+        provenance.view_of(),
         mut r#self.entries[i].host_state,
+        mut diag,
     )
     r#self.flush_storage(i)
     match result {
@@ -316,4 +481,40 @@ pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, act
             Action.Noop
         }
     }
+}
+
+pub fn PluginRegistry.run_action(mut r#self: PluginRegistry, plugin_id: str, action_id: str, payload: str, clipboard_text: str) -> Action needs { std.sys.Clock, std.sys.Fs } {
+    provide { NoPluginNet } {
+        r#self.run_action_with(plugin_id, action_id, payload, [], clipboard_text, Map.new(), false)
+    }
+}
+
+pub fn PluginRegistry.run_operation(
+    mut r#self: PluginRegistry,
+    plugin_id: str,
+    op_id: str,
+    input: str,
+    provenance: Vec<str>,
+    clipboard_text: str,
+    config: Map<str, str>,
+    net_enabled: bool,
+) -> WorkflowStepResult needs { std.sys.Clock, std.sys.Fs, PluginNet } {
+    let .Some(i) = r#self.find_index(plugin_id) else {
+        return .Error { code: "UnknownPlugin", message: "Plugin '${plugin_id}' not loaded" }
+    }
+    let .Some(compiled) = r#self.entries[i].compiled.clone() else {
+        return .Error { code: "NotCompiled", message: "Plugin '${plugin_id}' is not compiled" }
+    }
+    let manifest: PluginManifest = r#self.entries[i].plugin.manifest.clone()
+    let ctx = HostRunContext {
+        manifest,
+        origin: r#self.entries[i].plugin.origin,
+        digest: r#self.entries[i].plugin.digest.clone(),
+        clipboard: clipboard_text.clone(),
+        config: config.clone(),
+        net_enabled,
+    }
+    let res = plugin_eval_operation(ctx, compiled, op_id, input, provenance.view_of(), mut r#self.entries[i].host_state)
+    r#self.flush_storage(i)
+    res
 }

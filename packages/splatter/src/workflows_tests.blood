@@ -1,0 +1,268 @@
+namespace splatter
+
+priv fn test_route(plugin_id: str, ops: [str]) -> PluginRoute {
+    let op_specs: Vec<PluginOperationSpec> = []
+    for op in ops {
+        op_specs.push(PluginOperationSpec { id: op.clone() })
+    }
+    PluginRoute {
+        dir: "/plugins/${plugin_id}"
+        manifest: PluginManifest {
+            id: plugin_id.clone()
+            name: plugin_id.clone()
+            description: ""
+            operations: op_specs
+        }
+    }
+}
+
+test "parse_workflow_toml parses valid schema and rejects invalid specs or >8 steps" {
+    let raw = """
+id = "clip-to-url"
+name = "Open Short Link"
+description = "Expand and open link"
+keyword = "openlink"
+input = "clipboard"
+output = "open_url"
+allow_taint = ["clipboard", "net"]
+
+[[steps]]
+plugin_id = "url-tools"
+op_id = "normalize"
+
+[[steps]]
+plugin = "shortener"
+op = "expand"
+"""
+    let .Ok(wf) = parse_workflow_toml(raw) else { assert false; return }
+    assert wf.id == "clip-to-url"
+    assert wf.name == "Open Short Link"
+    assert wf.description == "Expand and open link"
+    assert wf.keyword == "openlink"
+    assert wf.input is .Clipboard
+    assert wf.output is .OpenUrl
+    assert wf.allow_taint == ["clipboard", "net"]
+    assert wf.steps.len() == 2u64
+    assert wf.steps[0] == WorkflowStep { plugin_id: "url-tools", op_id: "normalize" }
+    assert wf.steps[1] == WorkflowStep { plugin_id: "shortener", op_id: "expand" }
+
+    // Reject missing/invalid fields
+    assert parse_workflow_toml("id = \"Bad Id\"\nname = \"X\"\n[[steps]]\nplugin_id = \"a\"\nop_id = \"b\"\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"  \"\n[[steps]]\nplugin_id = \"a\"\nop_id = \"b\"\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"No Steps\"\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"Empty Steps\"\nsteps = []\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"Bad Input\"\ninput = \"stdin\"\n[[steps]]\nplugin_id = \"a\"\nop_id = \"b\"\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"Bad Output\"\noutput = \"shell\"\n[[steps]]\nplugin_id = \"a\"\nop_id = \"b\"\n").is_err()
+    assert parse_workflow_toml("id = \"ok\"\nname = \"Bad Op\"\n[[steps]]\nplugin_id = \"a\"\nop_id = \"Bad Op\"\n").is_err()
+
+    // 8 steps succeeds, 9 steps fails
+    let eight = "id = \"eight\"\nname = \"Eight\"\n"
+    for i in 0u64..8u64 {
+        eight.push("[[steps]]\nplugin_id = \"p\"\nop_id = \"op_${i}\"\n")
+    }
+    let .Ok(wf8) = parse_workflow_toml(eight) else { assert false; return }
+    assert wf8.steps.len() == 8u64
+
+    let nine = "${eight}[[steps]]\nplugin_id = \"p\"\nop_id = \"op_8\"\n"
+    assert parse_workflow_toml(nine).is_err()
+}
+
+test "validate_workflow_against_routes checks plugins and declared operations" {
+    let routes: Vec<PluginRoute> = [
+        test_route("text-tools", ["trim", "slugify"]),
+        test_route("url-tools", ["build"]),
+    ]
+    let valid_wf = WorkflowSpec {
+        id: "slug-copy"
+        name: "Slug Copy"
+        steps: [
+            WorkflowStep { plugin_id: "text-tools", op_id: "trim" },
+            WorkflowStep { plugin_id: "text-tools", op_id: "slugify" },
+        ]
+    }
+    assert validate_workflow_against_routes(valid_wf, routes.view_of()).is_ok()
+
+    let missing_plugin = WorkflowSpec {
+        id: "broken-plugin"
+        name: "Broken Plugin"
+        steps: [WorkflowStep { plugin_id: "ghost", op_id: "trim" }]
+    }
+    assert validate_workflow_against_routes(missing_plugin, routes.view_of()).is_err()
+
+    let missing_op = WorkflowSpec {
+        id: "broken-op"
+        name: "Broken Op"
+        steps: [WorkflowStep { plugin_id: "text-tools", op_id: "undeclared" }]
+    }
+    assert validate_workflow_against_routes(missing_op, routes.view_of()).is_err()
+}
+
+test "discover_workflows loads sorted valid files and records broken links" {
+    provide { std.sys.MemFs } {
+        let dir = "/home/me/.config/splatter/workflows"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(
+            "${dir}/b-second.toml",
+            "id = \"beta\"\nname = \"Beta Flow\"\nkeyword = \"bf\"\n[[steps]]\nplugin_id = \"text\"\nop_id = \"upper\"\n"
+        )?
+        std.sys.write_text(
+            "${dir}/a-first.toml",
+            "id = \"alpha\"\nname = \"Alpha Flow\"\nkeyword = \"af\"\n[[steps]]\nplugin_id = \"text\"\nop_id = \"trim\"\n"
+        )?
+        std.sys.write_text(
+            "${dir}/c-broken.toml",
+            "id = \"broken\"\nname = \"Broken Flow\"\n[[steps]]\nplugin_id = \"text\"\nop_id = \"missing\"\n"
+        )?
+        std.sys.write_text(
+            "${dir}/d-bad-toml.toml",
+            "id = ["
+        )?
+
+        let routes: Vec<PluginRoute> = [test_route("text", ["trim", "upper"])]
+        let errors: Vec<str> = []
+        let workflows = discover_workflows(dir, routes.view_of(), mut errors)
+
+        assert workflows.len() == 2u64
+        assert workflows[0].id == "alpha"
+        assert workflows[1].id == "beta"
+        assert errors.len() == 2u64
+
+        let matched = matching_workflows(workflows.view_of(), "af hello")
+        assert matched.len() == 1u64
+        assert matched[0].id == "alpha"
+
+        let items = workflow_command_items(workflows.view_of(), "beta")
+        assert items.len() == 1u64
+        assert items[0].id == "workflow:beta"
+        assert items[0].source is .Builtin
+        assert items[0].action is .Noop
+    }
+}
+
+test "run_workflow_pipeline propagates provenance, stops on error, and gates OpenUrl" {
+    let wf_copy = WorkflowSpec {
+        id: "pipe-copy"
+        name: "Pipe Copy"
+        output: .Copy
+        steps: [
+            WorkflowStep { plugin_id: "p1", op_id: "clean" },
+            WorkflowStep { plugin_id: "p2", op_id: "format" },
+        ]
+    }
+    let seen_second_prov: Vec<str> = []
+    let res = run_workflow_pipeline(wf_copy, "  hello  ", ["clipboard"], { plugin_id, op_id, text, prov =>
+        if plugin_id == "p1" && op_id == "clean" {
+            .Value { text: text.trim(), provenance: ["plugin:p1"] }
+        } else {
+            seen_second_prov = prov.clone()
+            .Value { text: "${text}!", provenance: [] }
+        }
+    })
+    assert res == .Ok(Action.CopyText { text: "hello!" })
+    assert seen_second_prov == ["clipboard", "plugin:p1"]
+
+    // Toast output works
+    let wf_toast = WorkflowSpec {
+        id: "pipe-toast"
+        name: "Pipe Toast"
+        output: .Toast
+        steps: [WorkflowStep { plugin_id: "p1", op_id: "msg" }]
+    }
+    let toast_res = run_workflow_pipeline(wf_toast, "hi", [], { _p, _o, text, _prov =>
+        .Value { text: "done: ${text}", provenance: [] }
+    })
+    assert toast_res == .Ok(Action.Toast { message: "done: hi" })
+
+    // Stops immediately on Error without calling step 2
+    let step2_called = false
+    let err_res = run_workflow_pipeline(wf_copy, "x", [], { plugin_id, _o, _t, _prov =>
+        if plugin_id == "p1" {
+            .Error { code: "E_BAD", message: "boom" }
+        } else {
+            step2_called = true
+            .Value { text: "unreachable", provenance: [] }
+        }
+    })
+    assert err_res.is_err()
+    assert !step2_called
+
+    // OpenUrl rejects tainted provenance not in allow_taint (even if final step returns empty provenance)
+    let wf_url_strict = WorkflowSpec {
+        id: "open-strict"
+        name: "Open Strict"
+        output: .OpenUrl
+        steps: [
+            WorkflowStep { plugin_id: "p1", op_id: "fetch" },
+            WorkflowStep { plugin_id: "p2", op_id: "extract" },
+        ]
+        allow_taint: []
+    }
+    let blocked_taint = run_workflow_pipeline(wf_url_strict, "q", ["clipboard"], { plugin_id, _o, _t, _prov =>
+        if plugin_id == "p1" {
+            .Value { text: "https://example.com", provenance: ["net:api.example.com"] }
+        } else {
+            .Value { text: "https://example.com/ok", provenance: [] }
+        }
+    })
+    assert blocked_taint.is_err()
+
+    // OpenUrl rejects when only a subset of provenance labels is allowed
+    let wf_url_partial = WorkflowSpec {
+        id: "open-partial"
+        name: "Open Partial"
+        output: .OpenUrl
+        steps: [WorkflowStep { plugin_id: "p1", op_id: "build" }]
+        allow_taint: ["clipboard"]
+    }
+    let partial_blocked = run_workflow_pipeline(wf_url_partial, "q", ["clipboard"], { _p, _o, _t, _prov =>
+        .Value { text: "https://example.com/path", provenance: ["net:untrusted"] }
+    })
+    assert partial_blocked.is_err()
+
+    // OpenUrl succeeds when all provenance labels are explicitly allowed and scheme is https/http
+    let wf_url_allowed = WorkflowSpec {
+        id: "open-allowed"
+        name: "Open Allowed"
+        output: .OpenUrl
+        steps: [WorkflowStep { plugin_id: "p1", op_id: "build" }]
+        allow_taint: ["clipboard", "net:api.example.com"]
+    }
+    let allowed_res = run_workflow_pipeline(wf_url_allowed, "q", ["clipboard"], { _p, _o, _t, _prov =>
+        .Value { text: "https://example.com/path", provenance: ["net:api.example.com"] }
+    })
+    assert allowed_res == .Ok(Action.OpenUrl { url: "https://example.com/path" })
+
+    // OpenUrl allows http:// with clean provenance and rejects non-http(s) or newline-injected URLs
+    let http_res = run_workflow_pipeline(wf_url_strict, "q", [], { _p, _o, _t, _prov =>
+        .Value { text: "http://localhost:8080/ok", provenance: [] }
+    })
+    assert http_res == .Ok(Action.OpenUrl { url: "http://localhost:8080/ok" })
+
+    let bad_scheme = run_workflow_pipeline(wf_url_allowed, "q", [], { _p, _o, _t, _prov =>
+        .Value { text: "file:///etc/passwd", provenance: [] }
+    })
+    assert bad_scheme.is_err()
+
+    let newline_url = run_workflow_pipeline(wf_url_allowed, "q", [], { _p, _o, _t, _prov =>
+        .Value { text: "https://example.com\njavascript:alert(1)", provenance: [] }
+    })
+    assert newline_url.is_err()
+
+    // Runtime enforces max 8 steps even on programmatically constructed specs
+    let too_many_steps: Vec<WorkflowStep> = []
+    for i in 0u64..9u64 {
+        too_many_steps.push(WorkflowStep { plugin_id: "p", op_id: "op_${i}" })
+    }
+    let wf_too_long = WorkflowSpec {
+        id: "too-long"
+        name: "Too Long"
+        steps: too_many_steps
+    }
+    let ran_any = false
+    let cap_res = run_workflow_pipeline(wf_too_long, "x", [], { _p, _o, t, _prov =>
+        ran_any = true
+        .Value { text: t.clone(), provenance: [] }
+    })
+    assert cap_res.is_err()
+    assert !ran_any
+}

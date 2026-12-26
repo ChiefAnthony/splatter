@@ -1,0 +1,149 @@
+namespace splatter
+
+priv struct RankCandidate {
+    index: u64
+    score: i64
+    positions: Vec<u64>
+}
+
+pub fn plugin_id_of(item_id: str) -> Option<str> {
+    let .Ok(colon) = try item_id.find(":") else { return .None }
+    if colon == 0u64 { return .None }
+    .Some(item_id[0u64..colon].clone())
+}
+
+priv fn pure_web_plugins(items: [CommandItem]) -> Set<str> {
+    let has_web: Set<str> = Set.new()
+    let has_non_web: Set<str> = Set.new()
+    for item in items {
+        if !(item.source is .Plugin) { continue }
+        let .Some(pid) = plugin_id_of(item.id) else { continue }
+        if item.action is .OpenUrl { .. } {
+            let _ = has_web.insert(pid)
+        } else {
+            let _ = has_non_web.insert(pid)
+        }
+    }
+    let out: Set<str> = Set.new()
+    for pid in has_web.items_view() {
+        if !has_non_web.contains(pid) {
+            let _ = out.insert(pid.clone())
+        }
+    }
+    out
+}
+
+pub fn rank_catalog(query: str, items: [CommandItem], frecency_lookup: (str) -> i64, limit: u64) -> Vec<RankedItem> {
+    if limit == 0 { return [] }
+    let q = query.trim()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let pure_web = pure_web_plugins(items)
+    let best: Vec<RankCandidate> = []
+    for i in 0..items.len {
+        let score: i64 = 0
+        let positions: Vec<u64> = []
+        if !q.is_empty() {
+            if items[i].source is .Plugin {
+                if matcher.match_indices(q, items[i].title) is .Some(hit) {
+                    positions = hit.positions.clone()
+                }
+                let is_pure_web = match plugin_id_of(items[i].id) {
+                    .Some(pid) => pure_web.contains(pid),
+                    .None => items[i].action is .OpenUrl { .. },
+                }
+                score = if is_pure_web { 100i64 } else { 200i64 }
+            } else {
+                let title = matcher.match_indices(q, items[i].title)
+                let keywords = matcher.score_only(q, items[i].keywords)
+                let subtitle = matcher.score_only(q, items[i].subtitle)
+                if title is .Some(hit) {
+                    score = hit.score * 2 + 1000
+                    positions = hit.positions.clone()
+                } else if keywords.is_none() && subtitle.is_none() {
+                    if items[i].id.starts_with("workflow:") {
+                        let q_lower = std.text.ascii_lower_str(q)
+                        let kw_first = match (try items[i].keywords.find(" ")) {
+                            .Ok(sp) => std.text.ascii_lower_str(items[i].keywords[0u64..sp].clone()),
+                            .Err(_) => std.text.ascii_lower_str(items[i].keywords.clone()),
+                        }
+                        if !kw_first.is_empty() && (q_lower == kw_first || q_lower.starts_with("${kw_first} ") || q_lower.starts_with("${kw_first}\t")) {
+                            score = 1200i64
+                        } else {
+                            score = 250i64
+                        }
+                    } else {
+                        continue
+                    }
+                }
+                score += (keywords ?? 0) + (subtitle ?? 0)
+            }
+        }
+        score = score.saturating_add(frecency_lookup(items[i].id))
+        best.insert_top_k(RankCandidate { index: i, score, positions: move positions }, limit) { a, b =>
+            if a.score != b.score { a.score > b.score }
+            else if items[a.index].source is .Plugin && items[b.index].source is .Plugin { a.index < b.index }
+            else if items[a.index].title != items[b.index].title { items[a.index].title < items[b.index].title }
+            else { items[a.index].id < items[b.index].id }
+        }
+    }
+    let results: Vec<RankedItem> = []
+    for entry in best {
+        results.push(RankedItem {
+            item: items[entry.index].clone(), score: entry.score, match_positions: entry.positions.clone()
+        })
+    }
+    results
+}
+
+priv fn search_group(item: CommandItem, mixed_plugins: Set<str>) -> ResultGroup {
+    match item.source {
+        .App => .Apps
+        .Builtin => .Commands
+        .Plugin => {
+            if item.action is .OpenUrl { .. } {
+                if plugin_id_of(item.id) is .Some(pid) && mixed_plugins.contains(pid) {
+                    return .Plugins
+                }
+                return .Web
+            }
+            .Plugins
+        }
+    }
+}
+
+/// Puts ranked search results under section headings. The best match stays first, and sections
+/// follow in the order of their best match.
+pub fn group_search_results(move ranked: Vec<RankedItem>) -> Vec<RankedItem> {
+    let has_web: Set<str> = Set.new()
+    let has_non_web: Set<str> = Set.new()
+    for r in ranked {
+        if !(r.item.source is .Plugin) { continue }
+        let .Some(pid) = plugin_id_of(r.item.id) else { continue }
+        if r.item.action is .OpenUrl { .. } {
+            let _ = has_web.insert(pid)
+        } else {
+            let _ = has_non_web.insert(pid)
+        }
+    }
+    let mixed_plugins: Set<str> = Set.new()
+    for pid in has_web.items_view() {
+        if has_non_web.contains(pid) {
+            let _ = mixed_plugins.insert(pid.clone())
+        }
+    }
+
+    for r in mut ranked {
+        if !(r.group is .None) { return ranked }
+        r.group = search_group(r.item, mixed_plugins)
+    }
+    let out: Vec<RankedItem> = []
+    let seen: Vec<ResultGroup> = []
+    for lead in ranked {
+        if seen.contains(lead.group) { continue }
+        seen.push(lead.group)
+        for r in ranked {
+            if r.group == lead.group { out.push(r.clone()) }
+        }
+    }
+    out
+}

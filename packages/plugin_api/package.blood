@@ -1,5 +1,8 @@
 Package {
     name: "plugin_api"
     src: "src"
-    deps: [Dep { name: "toml", source: .Blood }]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
 }

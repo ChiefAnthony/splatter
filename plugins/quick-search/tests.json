@@ -1,0 +1,22 @@
+{
+  "fixtures": [
+    {
+      "name": "github search",
+      "mode": "query",
+      "query": "gh blood",
+      "expect_min_items": 1,
+      "expect_ids": ["quick-search:gh"],
+      "expect_visible_ids": ["quick-search:gh"],
+      "expect_action_kind": "open_url"
+    },
+    {
+      "name": "mdn search",
+      "mode": "query",
+      "query": "mdn fetch",
+      "expect_min_items": 1,
+      "expect_ids": ["quick-search:mdn"],
+      "expect_visible_ids": ["quick-search:mdn"],
+      "expect_action_kind": "open_url"
+    }
+  ]
+}

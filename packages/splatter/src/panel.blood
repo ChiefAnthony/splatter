@@ -1,5 +1,27 @@
 namespace splatter
 
+@derive(Eq, Show)
+pub struct PluginScope {
+    pub plugin_id: str
+    pub label: str
+    pub placeholder: str = "search plugin..."
+}
+
+@derive(Eq, Show)
+pub struct PanelToast {
+    pub text: str
+    pub expires_ns: u64 = 0u64
+}
+
+pub struct FormState {
+    pub active: bool = false
+    pub spec: PluginFormSpec = PluginFormSpec { plugin_id: "", title: "", action_id: "" }
+    pub focused: u64 = 0u64
+    pub text_fields: Vec<ui.TextField> = []
+    pub values: Vec<str> = []
+    pub error: str = ""
+}
+
 pub struct PanelState {
     pub query: str
     pub field: ui.TextField
@@ -12,11 +34,15 @@ pub struct PanelState {
     pub corner_radius: f32
     pub glass_tint_rgb: u32
     pub glass_tint_alpha: f32
+    pub palette: ThemePalette = ThemePalette.blood()
+    pub scope: Option<PluginScope> = .None
+    pub toast: Option<PanelToast> = .None
     pub art: BrandArt = BrandArt {}
     pub menu_open: bool = false
     pub menu_index: u64 = 0
     pub cmd_held: bool = false
     pub ai: AiState = AiState {}
+    pub form: FormState = FormState {}
     pub agent_model: str = ""
     pub catalog: ModelCatalog = ModelCatalog {}
     pub picker: ModelPicker = ModelPicker {}
@@ -27,6 +53,8 @@ pub enum PanelMsg {
     SetQuery(str)
     MoveUp
     MoveDown
+    MoveLeft
+    MoveRight
     ActivateSelected
     ActivateIndex(u64)
     ToggleMenu
@@ -40,6 +68,8 @@ pub enum PanelMsg {
     HideSelected
     QuickAskAi
     LeaveAsk
+    LeavePluginScope
+    ClearToast
     CancelAi
     PickModel
     ModelRow(u64)
@@ -48,6 +78,14 @@ pub enum PanelMsg {
     ModelsReady
     Heartbeat
     AiActionPick(u64)
+    FormFieldChanged(u64, ui.FieldChange)
+    FormSelectOption(u64, str)
+    FormToggle(u64)
+    FormFocus(u64)
+    FormNextField
+    FormPrevField
+    FormStepOption(bool)
+    FormSubmit
     HotkeyPressed
     Blur
     Dismiss
@@ -55,6 +93,7 @@ pub enum PanelMsg {
     SummonPanel
     PollAppWatcher
     PluginReady
+    NetPluginReady
     AgentReady
     OpenCodeReady
     ControlReady
@@ -66,6 +105,8 @@ priv fn action_at(state: PanelState, ix: u64) -> Option<Action> {
 }
 
 pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
+    let built_in: Vec<ThemePalette> = [ThemePalette.blood(), ThemePalette.obsidian(), ThemePalette.bone_amber()]
+    let palette = resolve_theme(built_in.view_of(), cfg.theme)
     PanelState {
         query: ""
         field: ui.TextField {}
@@ -78,7 +119,217 @@ pub fn new_panel_state(cfg: SplatterConfig) -> PanelState {
         corner_radius: cfg.corner_radius
         glass_tint_rgb: cfg.glass_tint_rgb
         glass_tint_alpha: cfg.glass_tint_alpha
+        palette
         agent_model: cfg.agent_model.clone()
+    }
+}
+
+pub fn enter_plugin_scope(mut state: PanelState, plugin_id: str, label: str, prefix: str) {
+    let shown_label = if label.trim().is_empty() { plugin_id.clone() } else { label.clone() }
+    state.scope = .Some(PluginScope {
+        plugin_id: plugin_id.clone()
+        label: shown_label
+    })
+    state.menu_open = false
+    state.picker = ModelPicker {}
+    if state.ai.status is .Running {
+        state.ai.active = false
+    } else {
+        state.ai = AiState {}
+    }
+    show_query(mut state, prefix.clone())
+}
+
+pub fn show_panel_toast(mut state: PanelState, text: str, expires_ns: u64) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        state.toast = .None
+    } else {
+        state.toast = .Some(PanelToast { text: trimmed, expires_ns })
+    }
+}
+
+pub fn form_field_id(ix: u64) -> str {
+    "form_field_${ix}"
+}
+
+pub fn open_plugin_form(mut state: PanelState, form: PluginFormSpec) {
+    state.menu_open = false
+    state.picker = ModelPicker {}
+    if state.ai.status is .Running {
+        state.ai.active = false
+    } else {
+        state.ai = AiState {}
+    }
+    let text_fields: Vec<ui.TextField> = []
+    let values: Vec<str> = []
+    for i in 0u64..form.fields.len() {
+        let .Some(f) = form.fields.get_view(i) else { continue }
+        let init_val = if f.kind == "select" {
+            if !f.default_value.is_empty() && (f.options.is_empty() || f.options.contains(f.default_value)) {
+                f.default_value.clone()
+            } else if f.options.get_cloned(0u64) is .Some(first) {
+                first
+            } else {
+                f.default_value.clone()
+            }
+        } else if f.kind == "toggle" {
+            if f.default_value == "true" { "true" } else { "false" }
+        } else {
+            f.default_value.clone()
+        }
+        let tf = ui.TextField {}
+        if f.kind != "select" && f.kind != "toggle" {
+            tf.set(init_val.clone())
+        }
+        text_fields.push(move tf)
+        values.push(move init_val)
+    }
+    state.form = FormState {
+        active: true
+        spec: form.clone()
+        focused: 0u64
+        text_fields
+        values
+        error: ""
+    }
+}
+
+priv fn serialize_form_json(form: FormState) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        for i in 0u64..form.spec.fields.len() {
+            let .Some(f) = form.spec.fields.get_view(i) else { continue }
+            let val = form.values.get_cloned(i) ?? ""
+            if f.kind == "toggle" {
+                w.field_bool(f.key, val == "true")
+            } else {
+                w.field_str(f.key, val)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn form_focused_is_text(form: FormState) -> bool {
+    let .Some(f) = form.spec.fields.get_view(form.focused) else { return false }
+    f.kind != "select" && f.kind != "toggle"
+}
+
+priv fn submit_form(mut state: PanelState) -> Option<Action> {
+    let n = state.form.spec.fields.len()
+    for i in 0u64..n {
+        let .Some(f) = state.form.spec.fields.get_view(i) else { continue }
+        if !f.required { continue }
+        let val = (state.form.values.get_cloned(i) ?? "").trim()
+        if val.is_empty() {
+            state.form.error = "${f.label} is required"
+            state.form.focused = i
+            return .None
+        }
+    }
+    let payload = serialize_form_json(state.form)
+    let plugin_id = state.form.spec.plugin_id.clone()
+    let action_id = state.form.spec.action_id.clone()
+    state.form = FormState {}
+    .Some(Action.RunPluginAction {
+        plugin_id
+        action_id
+        payload
+        provenance: ["form"]
+    })
+}
+
+priv fn update_form(mut state: PanelState, msg: PanelMsg) -> Option<Option<Action>> {
+    let n = state.form.spec.fields.len()
+    match msg {
+        .MoveDown | .FormNextField => {
+            state.form.focused = if state.form.focused >= n { 0u64 } else { state.form.focused + 1u64 }
+            .Some(.None)
+        }
+        .MoveUp | .FormPrevField => {
+            state.form.focused = if state.form.focused == 0u64 { n } else { state.form.focused - 1u64 }
+            .Some(.None)
+        }
+        .FormFocus(ix) => {
+            state.form.focused = std.num.min<u64>(ix, n)
+            .Some(.None)
+        }
+        .FormFieldChanged(ix, ch) => {
+            if ix < state.form.text_fields.len() && ix < state.form.values.len() {
+                state.form.focused = ix
+                let _ = state.form.text_fields[ix].apply_change(ch)
+                state.form.values[ix] = state.form.text_fields[ix].value.clone()
+                state.form.error = ""
+            }
+            .Some(.None)
+        }
+        .FormSelectOption(ix, opt) => {
+            if ix < state.form.values.len() {
+                state.form.focused = ix
+                state.form.values[ix] = opt.clone()
+                state.form.error = ""
+            }
+            .Some(.None)
+        }
+        .FormToggle(ix) => {
+            if ix < state.form.values.len() {
+                state.form.focused = ix
+                state.form.values[ix] = if state.form.values[ix] == "true" { "false" } else { "true" }
+                state.form.error = ""
+            }
+            .Some(.None)
+        }
+        .FormStepOption(forward) => {
+            let ix = state.form.focused
+            if ix < n && ix < state.form.values.len() {
+                if state.form.spec.fields.get_view(ix) is .Some(f) {
+                    if f.kind == "select" && !f.options.is_empty() {
+                        let cur = state.form.values[ix].clone()
+                        let len = f.options.len()
+                        let pos = for k in 0u64..len {
+                            if f.options[k] == cur { break k }
+                        } else { 0u64 }
+                        let next_pos = if forward {
+                            if pos + 1u64 >= len { 0u64 } else { pos + 1u64 }
+                        } else {
+                            if pos == 0u64 { len - 1u64 } else { pos - 1u64 }
+                        }
+                        state.form.values[ix] = f.options[next_pos].clone()
+                        state.form.error = ""
+                    } else if f.kind == "toggle" {
+                        state.form.values[ix] = if state.form.values[ix] == "true" { "false" } else { "true" }
+                        state.form.error = ""
+                    }
+                }
+            }
+            .Some(.None)
+        }
+        .FormSubmit => .Some(submit_form(mut state))
+        .ActivateSelected => {
+            if state.form.focused >= n {
+                return .Some(submit_form(mut state))
+            }
+            if state.form.spec.fields.get_view(state.form.focused) is .Some(f) {
+                if f.kind == "toggle" && state.form.focused < state.form.values.len() {
+                    let ix = state.form.focused
+                    state.form.values[ix] = if state.form.values[ix] == "true" { "false" } else { "true" }
+                    state.form.error = ""
+                    return .Some(.None)
+                }
+            }
+            .Some(submit_form(mut state))
+        }
+        .Dismiss => {
+            state.form = FormState {}
+            .Some(.None)
+        }
+        .SetQuery(_) => {
+            state.form = FormState {}
+            .None
+        }
+        .ToggleMenu | .ToggleFavoriteSelected | .HideSelected | .QuickAskAi | .LeaveAsk | .LeavePluginScope | .PickModel | .MoveLeft | .MoveRight => .Some(.None)
+        _ => .None,
     }
 }
 
@@ -295,12 +546,15 @@ priv fn update_picker(mut state: PanelState, msg: PanelMsg) -> Option<Option<Act
             close_picker(mut state)
             .None
         }
-        .ToggleMenu | .ToggleFavoriteSelected | .HideSelected | .LeaveAsk => .Some(.None)
+        .ToggleMenu | .ToggleFavoriteSelected | .HideSelected | .LeaveAsk | .LeavePluginScope => .Some(.None)
         _ => .None,
     }
 }
 
 pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action> {
+    if state.form.active {
+        if update_form(mut state, msg) is .Some(handled) { return handled }
+    }
     if state.picker.open {
         if update_picker(mut state, msg) is .Some(handled) { return handled }
     }
@@ -311,7 +565,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         if update_ai(mut state, msg) is .Some(handled) { return handled }
     }
     let closes_menu = match msg {
-        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .AgentReady | .OpenCodeReady | .ModelsReady | .Heartbeat | .ControlReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) => false,
+        .CmdHeld(_) | .PollAppWatcher | .PluginReady | .AgentReady | .OpenCodeReady | .ModelsReady | .Heartbeat | .ControlReady | .ToggleMenu | .MenuPick(_) | .FocusChanged(true) | .ClearToast => false,
         _ => true,
     }
     if closes_menu { state.menu_open = false }
@@ -344,6 +598,20 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         .MoveDown => {
             let n = state.results.len()
             if n > 0 {
+                if state.selected + 1 >= n { state.selected = 0 } else { state.selected += 1 }
+            }
+            .None
+        }
+        .MoveLeft => {
+            let n = state.results.len()
+            if n > 0 && is_grid_results(state) {
+                if state.selected == 0 { state.selected = n - 1 } else { state.selected -= 1 }
+            }
+            .None
+        }
+        .MoveRight => {
+            let n = state.results.len()
+            if n > 0 && is_grid_results(state) {
                 if state.selected + 1 >= n { state.selected = 0 } else { state.selected += 1 }
             }
             .None
@@ -403,6 +671,7 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
                 leave_ask(mut state)
                 return .None
             }
+            state.scope = .None
             if state.query.trim().is_empty() {
                 show_query(mut state, "? ")
             } else {
@@ -416,12 +685,22 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             leave_ask(mut state)
             .None
         }
+        .LeavePluginScope => {
+            state.scope = .None
+            show_query(mut state, "")
+            .None
+        }
+        .ClearToast => {
+            state.toast = .None
+            .None
+        }
         .PickModel => {
             let busy = state.ai.active && state.ai.status is .Running
             if is_asking(state) && !busy && !state.catalog.models.is_empty() { open_picker(mut state) }
             .None
         }
         .ModelRow(_) | .EffortStep(_) | .EffortPick(_) => .None
+        .FormFieldChanged(_, _) | .FormSelectOption(_, _) | .FormToggle(_) | .FormFocus(_) | .FormNextField | .FormPrevField | .FormStepOption(_) | .FormSubmit => .None
         .AiActionPick(_) | .AgentReady | .OpenCodeReady | .ModelsReady | .Heartbeat | .ControlReady => .None
         .HotkeyPressed => {
             let now_visible = !state.visible
@@ -443,6 +722,9 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
         .Dismiss => {
             if is_asking(state) {
                 leave_ask(mut state)
+            } else if state.scope.is_some() {
+                state.scope = .None
+                show_query(mut state, "")
             } else {
                 state.visible = false
                 state.window_focused = false
@@ -465,12 +747,18 @@ pub fn update_panel(mut state: PanelState, move msg: PanelMsg) -> Option<Action>
             state.selected = 0
             .None
         }
-        .PollAppWatcher | .PluginReady | .Settings(_) | .Setup(_) => .None
+        .PollAppWatcher | .PluginReady | .NetPluginReady | .Settings(_) | .Setup(_) => .None
     }
 }
 
 priv const LIST_PAD_X: f32 = 10.0
 priv const ROW_W: f32 = PANEL_WIDTH - 2.0 * LIST_PAD_X
+priv const SPLIT_LIST_W: f32 = 360.0
+priv const SPLIT_GAP: f32 = 10.0
+priv const SPLIT_MIN_BODY_H: f32 = 280.0
+priv const GRID_CARD_H: f32 = 108.0
+priv const GRID_GAP: f32 = 8.0
+priv const FORM_STAMP_W: f32 = 70.0
 priv const ROW_H: f32 = 44.0
 priv const LABEL_H: f32 = 32.0
 priv const SEARCH_H: f32 = 64.0
@@ -509,18 +797,30 @@ pub fn is_calc(ranked: RankedItem) -> bool {
 pub fn action_verb(item: CommandItem) -> str {
     match item.action {
         .CopyText { .. } => "copy"
+        .PasteText { .. } => "paste"
+        .EnterPlugin { .. } => "open"
+        .OpenForm { .. } => "open"
         .OpenUrl { .. } => "search"
         .LaunchApp { .. } => "open"
-        .RunAi { mode, .. } => if mode == "create_plugin" { "create" } else { "ask" }
+        .RunAi { mode, .. } => if mode == "create_plugin" { "create" } else if mode == "edit_plugin" { "edit" } else { "ask" }
         _ => "run"
     }
 }
 
 pub fn menu_items(state: PanelState) -> Vec<MenuItem> {
-    if state.ai.active { return [] }
+    if state.form.active || state.ai.active { return [] }
     let .Some(ranked) = state.results.get_cloned(state.selected) else { return [] }
     let item = ranked.item
     let out: Vec<MenuItem> = [MenuItem { label: action_verb(item), hint: "↵", action: item.action.clone() }]
+    if item.source is .Plugin {
+        for sec in item.secondary_actions {
+            out.push(MenuItem {
+                label: sec.label.clone()
+                hint: sec.hint.clone()
+                action: sec.action.clone()
+            })
+        }
+    }
     let q = state.query.trim()
     if !q.is_empty() && !(item.action is .RunAi { .. }) {
         out.push(MenuItem {
@@ -574,7 +874,8 @@ priv fn ai_body_lines(ai: AiState) -> Vec<str> {
                 if !live.is_empty() { return live }
             }
             let msg = match ai.mode {
-                .CreatePlugin => "writing plugin files in ~/.config/splatter/plugins..."
+                .CreatePlugin => "staging plugin artifact with opencode..."
+                .EditPlugin => "staging plugin edit with opencode..."
                 .Ask => "thinking with opencode..."
             }
             [msg]
@@ -591,14 +892,46 @@ priv fn ai_body_lines(ai: AiState) -> Vec<str> {
     }
 }
 
+priv fn selected_detail(state: PanelState) -> Option<PluginDetail> {
+    if state.form.active || state.ai.active || state.picker.open { return .None }
+    let .Some(ranked) = state.results.get_cloned(state.selected) else { return .None }
+    ranked.item.detail
+}
+
+priv fn is_grid_results(state: PanelState) -> bool {
+    if state.results.is_empty() { return false }
+    let n = row_count(state)
+    for i in 0u64..n {
+        let .Some(r) = state.results.get_view(i) else { return false }
+        if r.item.layout != "grid" { return false }
+    }
+    true
+}
+
+priv fn grid_cols_for(avail_w: f32) -> u64 {
+    if avail_w <= 400.0 { 2u64 } else { 3u64 }
+}
+
 /// True when the panel is just the search bar.
 pub fn is_collapsed(state: PanelState) -> bool {
-    !state.ai.active && !state.picker.open && state.compact_mode && state.query.trim().is_empty() && state.results.is_empty()
+    !state.form.active && !state.ai.active && !state.picker.open && state.scope.is_none() && state.compact_mode && state.query.trim().is_empty() && state.results.is_empty()
 }
 
 /// Height that fits every visible row, so the list never scrolls and the selection is always on screen.
 pub fn panel_height_for(state: PanelState) -> f32 {
     if is_collapsed(state) { return PANEL_COMPACT_HEIGHT }
+    if state.form.active {
+        let body: f32 = 56.0
+        let n = state.form.spec.fields.len()
+        for i in 0u64..n {
+            if state.form.spec.fields.get_view(i) is .Some(f) {
+                body += if f.kind == "toggle" { 54.0 } else if f.kind == "select" { 60.0 } else { 66.0 }
+            }
+        }
+        if n > 0u64 { body += n.to_f32() * 12.0 }
+        if !state.form.error.is_empty() { body += 24.0 }
+        return std.num.clamp<f32>(SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H, 260.0, PANEL_HEIGHT)
+    }
     if state.picker.open {
         let rows = std.num.clamp<u64>(state.picker.matches.len(), 1u64, MODEL_ROWS)
         return SEARCH_H + EFFORT_H + LABEL_H + rows.to_f32() * ROW_H + LIST_PAD_BOTTOM + FOOTER_H
@@ -611,6 +944,20 @@ pub fn panel_height_for(state: PanelState) -> f32 {
         let body = LABEL_H + prompt_h + lines.len().to_f32() * AI_LINE_H + pulse_h + AI_ACTION_GAP + actions.len().to_f32() * ROW_H
         return SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H
     }
+    let has_detail = selected_detail(state).is_some()
+    if is_grid_results(state) {
+        let n = row_count(state)
+        let cols = grid_cols_for(if has_detail { SPLIT_LIST_W } else { ROW_W })
+        let rows = (n + cols - 1u64) / cols
+        let body = rows.to_f32() * GRID_CARD_H + (if rows > 1u64 { (rows - 1u64).to_f32() * GRID_GAP } else { 0.0 })
+        if has_detail {
+            body = std.num.max<f32>(body, SPLIT_MIN_BODY_H)
+        }
+        let total = SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H
+        if !state.menu_open { return total }
+        let menu = MENU_HEAD_H + menu_items(state).len().to_f32() * MENU_ROW_H + MENU_PAD * 2.0
+        return std.num.max<f32>(total, menu + MENU_BOTTOM + 10.0)
+    }
     let body: f32 = 0.0
     let n = row_count(state)
     for i in 0..n {
@@ -620,6 +967,9 @@ pub fn panel_height_for(state: PanelState) -> f32 {
         }
     }
     if n == 0 { body = ROW_H }
+    if has_detail {
+        body = std.num.max<f32>(body, SPLIT_MIN_BODY_H)
+    }
     let total = SEARCH_H + body + LIST_PAD_BOTTOM + FOOTER_H
     if !state.menu_open { return total }
     let menu = MENU_HEAD_H + menu_items(state).len().to_f32() * MENU_ROW_H + MENU_PAD * 2.0
@@ -630,14 +980,25 @@ pub fn query_field_id() -> ui.Id {
     ui.key("panel_root").child("panel").child("search_row").child("query_field")
 }
 
-priv fn bind_panel_keys(mut v: ui.View<PanelMsg>) {
+priv fn bind_panel_keys(state: PanelState, mut v: ui.View<PanelMsg>) {
     let plain = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
     v.key(.Up, plain, .MoveUp)
     v.key(.Down, plain, .MoveDown)
     v.key(.Enter, plain, .ActivateSelected)
-    v.key(.Tab, plain, .QuickAskAi)
     v.key(.Escape, plain, .Dismiss)
+    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, plain, .HotkeyPressed)
+    if state.form.active {
+        v.key(.Tab, plain, .FormNextField)
+        v.key(.Tab, ui.Mods { shift: true }, .FormPrevField)
+        v.key(.Enter, cmd, .FormSubmit)
+        if !form_focused_is_text(state.form) {
+            v.key(.Left, plain, .FormStepOption(false))
+            v.key(.Right, plain, .FormStepOption(true))
+        }
+        return
+    }
+    v.key(.Tab, plain, .QuickAskAi)
     v.key(.Char { ch: 'k' }, cmd, .ToggleMenu)
     v.key(.Char { ch: '.' }, cmd, .CancelAi)
     v.key(.Char { ch: ',' }, cmd, .OpenSettings)
@@ -647,45 +1008,50 @@ priv fn bind_panel_keys(mut v: ui.View<PanelMsg>) {
     for i in 0..MAX_ROWS {
         v.key(.Char { ch: '1' + i.to_u32() }, cmd, .ActivateIndex(i))
     }
-    v.key(.Hotkey { id: HOTKEY_TOGGLE_ID }, plain, .HotkeyPressed)
+    if is_grid_results(state) && !state.picker.open && !state.ai.active {
+        v.key(.Left, ui.Mods { opt: true }, .MoveLeft)
+        v.key(.Right, ui.Mods { opt: true }, .MoveRight)
+    }
 }
 
 priv fn search_ai_hint_label(query: str) -> str {
     match detect_ai_intent(query) {
         .Some(intent) => match intent.mode {
             .CreatePlugin => "create"
+            .EditPlugin => "edit"
             .Ask => "ask ai"
         }
         .None => "ask ai"
     }
 }
 
-priv fn word_stamp(mut v: ui.View<PanelMsg>, key: str, word: str, w: f32, art: ui.ImageId) {
+priv fn word_stamp(mut v: ui.View<PanelMsg>, key: str, word: str, w: f32, art: ui.ImageId, pal: ThemePalette) {
     v.stack(key, ui.Box.fixed(w, ASK_H)) { mut v =>
-        stamp(mut v, "stamp", w, ASK_H, art)
+        themed_stamp(mut v, "stamp", w, ASK_H, art, pal)
         v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.text("label", word, v.style(text_style(BLOOD_STAMP_INK_HEX, 17.0, FACE_HEAVY)))
+            v.text("label", word, v.style(text_style(pal.stamp_ink, 17.0, FACE_HEAVY)))
         }
     }
 }
 
 /// Stands in for the "ask ai" hint while a request runs or waits to be read. Tab or a click opens it.
 priv fn draw_background_ai(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let keys = v.style(text_style(BLOOD_MUTED_HEX, 13.0, ui.FACE_REGULAR))
+    let pal = state.palette
+    let keys = v.style(text_style(pal.muted, 13.0, ui.FACE_REGULAR))
     v.row("background_ai", ui.Box {
         w: .Hug
         h: .Fixed { pt: 36.0 }
         gap: 8.0
         align: .Center
         pad: ui.Insets.xy(8.0, 0.0)
-        style: v.style(ui.Style { radius: 4.0, hover_bg: ink(BLOOD_HOVER_HEX) })
+        style: v.style(ui.Style { radius: 4.0, hover_bg: ink(pal.hover) })
     }) { mut v =>
         if state.ai.status is .Running {
-            draw_heartbeat(mut v, 88.0, 32.0, 2.0)
+            draw_heartbeat(mut v, 88.0, 32.0, 2.0, pal.stamp, pal.bone, pal.track)
         } else if state.ai.status is .Error {
-            word_stamp(mut v, "failed", "FAILED", MODEL_STAMP_W + 8.0, state.art.tag)
+            word_stamp(mut v, "failed", "FAILED", MODEL_STAMP_W + 8.0, state.art.tag, pal)
         } else {
-            word_stamp(mut v, "done", "DONE", ASK_W + 8.0, state.art.tag)
+            word_stamp(mut v, "done", "DONE", ASK_W + 8.0, state.art.tag, pal)
         }
         v.text("key", "⇥", keys)
     }
@@ -694,15 +1060,16 @@ priv fn draw_background_ai(state: PanelState, mut v: ui.View<PanelMsg>) {
 
 /// The model and effort in use. Clicking it opens the picker.
 priv fn draw_model_button(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let words = v.style(ui.Style { hover_color: ink(BLOOD_BONE_HEX), ..text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY) })
-    let keys = v.style(text_style(BLOOD_MUTED_HEX, 13.0, ui.FACE_REGULAR))
+    let pal = state.palette
+    let words = v.style(ui.Style { hover_color: ink(pal.bone), ..text_style(pal.muted, 13.0, FACE_KINKY) })
+    let keys = v.style(text_style(pal.muted, 13.0, ui.FACE_REGULAR))
     v.row("model", ui.Box {
         w: .Hug
         h: .Fixed { pt: 28.0 }
         gap: 7.0
         align: .Center
         pad: ui.Insets.xy(8.0, 0.0)
-        style: v.style(ui.Style { radius: 4.0, hover_bg: ink(BLOOD_HOVER_HEX) })
+        style: v.style(ui.Style { radius: 4.0, hover_bg: ink(pal.hover) })
     }) { mut v =>
         // A long question gets the room instead.
         let name = if state.field.value.len() > 24u64 { "model" } else { model_label(state.catalog, state.agent_model) }
@@ -713,8 +1080,9 @@ priv fn draw_model_button(state: PanelState, mut v: ui.View<PanelMsg>) {
 }
 
 priv fn draw_picker(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
-    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 15.0, FACE_KINKY))
+    let pal = state.palette
+    let label = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
+    let quiet = v.style(text_style(pal.muted, 15.0, FACE_KINKY))
     let current = state.picker.matches.get_cloned(state.picker.selected)
     v.row("efforts", ui.Box { h: .Fixed { pt: EFFORT_H }, gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         v.text("label", "EFFORT", label)
@@ -723,7 +1091,7 @@ priv fn draw_picker(state: PanelState, mut v: ui.View<PanelMsg>) {
             let now = effort_for(model, state.picker.effort)
             if choices.is_empty() { v.text("fixed", "fixed for this model", quiet) }
             for effort in choices {
-                brush_tab(mut v, effort, effort == now, state.art.tab, .EffortPick(effort.clone()))
+                brush_tab(mut v, effort, effort == now, state.art.tab, .EffortPick(effort.clone()), pal)
             }
         }
     }
@@ -739,13 +1107,13 @@ priv fn draw_picker(state: PanelState, mut v: ui.View<PanelMsg>) {
     for i in 0u64..MODEL_ROWS {
         let .Some(model) = state.picker.matches.get_cloned(first + i) else { break }
         let on = first + i == state.picker.selected
-        let words = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }, 16.0, if on { FACE_HEAVY } else { FACE_KINKY }))
-        let tail = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }, 13.0, FACE_KINKY))
+        let words = v.style(text_style(if on { pal.stamp_ink } else { pal.bone }, 16.0, if on { FACE_HEAVY } else { FACE_KINKY }))
+        let tail = v.style(text_style(if on { pal.stamp_ink } else { pal.muted }, 13.0, FACE_KINKY))
         v.stack_ix(i, ui.Box {
             h: .Fixed { pt: ROW_H }
-            style: v.style(ui.Style { radius: 4.0, hover_bg: if on { .None } else { ink(BLOOD_HOVER_HEX) } })
+            style: v.style(ui.Style { radius: 4.0, hover_bg: if on { .None } else { ink(pal.hover) } })
         }) { mut v =>
-            if on { stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row) }
+            if on { themed_stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row, pal) }
             v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.text("name", fit_text(model.name, 44), words)
                 v.text("provider", model.provider, tail)
@@ -756,6 +1124,31 @@ priv fn draw_picker(state: PanelState, mut v: ui.View<PanelMsg>) {
 }
 
 priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
+    if state.form.active {
+        let title_style = v.style(text_style(pal.bone, 17.0, FACE_HEAVY))
+        let cancel_style = v.style(ui.Style { hover_color: ink(pal.bone), ..text_style(pal.muted, 13.0, FACE_KINKY) })
+        v.row("search_row", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: SEARCH_H }
+            gap: 10.0
+            align: .Center
+            pad: ui.Insets.xy(22.0, 0.0)
+        }) { mut v =>
+            if state.art.logo.is_none() {
+                v.spacer("logo", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 })
+            } else {
+                v.image("logo", ui.Size { w: 30.0, h: 30.0 }, state.art.logo)
+                v.decorative()
+            }
+            word_stamp(mut v, "form_stamp", "FORM", FORM_STAMP_W, state.art.tag, pal)
+            v.text("form_title", fit_text(state.form.spec.title, 34), title_style)
+            v.spacer("form_gap", .Fill, .Fixed { pt: 1.0 })
+            v.text("form_cancel", "esc to cancel", cancel_style)
+            v.on_click(.Dismiss)
+        }
+        return
+    }
     let clear: Option<ui.Color> = .Some(ui.Color.clear())
     let field_style = v.style(ui.Style {
         bg: clear
@@ -763,10 +1156,19 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
         pressed_bg: clear
         border: clear
         // The placeholder is drawn in the text color, so mute it until something is typed.
-        color: ink(if state.field.value.is_empty() { BLOOD_MUTED_HEX } else { 0xFFFFFFu32 })
-        caret_ink: ink(BLOOD_CRIMSON_HEX)
+        color: ink(if state.field.value.is_empty() { pal.muted } else { pal.active_text })
+        caret_ink: ink(pal.crimson)
         font: ui.Font.sized(21.0, FACE_KINKY)
     })
+    let placeholder = if state.picker.open {
+        "type to filter"
+    } else if is_asking(state) {
+        "anything"
+    } else if state.scope is .Some(sc) {
+        if sc.placeholder.is_empty() { "search plugin..." } else { sc.placeholder.clone() }
+    } else {
+        "search apps and commands"
+    }
     v.row("search_row", ui.Box {
         w: .Fill
         h: .Fixed { pt: SEARCH_H }
@@ -782,9 +1184,14 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
         }
         if is_asking(state) {
             let stamp_w = if state.picker.open { MODEL_STAMP_W } else { ASK_W }
-            word_stamp(mut v, "ask_stamp", if state.picker.open { "MODEL" } else { "ASK" }, stamp_w, state.art.tag)
+            word_stamp(mut v, "ask_stamp", if state.picker.open { "MODEL" } else { "ASK" }, stamp_w, state.art.tag, pal)
+        } else if state.scope is .Some(sc) {
+            let scope_label = fit_text(sc.label, 14)
+            let stamp_w = std.num.max<f32>(ASK_W, fit_width(scope_label, 17.0) + 20.0)
+            word_stamp(mut v, "scope_stamp", scope_label, stamp_w, state.art.tag, pal)
+            v.on_click(.LeavePluginScope)
         }
-        v.text_field("query_field", if state.picker.open { "type to filter" } else if is_asking(state) { "anything" } else { "search apps and commands" }, state.field, ui.FieldSpec {
+        v.text_field("query_field", placeholder, state.field, ui.FieldSpec {
             h: .Fixed { pt: 44.0 }
             font: .Some(ui.Font.sized(21.0, FACE_KINKY))
             style: field_style
@@ -793,7 +1200,7 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
         if ai_in_background(state) && !state.picker.open {
             draw_background_ai(state, mut v)
         } else if !state.ai.active && !is_asking(state) {
-            let ghost_ink: Option<ui.Color> = .Some(ui.Color.from_rgb(BLOOD_MUTED_HEX, 0.72))
+            let ghost_ink: Option<ui.Color> = .Some(ui.Color.from_rgb(pal.muted, 0.72))
             let ghost_words = v.style(ui.Style { color: ghost_ink, font: ui.Font.sized(13.0, FACE_KINKY) })
             let ghost_key = v.style(ui.Style { color: ghost_ink, font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
             v.row("ai_hint", ui.Box {
@@ -802,7 +1209,7 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
                 gap: 7.0
                 align: .Center
                 pad: ui.Insets.xy(8.0, 0.0)
-                style: v.style(ui.Style { radius: 4.0, hover_bg: ink(BLOOD_HOVER_HEX) })
+                style: v.style(ui.Style { radius: 4.0, hover_bg: ink(pal.hover) })
             }) { mut v =>
                 v.text("label", search_ai_hint_label(state.query), ghost_words)
                 v.row("keycap", ui.Box {
@@ -813,9 +1220,9 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
                     pad: ui.Insets.xy(6.0, 0.0)
                     style: v.style(ui.Style {
                         radius: 4.0
-                        bg: .Some(ui.Color.from_rgb(BLOOD_HOVER_HEX, 0.45))
+                        bg: .Some(ui.Color.from_rgb(pal.hover, 0.45))
                         border_w: 1.0
-                        border: .Some(ui.Color.from_rgb(BLOOD_BORDER_HEX, 0.9))
+                        border: .Some(ui.Color.from_rgb(pal.border, 0.9))
                     })
                 }) { mut v =>
                     v.text("key", "⇥", ghost_key)
@@ -826,11 +1233,11 @@ priv fn draw_search_row(state: PanelState, mut v: ui.View<PanelMsg>) {
     }
 }
 
-priv fn draw_calc(ranked: RankedItem, art: BrandArt, i: u64, mut v: ui.View<PanelMsg>) {
-    let title = v.style(text_style(BLOOD_STAMP_INK_HEX, if ranked.item.title.len() > 18 { 30.0 } else { 52.0 }, FACE_HEAVY))
-    let expr = v.style(text_style(BLOOD_STAMP_INK_HEX, 15.0, FACE_KINKY))
+priv fn draw_calc(ranked: RankedItem, art: BrandArt, row_w: f32, pal: ThemePalette, i: u64, mut v: ui.View<PanelMsg>) {
+    let title = v.style(text_style(pal.stamp_ink, if ranked.item.title.len() > 18 { 30.0 } else { 52.0 }, FACE_HEAVY))
+    let expr = v.style(text_style(pal.stamp_ink, 15.0, FACE_KINKY))
     v.stack_ix(i, ui.Box { h: .Fixed { pt: CALC_H } }) { mut v =>
-        stamp(mut v, "stamp", ROW_W, CALC_H, art.calc)
+        themed_stamp(mut v, "stamp", row_w, CALC_H, art.calc, pal)
         v.col("calc", ui.Box { w: .Fill, h: .Fill, gap: 4.0, justify: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
             v.text("expr", fit_text("${calc_expression(ranked.item)} =", 60), expr)
             v.text("value", ranked.item.title, title)
@@ -878,32 +1285,34 @@ priv fn row_symbol(item: CommandItem) -> str {
     }
 }
 
-priv fn draw_row(state: PanelState, ranked: RankedItem, i: u64, mut v: ui.View<PanelMsg>) {
+priv fn draw_row(state: PanelState, ranked: RankedItem, row_w: f32, i: u64, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
     let current = i == state.selected
     let stamped = current && !state.menu_open
     let face = if stamped { FACE_HEAVY } else { FACE_KINKY }
-    let base = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
-    let quiet = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }
+    let base = if stamped { pal.stamp_ink } else { pal.bone }
+    let quiet = if stamped { pal.stamp_ink } else { pal.muted }
     let plain_ink = v.style(text_style(base, 16.0, face))
-    let match_ink = v.style(text_style(if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MATCH_HEX }, 16.0, face))
+    let match_ink = v.style(text_style(if stamped { pal.stamp_ink } else { pal.match_hl }, 16.0, face))
     let tail_ink = v.style(text_style(quiet, 13.0, if state.cmd_held { ui.FACE_REGULAR } else { FACE_KINKY }))
-    let underline = v.style(ui.Style { bg: ink(BLOOD_STAMP_INK_HEX) })
+    let underline = v.style(ui.Style { bg: ink(pal.stamp_ink) })
     let mark = v.style(ui.Style { bg: ink(quiet), radius: 1.0 })
     let clip = v.style(ui.Style { clip_children: true })
     let shell = v.style(ui.Style {
         radius: 4.0
-        bg: if current && state.menu_open { ink(BLOOD_HOVER_HEX) } else { .None }
-        hover_bg: if stamped { .None } else { ink(BLOOD_HOVER_HEX) }
+        bg: if current && state.menu_open { ink(pal.hover) } else { .None }
+        hover_bg: if stamped { .None } else { ink(pal.hover) }
     })
     let item = ranked.item
     let icon = row_symbol(item)
     let from_file = icon.contains("/")
-    let tail = row_tail(ranked, i, state.cmd_held)
+    let raw_tail = row_tail(ranked, i, state.cmd_held)
+    let tail = if row_w < 500.0 && !state.cmd_held { fit_text(raw_tail, 12) } else { raw_tail }
     let tail_w = tail.len().to_f32() * 13.0 * MONO_ADVANCE
-    let room = ROW_W - 68.0 - 14.0 - 12.0 - tail_w
-    let title = fit_text(item.title, (room / (16.0 * MONO_ADVANCE)).to_u64())
+    let room = std.num.max<f32>(row_w - 68.0 - 14.0 - 12.0 - tail_w, 40.0)
+    let title = fit_text(item.title, std.num.max<u64>((room / (16.0 * MONO_ADVANCE)).to_u64(), 4u64))
     v.stack_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, style: shell }) { mut v =>
-        if stamped { stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row) }
+        if stamped { themed_stamp(mut v, "stamp", row_w, ROW_H, state.art.row, pal) }
         if ranked.is_running {
             v.col("running", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 20.0, top: 36.0 } }) { mut v =>
                 v.rect("mark", ui.Box.fixed(12.0, 2.0).with_style(mark))
@@ -918,11 +1327,21 @@ priv fn draw_row(state: PanelState, ranked: RankedItem, i: u64, mut v: ui.View<P
         }) { mut v =>
             v.stack("icon", ui.Box.fixed(28.0, ROW_H)) { mut v =>
                 v.col("art", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    v.icon("row_icon", icon, if from_file { ui.Size { w: 28.0, h: 28.0 } } else { ui.Size { w: 22.0, h: 22.0 } }, ui.IconSpec {
-                        kind: if from_file { .File } else { .Symbol }
-                        pt_size: if from_file { 0.0 } else { 16.0 }
-                        tint: if from_file { .Native { alpha: 1.0 } } else { .Color { color: ui.Color.from_rgb(base, 1.0) } }
-                    })
+                    if item.swatch_rgb is .Some(rgb) && item.icon_path.is_empty() {
+                        let swatch_style = v.style(ui.Style {
+                            bg: .Some(ui.Color.from_rgb(rgb, 1.0))
+                            radius: 4.0
+                            border_w: 1.0
+                            border: ink(if stamped { pal.stamp_ink } else { pal.border })
+                        })
+                        v.rect("row_swatch", ui.Box.fixed(22.0, 22.0).with_style(swatch_style))
+                    } else {
+                        v.icon("row_icon", icon, if from_file { ui.Size { w: 28.0, h: 28.0 } } else { ui.Size { w: 22.0, h: 22.0 } }, ui.IconSpec {
+                            kind: if from_file { .File } else { .Symbol }
+                            pt_size: if from_file { 0.0 } else { 16.0 }
+                            tint: if from_file { .Native { alpha: 1.0 } } else { .Color { color: ui.Color.from_rgb(base, 1.0) } }
+                        })
+                    }
                 }
             }
             v.row("title_runs", ui.Box { w: .Fill, align: .Center, style: clip }) { mut v =>
@@ -957,6 +1376,7 @@ priv fn ai_section_label(ai: AiState) -> str {
         .Error => "OPENCODE · ERROR"
         .Done => match ai.mode {
             .CreatePlugin => "OPENCODE · PLUGIN READY"
+            .EditPlugin => "OPENCODE · PLUGIN UPDATED"
             .Ask => "OPENCODE"
         }
         .Idle => "OPENCODE"
@@ -964,9 +1384,10 @@ priv fn ai_section_label(ai: AiState) -> str {
 }
 
 priv fn draw_ai_view(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
-    let prompt_style = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_KINKY))
-    let body_hex = if state.ai.status is .Error { BLOOD_MATCH_HEX } else { BLOOD_BONE_HEX }
+    let pal = state.palette
+    let label = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
+    let prompt_style = v.style(text_style(pal.muted, 13.0, FACE_KINKY))
+    let body_hex = if state.ai.status is .Error { pal.match_hl } else { pal.bone }
     let body_style = v.style(text_style(body_hex, 15.0, FACE_KINKY))
     v.row("ai_section", ui.Box { h: .Fixed { pt: LABEL_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 4.0 } }) { mut v =>
         v.text("label", ai_section_label(state.ai), label)
@@ -979,7 +1400,7 @@ priv fn draw_ai_view(state: PanelState, mut v: ui.View<PanelMsg>) {
     }
     if state.ai.status is .Running {
         v.row("pulse", ui.Box { h: .Fixed { pt: PULSE_H }, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            draw_heartbeat(mut v, ROW_W - 24.0, PULSE_H, 4.0)
+            draw_heartbeat(mut v, ROW_W - 24.0, PULSE_H, 4.0, pal.stamp, pal.bone, pal.track)
         }
     }
     let lines = ai_body_lines(state.ai)
@@ -995,15 +1416,15 @@ priv fn draw_ai_view(state: PanelState, mut v: ui.View<PanelMsg>) {
     for i in 0..actions.len() {
         let .Some(entry) = actions.get_cloned(i) else { continue }
         let stamped = i == state.ai.selected_action
-        let base = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
-        let quiet = if stamped { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }
+        let base = if stamped { pal.stamp_ink } else { pal.bone }
+        let quiet = if stamped { pal.stamp_ink } else { pal.muted }
         let words = v.style(text_style(base, 16.0, if stamped { FACE_HEAVY } else { FACE_KINKY }))
         let hint_style = v.style(text_style(quiet, 13.0, ui.FACE_REGULAR))
         v.stack_ix(i, ui.Box {
             h: .Fixed { pt: ROW_H }
-            style: v.style(ui.Style { radius: 4.0, hover_bg: if stamped { .None } else { ink(BLOOD_HOVER_HEX) } })
+            style: v.style(ui.Style { radius: 4.0, hover_bg: if stamped { .None } else { ink(pal.hover) } })
         }) { mut v =>
-            if stamped { stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row) }
+            if stamped { themed_stamp(mut v, "stamp", ROW_W, ROW_H, state.art.row, pal) }
             v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
                 v.text("label", entry.label, words)
                 v.text("hint", entry.hint, hint_style)
@@ -1013,14 +1434,375 @@ priv fn draw_ai_view(state: PanelState, mut v: ui.View<PanelMsg>) {
     }
 }
 
+priv fn upper_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn draw_form_toggle(on: bool, focused: bool, pal: ThemePalette, ix: u64, mut v: ui.View<PanelMsg>) {
+    let track = v.style(ui.Style {
+        bg: ink(if on { pal.crimson } else { pal.track })
+        radius: 11.0
+        border_w: if focused { 1.0 } else { 0.0 }
+        border: if focused { ink(pal.bone) } else { .None }
+    })
+    let thumb = v.style(ui.Style { bg: ink(pal.bone), radius: 9.0 })
+    let state_text = v.style(text_style(if on { pal.bone } else { pal.muted }, 13.0, FACE_KINKY))
+    v.row("toggle_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
+        v.col("switch", ui.Box {
+            w: .Fixed { pt: 38.0 }
+            h: .Fixed { pt: 22.0 }
+            pad: ui.Insets { left: if on { 18.0 } else { 2.0 }, top: 2.0 }
+            style: track
+        }) { mut v =>
+            v.rect("thumb", ui.Box.fixed(18.0, 18.0).with_style(thumb))
+        }
+        v.describe_switch(on)
+        v.text("state", if on { "enabled" } else { "disabled" }, state_text)
+    }
+    v.on_click(.FormToggle(ix))
+}
+
+priv fn draw_form_view(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
+    let label_style = v.style(text_style(pal.muted, 12.0, FACE_NARROW))
+    let req_style = v.style(text_style(pal.crimson, 12.0, FACE_NARROW))
+    let err_style = v.style(text_style(pal.match_hl, 13.0, FACE_KINKY))
+    let n = state.form.spec.fields.len()
+    v.scroll("form_scroll", ui.Box.fill()) { mut v =>
+        v.col("form_fields", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+            for i in 0u64..n {
+                let .Some(f) = state.form.spec.fields.get_cloned(i) else { continue }
+                let focused = state.form.focused == i
+                let val = state.form.values.get_cloned(i) ?? ""
+                v.col("form_row_$i", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.row("label_row", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                        v.text("label", upper_ascii(fit_text(f.label, 48)), label_style)
+                        if f.required {
+                            v.text("req", " *", req_style)
+                        }
+                    }
+                    v.on_click(.FormFocus(i))
+                    if f.kind == "select" {
+                        let opt_n = f.options.len()
+                        let per_row: u64 = 5u64
+                        let row_n = if opt_n == 0u64 { 0u64 } else { (opt_n + per_row - 1u64) / per_row }
+                        v.col("select_opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            for r in 0u64..row_n {
+                                v.row("opt_row_$r", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                    let start = r * per_row
+                                    let end = std.num.min<u64>(start + per_row, opt_n)
+                                    for k in start..end {
+                                        let opt = f.options[k].clone()
+                                        let chosen = val == opt
+                                        let chip_style = v.style(ui.Style {
+                                            radius: 4.0
+                                            bg: ink(pal.control)
+                                            hover_bg: ink(pal.hover)
+                                            border_w: if chosen && focused { 1.5 } else { 1.0 }
+                                            border: ink(if chosen { pal.crimson } else { pal.border })
+                                        })
+                                        let chip_text = v.style(text_style(if chosen { pal.bone } else { pal.dim }, 13.0, FACE_KINKY))
+                                        v.row("opt_$k", ui.Box {
+                                            w: .Hug
+                                            h: .Fixed { pt: 30.0 }
+                                            align: .Center
+                                            pad: ui.Insets.xy(12.0, 0.0)
+                                            style: chip_style
+                                        }) { mut v =>
+                                            v.text("label", fit_text(opt, 24), chip_text)
+                                        }
+                                        v.on_click(.FormSelectOption(i, opt))
+                                    }
+                                }
+                            }
+                        }
+                    } else if f.kind == "toggle" {
+                        draw_form_toggle(val == "true", focused, pal, i, mut v)
+                    } else {
+                        let tf = state.form.text_fields.get_cloned(i) ?? ui.TextField {}
+                        let input_style = v.style(ui.Style {
+                            bg: ink(pal.menu)
+                            hover_bg: ink(pal.hover)
+                            pressed_bg: ink(pal.menu)
+                            border: ink(if focused { pal.crimson } else { pal.border })
+                            border_w: 1.0
+                            radius: 6.0
+                            color: ink(if tf.value.is_empty() { pal.muted } else { pal.bone })
+                            caret_ink: ink(pal.crimson)
+                            font: ui.Font.sized(14.0, FACE_KINKY)
+                        })
+                        v.text_field(
+                            form_field_id(i),
+                            f.placeholder,
+                            tf,
+                            ui.FieldSpec {
+                                h: .Fixed { pt: 36.0 }
+                                font: .Some(ui.Font.sized(14.0, FACE_KINKY))
+                                style: input_style
+                            },
+                        ) { move ch => .FormFieldChanged(i, move ch) }
+                    }
+                }
+            }
+            if !state.form.error.is_empty() {
+                v.text("form_error", fit_text(state.form.error, 72), err_style)
+            }
+            let submit_focused = state.form.focused >= n
+            let submit_label = if state.form.spec.submit_label.trim().is_empty() {
+                "submit"
+            } else {
+                state.form.spec.submit_label.clone()
+            }
+            if submit_focused {
+                let cta_text = v.style(text_style(pal.stamp_ink, 15.0, FACE_HEAVY))
+                let cta_clip = v.style(ui.Style { radius: 6.0, clip_children: true })
+                v.stack("form_submit", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: cta_clip }) { mut v =>
+                    themed_stamp(mut v, "stamp", ROW_W - 24.0, 40.0, state.art.row, pal)
+                    v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("label", submit_label, cta_text)
+                    }
+                }
+            } else {
+                let cta_text = v.style(text_style(pal.bone, 15.0, FACE_HEAVY))
+                let cta_shell = v.style(ui.Style {
+                    bg: ink(pal.control)
+                    hover_bg: ink(pal.hover)
+                    border: ink(pal.crimson)
+                    border_w: 1.0
+                    radius: 6.0
+                })
+                v.row("form_submit", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: cta_shell }) { mut v =>
+                    v.text("label", submit_label, cta_text)
+                }
+            }
+            v.on_click(.FormSubmit)
+        }
+    }
+}
+
+priv fn draw_grid_results(state: PanelState, avail_w: f32, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
+    let cols = grid_cols_for(avail_w)
+    let n = row_count(state)
+    let card_w = (avail_w - (cols - 1u64).to_f32() * GRID_GAP) / cols.to_f32()
+    let rows = (n + cols - 1u64) / cols
+    let title_chars = std.num.max<u64>(((card_w - 20.0) / (13.0 * MONO_ADVANCE)).to_u64(), 6u64)
+    let sub_chars = std.num.max<u64>(((card_w - 20.0) / (11.0 * 0.525)).to_u64(), 8u64)
+    let badge_text_style = v.style(text_style(pal.gold, 16.0, FACE_HEAVY))
+    let swatch_badge_style = v.style(text_style(pal.bone, 11.0, FACE_NARROW))
+    let swatch_pill_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface, 0.78))
+        radius: 3.0
+    })
+    let sub_style = v.style(text_style(pal.muted, 11.0, FACE_NARROW))
+    v.col("grid_rows", ui.Box { w: .Fill, gap: GRID_GAP }) { mut v =>
+        for r in 0u64..rows {
+            v.row("grid_row_$r", ui.Box { w: .Fill, h: .Fixed { pt: GRID_CARD_H }, gap: GRID_GAP }) { mut v =>
+                for c in 0u64..cols {
+                    let idx = r * cols + c
+                    if idx >= n {
+                        v.spacer("grid_pad_$c", .Fixed { pt: card_w }, .Fixed { pt: GRID_CARD_H })
+                        continue
+                    }
+                    let .Some(ranked) = state.results.get_cloned(idx) else { continue }
+                    let item = ranked.item
+                    let selected = idx == state.selected
+                    let card_style = v.style(ui.Style {
+                        bg: ink(if selected { pal.hover } else { pal.menu })
+                        hover_bg: ink(pal.hover)
+                        border_w: if selected { 2.0 } else { 1.0 }
+                        border: ink(if selected { pal.crimson } else { pal.border })
+                        radius: 6.0
+                        corners: .Squircle
+                        clip_children: true
+                    })
+                    let title_style = v.style(text_style(if selected { pal.match_hl } else { pal.bone }, 13.0, FACE_HEAVY))
+                    v.col("grid_card_$idx", ui.Box {
+                        w: .Fixed { pt: card_w }
+                        h: .Fixed { pt: GRID_CARD_H }
+                        gap: 6.0
+                        pad: ui.Insets.all(10.0)
+                        style: card_style
+                    }) { mut v =>
+                        if item.swatch_rgb is .Some(rgb) {
+                            let sw_style = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(rgb, 1.0))
+                                radius: 4.0
+                                border_w: 1.0
+                                border: ink(pal.border)
+                            })
+                            v.row("thumb", ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: 48.0 }
+                                align: .End
+                                justify: .End
+                                pad: ui.Insets.all(4.0)
+                                style: sw_style
+                            }) { mut v =>
+                                if !item.badge.is_empty() {
+                                    v.row("badge_pill", ui.Box {
+                                        w: .Hug
+                                        h: .Fixed { pt: 18.0 }
+                                        align: .Center
+                                        pad: ui.Insets.xy(5.0, 0.0)
+                                        style: swatch_pill_style
+                                    }) { mut v =>
+                                        v.text("badge", fit_text(item.badge, 10), swatch_badge_style)
+                                    }
+                                }
+                            }
+                        } else {
+                            let thumb_style = v.style(ui.Style {
+                                bg: ink(pal.control)
+                                radius: 4.0
+                                border_w: 1.0
+                                border: ink(pal.border)
+                            })
+                            let glyph = if !item.badge.is_empty() { fit_text(item.badge, 8) } else { fit_text(item.title, 4) }
+                            v.row("thumb", ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: 48.0 }
+                                align: .Center
+                                justify: .Center
+                                style: thumb_style
+                            }) { mut v =>
+                                v.text("glyph", glyph, badge_text_style)
+                            }
+                        }
+                        v.text("title", fit_text(item.title, title_chars), title_style)
+                        if !item.subtitle.is_empty() {
+                            v.text("subtitle", fit_text(item.subtitle, sub_chars), sub_style)
+                        }
+                    }
+                    v.on_click(.ActivateIndex(idx))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_result_list(state: PanelState, row_w: f32, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
+    let label = v.style(text_style(pal.muted, 13.0, FACE_NARROW))
+    let quiet = v.style(text_style(pal.muted, 16.0, FACE_KINKY))
+    let n = row_count(state)
+    if n == 0 {
+        v.row("empty", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("empty_text", if is_asking(state) { "press ↵ to send it to opencode" } else if state.query.trim().is_empty() { "nothing here yet" } else { "nothing found" }, quiet)
+        }
+    }
+    for i in 0..n {
+        let .Some(ranked) = state.results.get_cloned(i) else { continue }
+        if starts_group(state, i) {
+            v.row("section_$i", ui.Box { h: .Fixed { pt: LABEL_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 4.0 } }) { mut v =>
+                v.text("label", group_label(ranked.group), label)
+            }
+        }
+        if is_calc(ranked) {
+            draw_calc(ranked, state.art, row_w, pal, i, mut v)
+            v.spacer("calc_gap", .Fill, .Fixed { pt: CALC_GAP })
+        } else {
+            draw_row(state, ranked, row_w, i, mut v)
+        }
+    }
+}
+
+priv fn draw_detail_pane(detail: PluginDetail, pal: ThemePalette, mut v: ui.View<PanelMsg>) {
+    let card = v.style(ui.Style {
+        bg: ink(pal.menu)
+        radius: 6.0
+        border_w: 1.0
+        border: ink(pal.border)
+        clip_children: true
+    })
+    let hero_style = v.style(text_style(pal.bone, 22.0, FACE_HEAVY))
+    let heading_style = v.style(text_style(pal.bone, 16.0, FACE_HEAVY))
+    let field_label = v.style(text_style(pal.muted, 12.0, FACE_NARROW))
+    let field_val = v.style(text_style(pal.gold, 13.0, FACE_KINKY))
+    let body_style = v.style(text_style(pal.dim, 13.0, FACE_KINKY))
+    let sw_label_style = v.style(text_style(pal.muted, 10.0, FACE_NARROW))
+    v.col("detail_card", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: card }) { mut v =>
+        if detail.swatch_rgb is .Some(rgb) {
+            let preview_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(rgb, 1.0))
+                radius: 6.0
+                border_w: 1.0
+                border: ink(pal.border)
+            })
+            v.rect("detail_swatch", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, style: preview_style })
+        }
+        if !detail.hero.is_empty() {
+            v.text("hero", fit_text(detail.hero, 22), hero_style)
+        }
+        if !detail.heading.is_empty() {
+            v.text("heading", fit_text(detail.heading, 34), heading_style)
+        }
+        if !detail.swatches.is_empty() {
+            let cap = std.num.min<u64>(detail.swatches.len(), 6u64)
+            v.row("swatch_strip", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0u64..cap {
+                    if detail.swatches.get_view(i) is .Some(sw) {
+                        let chip_style = v.style(ui.Style {
+                            bg: .Some(ui.Color.from_rgb(sw.rgb, 1.0))
+                            radius: 4.0
+                            border_w: 1.0
+                            border: ink(pal.border)
+                        })
+                        let caption = if !sw.label.is_empty() { fit_text(sw.label, 7) } else { fit_text(sw.hex, 7) }
+                        v.col("sw_$i", ui.Box { w: .Fixed { pt: 46.0 }, gap: 3.0, align: .Center }) { mut v =>
+                            v.rect("chip", ui.Box.fixed(28.0, 20.0).with_style(chip_style))
+                            v.text("label", caption, sw_label_style)
+                        }
+                    }
+                }
+            }
+        }
+        if !detail.fields.is_empty() {
+            v.col("fields", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                let cap = std.num.min<u64>(detail.fields.len(), 6u64)
+                for i in 0u64..cap {
+                    if detail.fields.get_view(i) is .Some(f) {
+                        v.row("field_$i", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("label", fit_text(f.label, 18), field_label)
+                            v.text("value", fit_text(f.value, 24), field_val)
+                        }
+                    }
+                }
+            }
+        }
+        if !detail.body.is_empty() {
+            let lines = wrap_ai_lines(detail.body, 36u64, 10u64)
+            v.col("body", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                for i in 0u64..lines.len() {
+                    if lines.get_view(i) is .Some(line) {
+                        v.text("line_$i", line, body_style)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_results(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let label = v.style(text_style(BLOOD_MUTED_HEX, 13.0, FACE_NARROW))
-    let quiet = v.style(text_style(BLOOD_MUTED_HEX, 16.0, FACE_KINKY))
+    let pal = state.palette
     v.col("results", ui.Box {
         w: .Fill
         h: .Fill
         pad: ui.Insets { left: LIST_PAD_X, right: LIST_PAD_X, bottom: LIST_PAD_BOTTOM }
     }) { mut v =>
+        if state.form.active {
+            draw_form_view(state, mut v)
+            return
+        }
         if state.picker.open {
             draw_picker(state, mut v)
             return
@@ -1029,37 +1811,39 @@ priv fn draw_results(state: PanelState, mut v: ui.View<PanelMsg>) {
             draw_ai_view(state, mut v)
             return
         }
-        let n = row_count(state)
-        if n == 0 {
-            v.row("empty", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                v.text("empty_text", if is_asking(state) { "press ↵ to send it to opencode" } else if state.query.trim().is_empty() { "nothing here yet" } else { "nothing found" }, quiet)
-            }
-        }
-        for i in 0..n {
-            let .Some(ranked) = state.results.get_cloned(i) else { continue }
-            if starts_group(state, i) {
-                v.row("section_$i", ui.Box { h: .Fixed { pt: LABEL_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 4.0 } }) { mut v =>
-                    v.text("label", group_label(ranked.group), label)
+        let grid = is_grid_results(state)
+        if selected_detail(state) is .Some(detail) {
+            let divider_style = v.style(ui.Style { bg: ink(pal.border) })
+            v.row("split_view", ui.Box { w: .Fill, h: .Fill, gap: SPLIT_GAP }) { mut v =>
+                v.col("split_list", ui.Box { w: .Fixed { pt: SPLIT_LIST_W }, h: .Fill }) { mut v =>
+                    if grid {
+                        draw_grid_results(state, SPLIT_LIST_W, mut v)
+                    } else {
+                        draw_result_list(state, SPLIT_LIST_W, mut v)
+                    }
                 }
+                v.rect("split_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: divider_style })
+                v.decorative()
+                draw_detail_pane(detail, pal, mut v)
             }
-            if is_calc(ranked) {
-                draw_calc(ranked, state.art, i, mut v)
-                v.spacer("calc_gap", .Fill, .Fixed { pt: CALC_GAP })
-            } else {
-                draw_row(state, ranked, i, mut v)
-            }
+            return
         }
+        if grid {
+            draw_grid_results(state, ROW_W, mut v)
+            return
+        }
+        draw_result_list(state, ROW_W, mut v)
     }
 }
 
-priv fn footer_button(mut v: ui.View<PanelMsg>, key: str, label: str, hint: str, lit: bool, move msg: PanelMsg) {
+priv fn footer_button(mut v: ui.View<PanelMsg>, key: str, label: str, hint: str, lit: bool, pal: ThemePalette, move msg: PanelMsg) {
     let shell = v.style(ui.Style {
         radius: 4.0
-        bg: if lit { ink(BLOOD_CONTROL_HEX) } else { .None }
-        hover_bg: ink(BLOOD_CONTROL_HEX)
+        bg: if lit { ink(pal.control) } else { .None }
+        hover_bg: ink(pal.control)
     })
-    let words = v.style(text_style(BLOOD_BONE_HEX, 13.0, FACE_KINKY))
-    let keys = v.style(text_style(BLOOD_MUTED_HEX, 13.0, ui.FACE_REGULAR))
+    let words = v.style(text_style(pal.bone, 13.0, FACE_KINKY))
+    let keys = v.style(text_style(pal.muted, 13.0, ui.FACE_REGULAR))
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: shell }) { mut v =>
         v.text("label", label, words)
         v.text("hint", hint, keys)
@@ -1068,8 +1852,9 @@ priv fn footer_button(mut v: ui.View<PanelMsg>, key: str, label: str, hint: str,
 }
 
 priv fn draw_footer(state: PanelState, mut v: ui.View<PanelMsg>) {
+    let pal = state.palette
     let bar = v.style(ui.Style {
-        bg: .Some(if state.liquid_glass { ui.Color.from_rgb(0x0A0908u32, 0.35) } else { ui.Color.from_rgb(BLOOD_FOOTER_HEX, 1.0) })
+        bg: .Some(if state.liquid_glass { ui.Color.from_rgb(pal.glass_footer, 0.35) } else { ui.Color.from_rgb(pal.footer, 1.0) })
     })
     v.row("footer_bar", ui.Box {
         w: .Fill
@@ -1079,19 +1864,46 @@ priv fn draw_footer(state: PanelState, mut v: ui.View<PanelMsg>) {
         pad: ui.Insets.xy(12.0, 0.0)
         style: bar
     }) { mut v =>
-        footer_button(mut v, "settings", "settings", "⌘ ,", false, .OpenSettings)
+        if state.form.active {
+            footer_button(mut v, "form_back", "esc", "back", false, pal, .Dismiss)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            footer_button(mut v, "form_submit_btn", "submit", "⌘↵", false, pal, .FormSubmit)
+            return
+        }
+        footer_button(mut v, "settings", "settings", "⌘ ,", false, pal, .OpenSettings)
+        if state.toast is .Some(t) {
+            if !t.text.is_empty() {
+                let pill = v.style(ui.Style {
+                    radius: 4.0
+                    bg: ink(pal.control)
+                    border_w: 1.0
+                    border: ink(pal.crimson)
+                })
+                let toast_text = v.style(text_style(pal.bone, 12.0, FACE_KINKY))
+                v.row("toast_pill", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: 24.0 }
+                    align: .Center
+                    pad: ui.Insets.xy(10.0, 0.0)
+                    style: pill
+                }) { mut v =>
+                    v.text("text", fit_text(t.text, 38), toast_text)
+                }
+                v.on_click(.ClearToast)
+            }
+        }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if state.picker.open {
-            footer_button(mut v, "effort", "effort", "← →", false, .EffortStep(true))
-            footer_button(mut v, "use", "use model", "↵", false, .ActivateSelected)
+            footer_button(mut v, "effort", "effort", "← →", false, pal, .EffortStep(true))
+            footer_button(mut v, "use", "use model", "↵", false, pal, .ActivateSelected)
         } else if state.ai.active {
             let actions = ai_action_items(state.ai)
             if actions.get_cloned(state.ai.selected_action) is .Some(entry) {
-                footer_button(mut v, "ai_run", entry.label, if entry.hint.is_empty() { "↵" } else { entry.hint }, false, .AiActionPick(state.ai.selected_action))
+                footer_button(mut v, "ai_run", entry.label, if entry.hint.is_empty() { "↵" } else { entry.hint }, false, pal, .AiActionPick(state.ai.selected_action))
             }
         } else if state.results.get_view(state.selected) is .Some(ranked) {
-            footer_button(mut v, "run", action_verb(ranked.item), "↵", false, .ActivateIndex(state.selected))
-            footer_button(mut v, "actions", "actions", "⌘K", state.menu_open, .ToggleMenu)
+            footer_button(mut v, "run", action_verb(ranked.item), "↵", false, pal, .ActivateIndex(state.selected))
+            footer_button(mut v, "actions", "actions", "⌘K", state.menu_open, pal, .ToggleMenu)
         }
     }
 }
@@ -1106,19 +1918,20 @@ priv fn menu_detail(item: CommandItem) -> str {
 
 priv fn draw_menu(state: PanelState, mut v: ui.View<PanelMsg>) {
     let .Some(ranked) = state.results.get_cloned(state.selected) else { return }
+    let pal = state.palette
     let box_style = v.style(ui.Style {
         overlay: true
         blocks_input: false
-        bg: ink(BLOOD_MENU_HEX)
+        bg: ink(pal.menu)
         radius: 8.0
         border_w: 1.0
-        border: ink(BLOOD_MENU_BORDER_HEX)
+        border: ink(pal.menu_border)
         shadow_blur: 22.0
         shadow_dy: 12.0
         shadow_alpha: 0.6
     })
-    let name = v.style(text_style(BLOOD_BONE_HEX, 15.0, FACE_KINKY))
-    let detail = v.style(text_style(BLOOD_MUTED_HEX, 12.0, FACE_KINKY))
+    let name = v.style(text_style(pal.bone, 15.0, FACE_KINKY))
+    let detail = v.style(text_style(pal.muted, 12.0, FACE_KINKY))
     v.col("menu_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 10.0, bottom: MENU_BOTTOM } }) { mut v =>
         v.col("menu", ui.Box { w: .Fixed { pt: 320.0 }, pad: ui.Insets.all(MENU_PAD), style: box_style }) { mut v =>
             v.col("head", ui.Box { h: .Fixed { pt: MENU_HEAD_H }, gap: 3.0, pad: ui.Insets.xy(12.0, 5.0) }) { mut v =>
@@ -1129,12 +1942,12 @@ priv fn draw_menu(state: PanelState, mut v: ui.View<PanelMsg>) {
             for i in 0..items.len() {
                 let .Some(entry) = items.get_cloned(i) else { continue }
                 let on = i == state.menu_index
-                let tone = if on { BLOOD_STAMP_INK_HEX } else { BLOOD_BONE_HEX }
+                let tone = if on { pal.stamp_ink } else { pal.bone }
                 let words = v.style(text_style(tone, 14.0, if on { FACE_HEAVY } else { FACE_KINKY }))
-                let keys = v.style(text_style(if on { BLOOD_STAMP_INK_HEX } else { BLOOD_MUTED_HEX }, 13.0, ui.FACE_REGULAR))
-                let shell = v.style(ui.Style { radius: 4.0, hover_bg: if on { .None } else { ink(BLOOD_CONTROL_HEX) } })
+                let keys = v.style(text_style(if on { pal.stamp_ink } else { pal.muted }, 13.0, ui.FACE_REGULAR))
+                let shell = v.style(ui.Style { radius: 4.0, hover_bg: if on { .None } else { ink(pal.control) } })
                 v.stack_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW_H }, style: shell }) { mut v =>
-                    if on { stamp(mut v, "stamp", 304.0, MENU_ROW_H, state.art.menu) }
+                    if on { themed_stamp(mut v, "stamp", 304.0, MENU_ROW_H, state.art.menu, pal) }
                     v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                         v.text("label", entry.label, words)
                         v.text("hint", entry.hint, keys)
@@ -1147,24 +1960,28 @@ priv fn draw_menu(state: PanelState, mut v: ui.View<PanelMsg>) {
 }
 
 pub fn draw_panel(state: PanelState, mut v: ui.View<PanelMsg>) {
-    let surface = root_panel_style(SplatterConfig {
+    let surface = root_panel_style_for(SplatterConfig {
         liquid_glass: state.liquid_glass
         corner_radius: state.corner_radius
         glass_tint_rgb: state.glass_tint_rgb
         glass_tint_alpha: state.glass_tint_alpha
-    })
+    }, state.palette)
     let shell = v.style(ui.Style {
         glass: if state.liquid_glass { ui.Glass.Surface } else { ui.Glass.Flat }
         ..surface
     })
-    bind_panel_keys(mut v)
-    if is_asking(state) && !state.picker.open {
-        v.key(.Tab, ui.Mods { shift: true }, .PickModel)
-        if state.field.value.is_empty() { v.key(.Backspace, ui.Mods {}, .LeaveAsk) }
-    }
-    if state.picker.open {
-        v.key(.Left, ui.Mods {}, .EffortStep(false))
-        v.key(.Right, ui.Mods {}, .EffortStep(true))
+    bind_panel_keys(state, mut v)
+    if !state.form.active {
+        if is_asking(state) && !state.picker.open {
+            v.key(.Tab, ui.Mods { shift: true }, .PickModel)
+            if state.field.value.is_empty() { v.key(.Backspace, ui.Mods {}, .LeaveAsk) }
+        } else if !state.picker.open && state.scope.is_some() && state.field.value.is_empty() {
+            v.key(.Backspace, ui.Mods {}, .LeavePluginScope)
+        }
+        if state.picker.open {
+            v.key(.Left, ui.Mods {}, .EffortStep(false))
+            v.key(.Right, ui.Mods {}, .EffortStep(true))
+        }
     }
     v.stack("panel_root", ui.Box.fill()) { mut v =>
         v.col("panel", ui.Box.fill().with_style(shell)) { mut v =>

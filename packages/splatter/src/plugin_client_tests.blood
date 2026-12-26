@@ -48,7 +48,9 @@ test "app names and calculations stay local while commands and other text reach 
     assert routed("sa") == 1
     assert routed("gh blood") == 1
     assert routed("something else") == 1
-    assert routed("note milk") == 2
+    assert routed("note milk") == 1
+    assert routed("? draft a note") == 0
+    assert routed("ask what is blood") == 0
 }
 
 test "plugin replies for an earlier query are discarded" {
@@ -64,6 +66,154 @@ test "the launcher rejects actions a plugin may not request" {
     assert rows_after(.RunAi { mode: "ask", prompt: "hi" }, 0, "gh") == 0
     assert rows_after(.LaunchApp { bundle_path: "/x", bundle_id: "x" }, 0, "gh") == 0
     assert rows_after(.OpenUrl { url: "https://example.com" }, 0, "gh") == 0
+    assert rows_after(.PasteText { text: "p" }, 0, "gh") == 0
     assert rows_after(.RunPluginAction { plugin_id: "notes", action_id: "clear", payload: "" }, 0, "gh") == 0
     assert rows_after(.RunPluginAction { plugin_id: "web", action_id: "go", payload: "" }, 0, "gh") == 1
+}
+
+test "phase1: plugin ranking preserves all converter and explicit command rows plus mixed copy/url order" {
+    let mixed: Vec<CommandItem> = [
+        CommandItem { id: "mix:1", title: "Open Docs", subtitle: "", keywords: "", icon_path: "", source: .Plugin, action: .OpenUrl { url: "https://a.example" } },
+        CommandItem { id: "mix:2", title: "Copy Value", subtitle: "", keywords: "", icon_path: "", source: .Plugin, action: .CopyText { text: "val" } },
+        CommandItem { id: "mix:3", title: "Open Repo", subtitle: "", keywords: "", icon_path: "", source: .Plugin, action: .OpenUrl { url: "https://b.example" } },
+    ]
+    let ranked = group_search_results(rank_catalog("mix", mixed.view_of(), { _ => 0i64 }, 9u64))
+    assert ranked.len() == 3u64
+    assert ranked[0].item.id == "mix:1" && ranked[1].item.id == "mix:2" && ranked[2].item.id == "mix:3"
+    assert ranked[0].group is .Plugins && ranked[1].group is .Plugins && ranked[2].group is .Plugins
+
+    let conv: Vec<CommandItem> = [
+        CommandItem { id: "dev-ids:hex", title: "Hex", subtitle: "0xff", keywords: "", icon_path: "", source: .Plugin, action: .CopyText { text: "0xff" } },
+        CommandItem { id: "dev-ids:decimal", title: "Decimal", subtitle: "255", keywords: "", icon_path: "", source: .Plugin, action: .CopyText { text: "255" } },
+        CommandItem { id: "dev-ids:binary", title: "Binary", subtitle: "0b11111111", keywords: "", icon_path: "", source: .Plugin, action: .CopyText { text: "0b11111111" } },
+        CommandItem { id: "quick-search:google-query", title: "Search Google: 255", subtitle: "", keywords: "", icon_path: "", source: .Plugin, action: .OpenUrl { url: "https://google.com?q=255" } },
+    ]
+    let conv_ranked = group_search_results(rank_catalog("255", conv.view_of(), { _ => 0i64 }, 9u64))
+    assert conv_ranked.len() == 4u64
+    assert conv_ranked[0].item.id == "dev-ids:hex"
+    assert conv_ranked[1].item.id == "dev-ids:decimal"
+    assert conv_ranked[2].item.id == "dev-ids:binary"
+    assert conv_ranked[3].item.id == "quick-search:google-query"
+
+    // keyword + commands both route cleanly and case-insensitively
+    let dual = PluginManifest { id: "dual", name: "Dual", description: "", keyword: "foo", commands: "bar baz", routing: .Explicit }
+    assert dual.explicit_command("BAR x")
+    assert dual.matches("bar x")
+    assert dual.matches("FOO x")
+    assert !dual.matches("unrelated")
+}
+
+test "security: discover_with_grants preserves raw_routes for approval and rejects bundled shadowing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bundled/dev-ids")?
+        std.sys.write_text("/bundled/dev-ids/plugin.toml", """
+id = "dev-ids"
+name = "Bundled Dev IDs"
+entry = "index.ts"
+keyword = "ids"
+""")?
+        std.sys.write_text("/bundled/dev-ids/index.ts", "return [];\n")?
+
+        std.sys.Fs.make_dir_all("/user/shadow-dev-ids")?
+        std.sys.write_text("/user/shadow-dev-ids/plugin.toml", """
+id = "dev-ids"
+name = "Shadowed Dev IDs"
+entry = "index.ts"
+keyword = "ids"
+""")?
+        std.sys.write_text("/user/shadow-dev-ids/index.ts", "return [];\n")?
+
+        std.sys.Fs.make_dir_all("/user/net-plug")?
+        std.sys.write_text("/user/net-plug/plugin.toml", """
+id = "net-plug"
+name = "Net Plug"
+entry = "index.ts"
+keyword = "np"
+[caps]
+net_hosts = ["api.example.com"]
+""")?
+        std.sys.write_text("/user/net-plug/index.ts", "return [];\n")?
+
+        let client = PluginClient {}
+        let roots: Vec<(str, PluginOrigin)> = [("/bundled", .Bundled), ("/user", .User)]
+        client.discover_with_grants(roots.view_of(), [], [])
+
+        // Bundled plugin was not shadowed and a duplicate error was recorded.
+        assert !client.errors.is_empty()
+        let dev_origin_ok = for r in client.all_routes {
+            if r.manifest.id == "dev-ids" { break r.origin is .Bundled && r.manifest.name == "Bundled Dev IDs" }
+        } else { false }
+        assert dev_origin_ok
+
+        // Unapproved net-plug has stripped caps in all_routes, but raw_routes preserves requested caps for approval.
+        let stripped = for r in client.all_routes {
+            if r.manifest.id == "net-plug" { break r.pending_approval && r.manifest.caps.net_hosts.is_empty() }
+        } else { false }
+        assert stripped
+
+        let grants = PluginGrantStore {}
+        let approved = for r in client.raw_routes {
+            if r.manifest.id == "net-plug" { break grants.approve(r, 100u64) }
+        } else { false }
+        assert approved
+
+        client.discover_with_grants(roots.view_of(), [], grants.grants.view_of())
+        let active_net = for r in client.all_routes {
+            if r.manifest.id == "net-plug" { break !r.pending_approval && r.manifest.caps.net_hosts == ["api.example.com"] }
+        } else { false }
+        assert active_net
+    }
+}
+
+test "cancel clears queued_run and net_pending, revoke_by_id works offline, and workflow query arguments remain ranked" {
+    let client = PluginClient {
+        queued_run: .Some(.Run { plugin_id: "p", action_id: "a", payload: "", provenance: [] }),
+        net_pending: .Some(PluginRequest {
+            serial: 1u64,
+            session: 1u64,
+            storage_dir: "",
+            routes: [],
+            clipboard: "",
+            job: .Search { query: "nt slow" },
+            net_enabled: true,
+        }),
+    }
+    client.cancel()
+    assert client.queued_run.is_none()
+    assert client.net_pending.is_none()
+
+    let grants = PluginGrantStore {}
+    let r = PluginRoute {
+        dir: "/u/offline",
+        manifest: PluginManifest { id: "offline", name: "Offline", description: "", caps: PluginCaps { net_hosts: ["api.example.com"] } },
+        origin: .User,
+        digest: "abc123",
+    }
+    assert grants.approve(r, 10u64)
+    assert grants.grants.len() == 1u64
+    assert grants.revoke_by_id("offline")
+    assert grants.grants.is_empty()
+
+    let wf_item = CommandItem {
+        id: "workflow:upw",
+        title: "Uppercase Workflow",
+        subtitle: "1 step workflow",
+        keywords: "upw workflow",
+        icon_path: "arrow.triangle.branch",
+        source: .Builtin,
+        action: .Noop,
+        badge: "WORKFLOW",
+    }
+    let ranked = rank_catalog("upw hello world", [wf_item], { _ => 0i64 }, 9u64)
+    assert ranked.len() == 1u64
+    assert ranked[0].item.id == "workflow:upw"
+
+    let m = PluginManifest {
+        id: "sec",
+        name: "Sec",
+        description: "",
+        settings: [PluginSettingSpec { key: "api_key", label: "API Key", kind: "secret" }],
+    }
+    assert plugin_setting_is_secret(m, "api_key")
+    assert !plugin_setting_is_secret(m, "other")
 }

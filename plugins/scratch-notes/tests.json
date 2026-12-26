@@ -1,0 +1,20 @@
+{
+  "fixtures": [
+    {
+      "name": "query add note",
+      "mode": "query",
+      "query": "note buy milk",
+      "expect_min_items": 1,
+      "expect_ids": ["scratch-notes:add"],
+      "expect_visible_ids": ["scratch-notes:add"],
+      "expect_action_kind": "run"
+    },
+    {
+      "name": "action add note",
+      "mode": "action",
+      "action_id": "add",
+      "payload": "buy milk",
+      "expect_action_kind": "copy"
+    }
+  ]
+}

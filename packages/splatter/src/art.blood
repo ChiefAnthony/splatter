@@ -71,3 +71,14 @@ pub fn stamp<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, id: ui.ImageId)
     }
     v.decorative()
 }
+
+/// Draws a brand texture when the palette uses brand stamps, or a styled block in `pal.stamp`.
+pub fn themed_stamp<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, id: ui.ImageId, pal: ThemePalette) {
+    if pal.use_brand_stamps {
+        stamp(mut v, key, w, h, id)
+    } else {
+        let flat = v.style(ui.Style { bg: ink(pal.stamp), radius: 3.0 })
+        v.rect(key, ui.Box.fixed(w, h).with_style(flat))
+        v.decorative()
+    }
+}

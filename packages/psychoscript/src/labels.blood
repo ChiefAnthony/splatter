@@ -2334,7 +2334,16 @@ priv fn lbl_dispatch_native(
             let _ = lbl_decide(mut vm, DEC_MAP_KEY, key_set, op_name)
             if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
         }
-        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+        // Unlabel only the lookup/insert key (arg 0) while preserving labels on stored values (arg 1+).
+        let map_args: Vec<Slot> = []
+        for i in 0..args.len() {
+            if i == 0u64 {
+                map_args.push(plain_args[0u64])
+            } else {
+                map_args.push(args[i])
+            }
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, map_args, is_ctor)
         if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
         return lbl_relabel(mut vm, out, recv_pair.1)
     }

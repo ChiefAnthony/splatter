@@ -1,0 +1,278 @@
+namespace splatter
+
+priv fn repeat_byte_str(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count {
+        out.push(ch)
+    }
+    out
+}
+
+test "clipboard history records metrics, ignores blank and >64 KiB entries" {
+    let store = ClipboardHistoryStore {}
+    assert !store.record("", "Safari", 10u64)
+    assert !store.record("   \t\n\r  ", "Safari", 11u64)
+    assert store.entries.is_empty()
+
+    let over_limit = repeat_byte_str("a", 65_537u64)
+    assert !store.record(over_limit, "Notes", 12u64)
+    assert store.entries.is_empty()
+
+    let at_limit = repeat_byte_str("b", 65_536u64)
+    assert store.record(at_limit, "Notes", 13u64)
+    assert store.entries.len() == 1u64
+    assert store.entries[0].char_count == 65_536u64
+    assert store.entries[0].word_count == 1u64
+    assert store.entries[0].line_count == 1u64
+
+    assert store.record("héllo 🌱\nsecond  line\n", "Ghostty", 20u64)
+    assert store.entries.len() == 2u64
+    let top = store.entries[0]
+    assert top.app_name == "Ghostty"
+    assert top.copied_at == 20u64
+    assert !top.pinned
+    // h, é, l, l, o, ' ', 🌱, \n, s, e, c, o, n, d, ' ', ' ', l, i, n, e, \n -> 21 Unicode scalars
+    assert top.char_count == 21u64
+    assert top.word_count == 4u64
+    assert top.line_count == 2u64
+}
+
+test "clipboard history deduplicates exact text, moves to top, and preserves pin" {
+    let store = ClipboardHistoryStore {}
+    assert store.record("first", "Safari", 100u64)
+    assert store.record("second", "Notes", 200u64)
+    let first_id = store.entries[1].id.clone()
+    assert store.toggle_pin(first_id)
+    assert store.entries[1].pinned
+
+    // Re-copying "first" moves it to top, updates timestamp and app_name, preserves id & pinned.
+    assert store.record("first", "Terminal", 300u64)
+    assert store.entries.len() == 2u64
+    assert store.entries[0].id == first_id
+    assert store.entries[0].text == "first"
+    assert store.entries[0].app_name == "Terminal"
+    assert store.entries[0].copied_at == 300u64
+    assert store.entries[0].pinned
+    assert store.entries[1].text == "second"
+}
+
+test "clipboard history caps at 100 entries and evicts oldest unpinned entries first" {
+    let store = ClipboardHistoryStore {}
+    assert store.record("pinned-oldest-1", "Notes", 1u64)
+    assert store.record("pinned-oldest-2", "Notes", 2u64)
+    let pin1 = store.entries[1].id.clone()
+    let pin2 = store.entries[0].id.clone()
+    assert store.toggle_pin(pin1)
+    assert store.toggle_pin(pin2)
+
+    for i in 3u64..115u64 {
+        assert store.record("item-${i}", "Safari", i)
+    }
+    assert store.entries.len() == 100u64
+    assert store.entries[0].text == "item-114"
+
+    let has_pin1 = false
+    let has_pin2 = false
+    let has_item3 = false
+    let has_item17 = false
+    for entry in store.entries {
+        if entry.id == pin1 { has_pin1 = true }
+        if entry.id == pin2 { has_pin2 = true }
+        if entry.text == "item-3" { has_item3 = true }
+        if entry.text == "item-17" { has_item17 = true }
+    }
+    assert has_pin1
+    assert has_pin2
+    assert !has_item3
+    assert has_item17
+
+    // Even if every entry is pinned, the 100-entry cap still holds.
+    for entry in mut store.entries {
+        entry.pinned = true
+    }
+    assert store.record("item-overflow", "Zed", 999u64)
+    assert store.entries.len() == 100u64
+    assert store.entries[0].text == "item-overflow"
+}
+
+test "clipboard history toggle_pin, delete_entry, clear, and recent_texts" {
+    let store = ClipboardHistoryStore {}
+    assert store.record("alpha", "Safari", 10u64)
+    assert store.record("beta", "Notes", 20u64)
+    assert store.record("gamma", "Zed", 30u64)
+
+    let beta_id = store.entries[1].id.clone()
+    let alpha_id = store.entries[2].id.clone()
+
+    assert !store.toggle_pin("")
+    assert !store.toggle_pin("missing")
+    assert store.toggle_pin(beta_id)
+    assert store.entries[1].pinned
+    assert store.toggle_pin(beta_id)
+    assert !store.entries[1].pinned
+    assert store.toggle_pin(beta_id)
+    assert store.entries[1].pinned
+
+    assert store.recent_texts(0u64).is_empty()
+    assert store.recent_texts(2u64) == ["gamma", "beta"]
+    assert store.recent_texts(10u64) == ["gamma", "beta", "alpha"]
+
+    assert !store.delete_entry("")
+    assert !store.delete_entry("missing")
+    assert store.delete_entry(alpha_id)
+    assert store.entries.len() == 2u64
+    assert store.recent_texts(5u64) == ["gamma", "beta"]
+
+    // clear(false) keeps pinned entries
+    assert store.clear(false) == 1u64
+    assert store.entries.len() == 1u64
+    assert store.entries[0].id == beta_id
+    assert store.entries[0].pinned
+
+    // clear(true) removes everything including pinned
+    assert store.clear(true) == 1u64
+    assert store.entries.is_empty()
+    assert store.clear(true) == 0u64
+}
+
+test "clipboard history saves and loads via MemFs and handles missing or corrupt files" {
+    assert default_clipboard_history_path("") == "clipboard-history.json"
+    assert default_clipboard_history_path("/Users/alice") == "/Users/alice/.local/share/splatter/clipboard-history.json"
+
+    provide { std.sys.MemFs } {
+        let path = default_clipboard_history_path("/home/me")
+        let missing = load_clipboard_history(path)
+        assert missing.entries.is_empty()
+        assert missing.next_seq == 1u64
+
+        let store = ClipboardHistoryStore {}
+        assert store.record("hello\nworld", "Ghostty", 1234u64)
+        assert store.record("pinned secret note", "Notes", 1235u64)
+        let pin_id = store.entries[0].id.clone()
+        assert store.toggle_pin(pin_id)
+
+        assert save_clipboard_history(path, store)
+        let loaded = load_clipboard_history(path)
+        assert loaded == store
+
+        std.sys.write_text(path, "{not valid json")?
+        let corrupt = load_clipboard_history(path)
+        assert corrupt.entries.is_empty()
+        assert corrupt.next_seq == 1u64
+    }
+}
+
+test "clipboard_history_items filters, orders pinned first, caps at 25, and populates detail and secondary actions" {
+    let store = ClipboardHistoryStore {}
+    assert store.record("plain old snippet", "Notes", 10u64)
+    assert store.record("  multi\nline\tpreview   with\tvery long content that definitely exceeds fifty-four characters total  ", "Safari", 20u64)
+    assert store.record("no app entry", "", 30u64)
+
+    let pinned_id = store.entries[2].id.clone()
+    assert store.toggle_pin(pinned_id)
+
+    // Non-matching queries return empty
+    assert clipboard_history_items(store, "").is_empty()
+    assert clipboard_history_items(store, "clipboard").is_empty()
+    assert clipboard_history_items(store, "clippy").is_empty()
+    assert clipboard_history_items(store, "cbt").is_empty()
+
+    // Trigger with "clip" and "CB": pinned comes first, then newest-first
+    let all_clip = clipboard_history_items(store, "clip")
+    assert all_clip.len() == 3u64
+    assert clipboard_history_items(store, "  CB  ") == all_clip
+
+    let first = all_clip[0]
+    assert first.id == "clip:${pinned_id}"
+    assert first.title == "plain old snippet"
+    assert first.subtitle == "Notes · 17 chars"
+    assert first.badge == "PIN"
+    assert first.source is .Plugin
+    assert first.action == .CopyText { text: "plain old snippet" }
+    assert first.secondary_actions.len() == 4u64
+    assert first.secondary_actions[0] == PluginSecondaryAction {
+        label: "paste into app"
+        hint: "⇧↵"
+        action: .PasteText { text: "plain old snippet" }
+    }
+    assert first.secondary_actions[1] == PluginSecondaryAction {
+        label: "unpin"
+        hint: "⌘P"
+        action: .ClipboardOp { op: "pin", entry_id: pinned_id.clone() }
+    }
+    assert first.secondary_actions[2] == PluginSecondaryAction {
+        label: "delete entry"
+        hint: "⌘⌫"
+        action: .ClipboardOp { op: "delete", entry_id: pinned_id.clone() }
+    }
+    assert first.secondary_actions[3] == PluginSecondaryAction {
+        label: "clear history"
+        hint: ""
+        action: .ClipboardOp { op: "clear", entry_id: "" }
+    }
+    let .Some(first_detail) = first.detail else { assert false; return }
+    assert first_detail.heading == "Notes"
+    assert first_detail.body == "plain old snippet"
+    assert first_detail.fields == [
+        PluginDetailField { label: "CHARS", value: "17" },
+        PluginDetailField { label: "WORDS", value: "3" },
+        PluginDetailField { label: "LINES", value: "1" },
+        PluginDetailField { label: "STATE", value: "pinned" },
+    ]
+
+    // Second item is newest unpinned ("no app entry")
+    let second = all_clip[1]
+    assert second.subtitle == "12 chars"
+    assert second.badge == ""
+    assert second.secondary_actions[1].label == "pin"
+    let .Some(second_detail) = second.detail else { assert false; return }
+    assert second_detail.heading == "Clipboard"
+    assert second_detail.fields[3] == PluginDetailField { label: "STATE", value: "recent" }
+
+    // Third item has multiline/tab preview normalized and truncated <= 54 chars
+    let third = all_clip[2]
+    assert !third.title.contains("\n")
+    assert !third.title.contains("\t")
+    let title_chars: u64 = 0u64
+    for _ in third.title.chars() { title_chars += 1u64 }
+    assert title_chars <= 54u64
+    assert third.title.ends_with("…")
+
+    // Filtering matches text and app_name case-insensitively
+    let by_app = clipboard_history_items(store, "cb SAFARI")
+    assert by_app.len() == 1u64
+    assert by_app[0].subtitle.starts_with("Safari · ")
+
+    let by_text = clipboard_history_items(store, "clip SNIPPET")
+    assert by_text.len() == 1u64
+    assert by_text[0].id == "clip:${pinned_id}"
+
+    // Max 25 items returned
+    let many = ClipboardHistoryStore {}
+    for i in 0u64..40u64 {
+        assert many.record("entry ${i}", "Terminal", i)
+    }
+    let capped = clipboard_history_items(many, "clip entry")
+    assert capped.len() == 25u64
+    assert capped[0].title == "entry 39"
+}
+
+test "macos clipboard privacy and chmod helpers run cleanly" {
+    provide { SplatterMacSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let count = clipboard_change_count()
+        assert count >= -1i64
+        let concealed = clipboard_is_concealed()
+        assert concealed || !concealed
+        let app = frontmost_app_name()
+        assert app.len() >= 0u64
+
+        assert !chmod_0600("")
+        assert !chmod_0600("/nonexistent/splatter-chmod-missing.json")
+        let td = std.r#test.TempDir.with_prefix("splatter_cb_chmod_")?
+        let file_path = std.path.join(std.r#test.TempDir.path(td), "clipboard-history.json")
+        let wrote = (try std.sys.write_text(file_path, "{}")).is_ok()
+        let chmod_ok = wrote && chmod_0600(file_path)
+        std.r#test.TempDir.close(move td)?
+        assert chmod_ok
+    }
+}

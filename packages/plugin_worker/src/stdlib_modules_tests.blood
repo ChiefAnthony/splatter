@@ -1,0 +1,538 @@
+namespace splatter
+
+priv struct StdlibProbeState {
+    sinks: Map<str, bool>
+    decision_modules: Vec<str>
+    result_labels: Vec<str>
+}
+
+priv fn stdlib_probe_state_new() -> StdlibProbeState {
+    StdlibProbeState {
+        sinks: Map.new(),
+        decision_modules: [],
+        result_labels: [],
+    }
+}
+
+priv fn stdlib_value_has_label(v: ps.Value, target: str) -> bool {
+    match v {
+        ps.Value.Labeled { value, labels, parts } => {
+            if labels.contains(target) { return true }
+            for part in parts {
+                if part.labels.contains(target) { return true }
+            }
+            stdlib_value_has_label(value, target)
+        }
+        ps.Value.Array { items } => {
+            for item in items {
+                if stdlib_value_has_label(item, target) { return true }
+            }
+            false
+        }
+        ps.Value.Object { keys: _, values } => {
+            for val in values {
+                if stdlib_value_has_label(val, target) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv layer StdlibTestHost(shared: std.sync.Shared<std.sync.Mutex<StdlibProbeState>>): ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "probe_sink" && args.len() >= 2 {
+            let tag = args[0].text() ?? ""
+            let has_clip = stdlib_value_has_label(args[1].clone(), "clipboard")
+            shared.with_mutex { mut st =>
+                st.sinks.insert(tag.clone(), has_clip)
+            }
+            return ps.Return.Value { value: ps.Value.Null }
+        }
+        ps.Return.Fail { failure: ps.failure("PermissionDenied", "Host calls disabled in stdlib test") }
+    }
+
+    fn decide(d: ps.Decision) -> ps.Verdict {
+        shared.with_mutex { mut st =>
+            if d.at.module is .Some(mod_name) {
+                st.decision_modules.push(mod_name.clone())
+            }
+            if d.kind is .Result {
+                for l in d.labels.items {
+                    st.result_labels.push(l.clone())
+                }
+            }
+        }
+        ps.Verdict.Allow
+    }
+
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("PermissionDenied", "Namespaces disabled") }
+    }
+
+    fn module(name: str) -> ps.ModuleSource {
+        splatter_stdlib_module(name)
+    }
+
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn stdlib_run_ts(code: str, globals: Vec<ps.Global>) -> (ps.Outcome, StdlibProbeState) needs { std.sys.Clock } {
+    let script = ps.Script { name: "stdlib_test.ts", code: code.clone() }
+    let .Ok(compiled) = ps.compile_ts_script(script, true, .Some(262_144u64)) else {
+        assert false
+        return (
+            ps.Outcome {
+                result: ps.RunResult.Failed {
+                    error: ps.RunError {
+                        kind: "CompileFailed",
+                        message: "compile_ts_script failed",
+                        line: 0,
+                        column: 0,
+                        located: false,
+                        suggestions: [],
+                    },
+                },
+                logs: [],
+            },
+            stdlib_probe_state_new(),
+        )
+    }
+    let spec = ps.run_spec_default()
+    spec.std = .None
+    spec.labels = true
+    spec.globals = globals.clone()
+    let shared = std.sync.Shared.new_mutex(stdlib_probe_state_new())
+    let outcome = provide { ps.InternalSecrets, StdlibTestHost(shared) } {
+        ps.run_pure_compiled(spec, compiled)
+    }
+    let state = shared.with_mutex { mut st => std.mem.replace(mut st, stdlib_probe_state_new()) }
+    shared.release_mutex()
+    (move outcome, move state)
+}
+
+priv fn stdlib_num(obj: ps.Value, key: str) -> Option<f64> {
+    let f = plugin_field(obj, key)
+    if f is .Labeled { value, .. } {
+        if value is .Number { value: n } { return .Some(n) }
+        return .None
+    }
+    if f is .Number { value: n } { return .Some(n) }
+    .None
+}
+
+priv fn stdlib_bool(obj: ps.Value, key: str) -> Option<bool> {
+    let f = plugin_field(obj, key)
+    if f is .Labeled { value, .. } {
+        if value is .Bool { value: b } { return .Some(b) }
+        return .None
+    }
+    if f is .Bool { value: b } { return .Some(b) }
+    .None
+}
+
+test "stdlib: ESM import and require() work for all five splatter/* modules" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import * as b64Esm from "splatter/base64";
+import * as urlEsm from "splatter/url";
+import * as txtEsm from "splatter/text";
+import * as dateEsm from "splatter/date";
+import * as fuzzyEsm from "splatter/fuzzy";
+
+const b64Req = require("splatter/base64");
+const urlReq = require("splatter/url");
+const txtReq = require("splatter/text");
+const dateReq = require("splatter/date");
+const fuzzyReq = require("splatter/fuzzy");
+
+return {
+    b64Same: b64Esm.encode === b64Req.encode && b64Esm.encode("hi") === "aGk=",
+    urlSame: urlEsm.buildUrl === urlReq.buildUrl && urlEsm.encodeQuery({ a: "1" }) === "a=1",
+    txtSame: txtEsm.slugify === txtReq.slugify && txtEsm.slugify("Hi There") === "hi-there",
+    dateSame: dateEsm.toIso === dateReq.toIso && dateEsm.unixSeconds(2000) === 2,
+    fuzzySame: fuzzyEsm.score === fuzzyReq.score && fuzzyEsm.score("hw", "hello world") > 0,
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert stdlib_bool(value, "b64Same") == .Some(true)
+        assert stdlib_bool(value, "urlSame") == .Some(true)
+        assert stdlib_bool(value, "txtSame") == .Some(true)
+        assert stdlib_bool(value, "dateSame") == .Some(true)
+        assert stdlib_bool(value, "fuzzySame") == .Some(true)
+    }
+}
+
+test "stdlib: splatter/base64 handles ASCII, multi-byte UTF-8, emoji, raw bytes, and invalid Base64 cleanly" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { encode, decode, encodeBytes, decodeBytes, utf8Encode, utf8Decode } from "splatter/base64";
+const b64Req = require("splatter/base64");
+
+const ascii = encode("hello world");
+const asciiDec = decode(ascii);
+const emoji = "hello 🌱 café 日本語";
+const emojiB64 = encode(emoji);
+const emojiDec = decode(emojiB64);
+const seedlingBytes = utf8Encode("🌱");
+const seedlingRound = utf8Decode(seedlingBytes);
+const rawEnc = encodeBytes([0, 255, 128, 65]);
+const rawDec = decodeBytes(rawEnc);
+const u8Enc = encodeBytes(new Uint8Array([104, 105]));
+const u8Seedling = utf8Decode(new Uint8Array([240, 159, 140, 177]));
+const wsDec = decode("  aGVs\\n bG8=  ");
+const unpaddedDec = decode("aGVsbG8");
+
+const badChars = decode("!!!");
+const badBytes = decodeBytes("!!!");
+const badLen = decode("abcde");
+const badPad = decode("a=aa");
+const badPadLen = decode("ab=");
+const badOverlong = utf8Decode([0xc0, 0xaf]);
+const emptyEnc = encode("");
+const emptyDec = decode("");
+
+return {
+    ascii,
+    asciiDec,
+    emojiB64,
+    emojiMatch: emojiDec === emoji,
+    seedlingLen: seedlingBytes.length,
+    seedlingB0: seedlingBytes[0],
+    seedlingB1: seedlingBytes[1],
+    seedlingB2: seedlingBytes[2],
+    seedlingB3: seedlingBytes[3],
+    seedlingRoundMatch: seedlingRound === "🌱",
+    rawEnc,
+    rawDecJson: JSON.stringify(rawDec),
+    u8Enc,
+    u8Seedling,
+    wsDec,
+    unpaddedDec,
+    badChars,
+    badBytesLen: badBytes.length,
+    badLen,
+    badPad,
+    badPadLen,
+    badOverlongCode: badOverlong.charCodeAt(0),
+    emptyEnc,
+    emptyDec,
+    reqMatch: b64Req.decode(emojiB64) === emoji,
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "ascii").text() == .Some("aGVsbG8gd29ybGQ=")
+        assert plugin_field(value, "asciiDec").text() == .Some("hello world")
+        assert stdlib_bool(value, "emojiMatch") == .Some(true)
+        assert stdlib_num(value, "seedlingLen") == .Some(4.0)
+        assert stdlib_num(value, "seedlingB0") == .Some(240.0)
+        assert stdlib_num(value, "seedlingB1") == .Some(159.0)
+        assert stdlib_num(value, "seedlingB2") == .Some(140.0)
+        assert stdlib_num(value, "seedlingB3") == .Some(177.0)
+        assert stdlib_bool(value, "seedlingRoundMatch") == .Some(true)
+        assert plugin_field(value, "rawEnc").text() == .Some("AP+AQQ==")
+        assert plugin_field(value, "rawDecJson").text() == .Some("[0,255,128,65]")
+        assert plugin_field(value, "u8Enc").text() == .Some("aGk=")
+        assert plugin_field(value, "u8Seedling").text() == .Some("🌱")
+        assert plugin_field(value, "wsDec").text() == .Some("hello")
+        assert plugin_field(value, "unpaddedDec").text() == .Some("hello")
+        assert plugin_field(value, "badChars").text() == .Some("")
+        assert stdlib_num(value, "badBytesLen") == .Some(0.0)
+        assert plugin_field(value, "badLen").text() == .Some("")
+        assert plugin_field(value, "badPad").text() == .Some("")
+        assert plugin_field(value, "badPadLen").text() == .Some("")
+        assert stdlib_num(value, "badOverlongCode") == .Some(65533.0)
+        assert plugin_field(value, "emptyEnc").text() == .Some("")
+        assert plugin_field(value, "emptyDec").text() == .Some("")
+        assert stdlib_bool(value, "reqMatch") == .Some(true)
+    }
+}
+
+test "stdlib: splatter/url covers encodeQuery, parseQuery, safeDecode, and buildUrl" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { encodeQuery, parseQuery, safeDecode, buildUrl } from "splatter/url";
+const urlReq = require("splatter/url");
+
+const qsObj = encodeQuery({ q: "hello world", tag: ["a", "b"], skip: null, undef: undefined, n: 42 });
+const qsArr = encodeQuery([["k", "v 1"], ["x", "2"]]);
+const parsed = parseQuery("?q=hello+world&lang=en%2DUS&flag&bad=%E0%A4%A");
+const decodedOk = safeDecode("caf%C3%A9%20%F0%9F%8C%B1");
+const decodedBad = safeDecode("%FF%FE");
+const urlNew = buildUrl("https://example.com/search", { q: "blood lang", page: 2 });
+const urlAppend = buildUrl("https://example.com/search?lang=en", { q: "hi" });
+const urlHash = buildUrl("https://example.com/docs#intro", { v: "1" });
+const urlEmpty = buildUrl("https://example.com/docs", {});
+
+return {
+    qsObj,
+    qsArr,
+    parsedQ: parsed.q,
+    parsedLang: parsed.lang,
+    parsedFlag: parsed.flag,
+    parsedBad: parsed.bad,
+    decodedOk,
+    decodedBad,
+    urlNew,
+    urlAppend,
+    urlHash,
+    urlEmpty,
+    reqMatch: urlReq.safeDecode("a%20b") === "a b",
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "qsObj").text() == .Some("q=hello%20world&tag=a&tag=b&n=42")
+        assert plugin_field(value, "qsArr").text() == .Some("k=v%201&x=2")
+        assert plugin_field(value, "parsedQ").text() == .Some("hello world")
+        assert plugin_field(value, "parsedLang").text() == .Some("en-US")
+        assert plugin_field(value, "parsedFlag").text() == .Some("")
+        assert plugin_field(value, "parsedBad").text() == .Some("%E0%A4%A")
+        assert plugin_field(value, "decodedOk").text() == .Some("café 🌱")
+        assert plugin_field(value, "decodedBad").text() == .Some("")
+        assert plugin_field(value, "urlNew").text() == .Some("https://example.com/search?q=blood%20lang&page=2")
+        assert plugin_field(value, "urlAppend").text() == .Some("https://example.com/search?lang=en&q=hi")
+        assert plugin_field(value, "urlHash").text() == .Some("https://example.com/docs?v=1#intro")
+        assert plugin_field(value, "urlEmpty").text() == .Some("https://example.com/docs")
+        assert stdlib_bool(value, "reqMatch") == .Some(true)
+    }
+}
+
+test "stdlib: splatter/text covers slugify, titleCase, camelCase, snakeCase, wordCount, byteLength, truncate" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { slugify, titleCase, camelCase, snakeCase, wordCount, byteLength, truncate } from "splatter/text";
+const txtReq = require("splatter/text");
+
+return {
+    slug1: slugify("Hello, World!"),
+    slug2: slugify("XMLHttpRequest v2"),
+    slug3: slugify("  foo_bar--baz  "),
+    title1: titleCase("hello WORLD"),
+    title2: titleCase("one  two\\tthree"),
+    camel1: camelCase("hello world"),
+    camel2: camelCase("foo_bar-baz"),
+    camel3: camelCase("XMLHttpRequest"),
+    snake1: snakeCase("Hello World"),
+    snake2: snakeCase("camelCaseName"),
+    snake3: snakeCase("XMLHttpRequest"),
+    words1: wordCount("one  two\\nthree\\tfour"),
+    words2: wordCount("   \\n\\t "),
+    bytesAscii: byteLength("hello"),
+    bytesUtf8: byteLength("café 🌱"),
+    truncFit: truncate("hello", 5),
+    truncCut: truncate("hello world", 8),
+    truncShort: truncate("abcdef", 3),
+    truncZero: truncate("abcdef", 0),
+    truncEmoji: truncate("ab🌱cde", 6),
+    reqMatch: txtReq.camelCase("my-plugin") === "myPlugin",
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "slug1").text() == .Some("hello-world")
+        assert plugin_field(value, "slug2").text() == .Some("xml-http-request-v2")
+        assert plugin_field(value, "slug3").text() == .Some("foo-bar-baz")
+        assert plugin_field(value, "title1").text() == .Some("Hello World")
+        assert plugin_field(value, "title2").text() == .Some("One  Two\tThree")
+        assert plugin_field(value, "camel1").text() == .Some("helloWorld")
+        assert plugin_field(value, "camel2").text() == .Some("fooBarBaz")
+        assert plugin_field(value, "camel3").text() == .Some("xmlHttpRequest")
+        assert plugin_field(value, "snake1").text() == .Some("hello_world")
+        assert plugin_field(value, "snake2").text() == .Some("camel_case_name")
+        assert plugin_field(value, "snake3").text() == .Some("xml_http_request")
+        assert stdlib_num(value, "words1") == .Some(4.0)
+        assert stdlib_num(value, "words2") == .Some(0.0)
+        assert stdlib_num(value, "bytesAscii") == .Some(5.0)
+        assert stdlib_num(value, "bytesUtf8") == .Some(10.0)
+        assert plugin_field(value, "truncFit").text() == .Some("hello")
+        assert plugin_field(value, "truncCut").text() == .Some("hello...")
+        assert plugin_field(value, "truncShort").text() == .Some("abc")
+        assert plugin_field(value, "truncZero").text() == .Some("")
+        assert plugin_field(value, "truncEmoji").text() == .Some("ab...")
+        assert stdlib_bool(value, "reqMatch") == .Some(true)
+    }
+}
+
+test "stdlib: splatter/date covers toIso, parseIso, formatDuration, and unixSeconds" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { toIso, parseIso, formatDuration, unixSeconds } from "splatter/date";
+const dateReq = require("splatter/date");
+
+return {
+    iso0: toIso(0),
+    isoKnown: toIso(1700000000000),
+    isoBad: toIso(NaN),
+    parsedKnown: parseIso("2023-11-14T22:13:20.000Z"),
+    parsedBad: parseIso("not-a-date"),
+    parsedEmpty: parseIso("   "),
+    durZero: formatDuration(0),
+    durMs: formatDuration(250),
+    durSec: formatDuration(1500),
+    durMin: formatDuration(65000),
+    durFull: formatDuration(90061000),
+    durNeg: formatDuration(-1500),
+    durBad: formatDuration(Infinity),
+    unixKnown: unixSeconds(1700000000999),
+    unixZero: unixSeconds(0),
+    unixNeg: unixSeconds(-500),
+    unixBad: unixSeconds(NaN),
+    reqMatch: dateReq.toIso(0) === "1970-01-01T00:00:00.000Z",
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "iso0").text() == .Some("1970-01-01T00:00:00.000Z")
+        assert plugin_field(value, "isoKnown").text() == .Some("2023-11-14T22:13:20.000Z")
+        assert plugin_field(value, "isoBad").text() == .Some("")
+        assert stdlib_num(value, "parsedKnown") == .Some(1700000000000.0)
+        assert plugin_field(value, "parsedBad") is .Null
+        assert plugin_field(value, "parsedEmpty") is .Null
+        assert plugin_field(value, "durZero").text() == .Some("0ms")
+        assert plugin_field(value, "durMs").text() == .Some("250ms")
+        assert plugin_field(value, "durSec").text() == .Some("1s 500ms")
+        assert plugin_field(value, "durMin").text() == .Some("1m 5s")
+        assert plugin_field(value, "durFull").text() == .Some("1d 1h 1m 1s")
+        assert plugin_field(value, "durNeg").text() == .Some("-1s 500ms")
+        assert plugin_field(value, "durBad").text() == .Some("")
+        assert stdlib_num(value, "unixKnown") == .Some(1700000000.0)
+        assert stdlib_num(value, "unixZero") == .Some(0.0)
+        assert stdlib_num(value, "unixNeg") == .Some(-1.0)
+        assert plugin_field(value, "unixBad") is .Null
+        assert stdlib_bool(value, "reqMatch") == .Some(true)
+    }
+}
+
+test "stdlib: splatter/fuzzy scores subsequences deterministically and filters items with getKey" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { score, filter } from "splatter/fuzzy";
+const fuzzyReq = require("splatter/fuzzy");
+
+const sExact = score("git", "git");
+const sPrefix = score("git", "git-status");
+const sSub = score("git", "digital");
+const sSparse = score("git", "g_x_i_x_t");
+const sMiss = score("xyz", "git-status");
+const sEmpty = score("", "git-status");
+
+const items = [
+    { id: "1", name: "digital clock" },
+    { id: "2", name: "git-status" },
+    { id: "3", name: "calendar" },
+    { id: "4", name: "git" },
+];
+const ranked = filter("git", items, (x: { id: string; name: string }) => x.name);
+const emptyKeep = filter("", ["b", "a"]);
+const strRank = filter("sp", ["system prefs", "splatter", "notes"]);
+const tieRank = filter("a", [{ title: "alpha" }, { title: "apple" }]);
+
+return {
+    orderOk: sExact > sPrefix && sPrefix > sSub && sSub > sSparse && sSparse > 0,
+    sMiss,
+    sEmpty,
+    rankedIds: ranked.map((x: { id: string; name: string }) => x.id).join(","),
+    emptyKeepJson: JSON.stringify(emptyKeep),
+    strRankJson: JSON.stringify(strRank),
+    tieFirst: tieRank[0].title,
+    tieSecond: tieRank[1].title,
+    reqDeterministic: fuzzyReq.score("gs", "git-status") === score("gs", "git-status"),
+};
+"""
+        let (outcome, _state) = stdlib_run_ts(code, [])
+        let .Done { value } = outcome.result else { assert false; return }
+        assert stdlib_bool(value, "orderOk") == .Some(true)
+        assert stdlib_num(value, "sMiss") == .Some(-1.0)
+        assert stdlib_num(value, "sEmpty") == .Some(0.0)
+        assert plugin_field(value, "rankedIds").text() == .Some("4,2,1")
+        assert plugin_field(value, "emptyKeepJson").text() == .Some("[\"b\",\"a\"]")
+        assert plugin_field(value, "strRankJson").text() == .Some("[\"splatter\",\"system prefs\"]")
+        assert plugin_field(value, "tieFirst").text() == .Some("alpha")
+        assert plugin_field(value, "tieSecond").text() == .Some("apple")
+        assert stdlib_bool(value, "reqDeterministic") == .Some(true)
+    }
+}
+
+test "stdlib: taint labels propagate through splatter/base64 and splatter/text" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { encode, decode } from "splatter/base64";
+import { slugify, titleCase, camelCase, snakeCase, truncate } from "splatter/text";
+
+const encoded = encode(tainted_clip);
+const decoded = decode(encoded);
+const slug = slugify(tainted_clip);
+const titled = titleCase(tainted_clip);
+const cameled = camelCase(tainted_clip);
+const snaked = snakeCase(tainted_clip);
+const short = truncate(tainted_clip, 8);
+
+probe_sink("b64_encode", encoded);
+probe_sink("b64_decode", decoded);
+probe_sink("txt_slugify", slug);
+probe_sink("txt_title", titled);
+probe_sink("txt_camel", cameled);
+probe_sink("txt_snake", snaked);
+probe_sink("txt_truncate", short);
+probe_sink("clean", slugify("public text"));
+
+return { encoded, decoded, slug, titled, cameled, snaked, short };
+"""
+        let globals: Vec<ps.Global> = [
+            ps.Global.Value {
+                name: "tainted_clip",
+                value: ps.labeled(ps.str("Secret Key 🌱"), ps.labels(["clipboard"])),
+            },
+            ps.Global.HostFn { name: "probe_sink" },
+        ]
+        let (outcome, state) = stdlib_run_ts(code, globals)
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "decoded").text() == .Some("Secret Key 🌱")
+        assert plugin_field(value, "slug").text() == .Some("secret-key")
+        assert plugin_field(value, "titled").text() == .Some("Secret Key 🌱")
+        assert plugin_field(value, "cameled").text() == .Some("secretKey")
+        assert plugin_field(value, "snaked").text() == .Some("secret_key")
+        assert plugin_field(value, "short").text() == .Some("Secre...")
+
+        assert state.sinks.lookup("b64_encode") == .Some(true)
+        assert state.sinks.lookup("b64_decode") == .Some(true)
+        assert state.sinks.lookup("txt_slugify") == .Some(true)
+        assert state.sinks.lookup("txt_title") == .Some(true)
+        assert state.sinks.lookup("txt_camel") == .Some(true)
+        assert state.sinks.lookup("txt_snake") == .Some(true)
+        assert state.sinks.lookup("txt_truncate") == .Some(true)
+        assert state.sinks.lookup("clean") == .Some(false)
+        assert state.result_labels.contains("clipboard")
+    }
+}
+
+test "stdlib: unknown splatter/* and non-splatter imports fail cleanly" {
+    provide { std.sys.Clock.Live } {
+        let unknown_cases = [
+            "import { x } from 'splatter/unknown'; return x;",
+            "const u = require('splatter/unknown'); return u;",
+        ]
+        for code in unknown_cases {
+            let (outcome, _state) = stdlib_run_ts(code, [])
+            let .Failed { error } = outcome.result else { assert false; return }
+            assert error.message.contains("Unknown Splatter module: splatter/unknown")
+        }
+
+        let blocked_cases = [
+            "import fs from 'fs'; return fs;",
+            "import fs from 'node:fs'; return fs;",
+            "const fs = require('fs'); return fs;",
+            "const nfs = require('node:fs'); return nfs;",
+        ]
+        for code in blocked_cases {
+            let (outcome, _state) = stdlib_run_ts(code, [])
+            let .Failed { error } = outcome.result else { assert false; return }
+            assert error.message.contains("Cannot import")
+        }
+    }
+}

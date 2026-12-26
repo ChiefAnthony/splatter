@@ -1,0 +1,21 @@
+{
+  "fixtures": [
+    {
+      "name": "blood crimson palette grid",
+      "mode": "query",
+      "query": "color #DC1F3A",
+      "expect_min_items": 6,
+      "expect_ids": ["color-studio:base", "color-studio:light1", "color-studio:comp"],
+      "expect_visible_ids": ["color-studio:base", "color-studio:light1", "color-studio:comp"],
+      "expect_action_kind": "copy"
+    },
+    {
+      "name": "named color lookup",
+      "mode": "query",
+      "query": "color emerald",
+      "expect_min_items": 6,
+      "expect_ids": ["color-studio:base"],
+      "expect_action_kind": "copy"
+    }
+  ]
+}

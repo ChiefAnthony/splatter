@@ -18,7 +18,7 @@ test "empty query skips plugins and a matching async response updates the typed 
             1_000u64,
         )
         let plugins = PluginClient {}
-        plugins.discover(["/plugins"])
+        plugins.discover_with_grants([("/plugins", PluginOrigin.User)], [], [])
         assert plugins.routes.len() == 1u64
 
         let rt = SplatterRuntime {

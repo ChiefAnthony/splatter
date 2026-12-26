@@ -1,0 +1,183 @@
+namespace splatter
+
+@derive(Eq, Show, std.Json)
+pub struct PluginGrantStore {
+    pub grants: Vec<PluginGrant> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSettingsEntry {
+    pub plugin_id: str
+    pub values: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSettingsStore {
+    pub entries: Vec<PluginSettingsEntry> = []
+}
+
+priv fn write_json_file(path: str, raw_json: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let formatted = std.json.format_pretty(raw_json) ?? raw_json.clone()
+    let parent = std.path.parent(path) ?? ""
+    try {
+        if !parent.is_empty() && parent != "/" && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(path, "${formatted}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_plugin_grants(path: str) -> PluginGrantStore needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return PluginGrantStore {} }
+    (try std.json.decode<PluginGrantStore>(text)).ok() ?? PluginGrantStore {}
+}
+
+pub fn save_plugin_grants(path: str, store: PluginGrantStore) -> bool needs { std.sys.Fs } {
+    write_json_file(path, std.json.encode<PluginGrantStore>(store))
+}
+
+pub fn PluginGrantStore.approve(mut store: PluginGrantStore, route: PluginRoute, now_ts: u64) -> bool {
+    if route.digest.is_empty() || route.manifest.id.is_empty() { return false }
+    let identity = PluginIdentity { id: route.manifest.id.clone(), origin: route.origin }
+    let next: Vec<PluginGrant> = []
+    let updated = false
+    for g in store.grants {
+        if g.identity == identity {
+            if !updated {
+                next.push(PluginGrant {
+                    identity: identity.clone(),
+                    approved_caps: route.manifest.caps.clone(),
+                    approval_digest: route.digest.clone(),
+                    approved_at: now_ts,
+                })
+                updated = true
+            }
+        } else {
+            next.push(g.clone())
+        }
+    }
+    if !updated {
+        next.push(PluginGrant {
+            identity,
+            approved_caps: route.manifest.caps.clone(),
+            approval_digest: route.digest.clone(),
+            approved_at: now_ts,
+        })
+    }
+    store.grants = next
+    true
+}
+
+pub fn PluginGrantStore.revoke(mut store: PluginGrantStore, identity: PluginIdentity) -> bool {
+    let next: Vec<PluginGrant> = []
+    let removed = false
+    for g in store.grants {
+        if g.identity == identity {
+            removed = true
+        } else {
+            next.push(g.clone())
+        }
+    }
+    store.grants = next
+    removed
+}
+
+pub fn PluginGrantStore.revoke_by_id(mut store: PluginGrantStore, plugin_id: str) -> bool {
+    let next: Vec<PluginGrant> = []
+    let removed = false
+    for g in store.grants {
+        if g.identity.id == plugin_id {
+            removed = true
+        } else {
+            next.push(g.clone())
+        }
+    }
+    store.grants = next
+    removed
+}
+
+pub fn apply_grants_to_routes(routes: [PluginRoute], grants: [PluginGrant]) -> Vec<PluginRoute> {
+    let out: Vec<PluginRoute> = []
+    for route in routes {
+        let effective = plugin_effective_manifest(route, grants)
+        out.push(PluginRoute {
+            dir: route.dir.clone(),
+            manifest: effective.0,
+            origin: route.origin,
+            digest: route.digest.clone(),
+            pending_approval: effective.1,
+        })
+    }
+    out
+}
+
+pub fn load_plugin_settings(path: str) -> PluginSettingsStore needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return PluginSettingsStore {} }
+    (try std.json.decode<PluginSettingsStore>(text)).ok() ?? PluginSettingsStore {}
+}
+
+pub fn save_plugin_settings(path: str, store: PluginSettingsStore) -> bool needs { std.sys.Fs } {
+    write_json_file(path, std.json.encode<PluginSettingsStore>(store))
+}
+
+priv fn setting_is_secret(spec: PluginSettingSpec) -> bool {
+    std.text.ascii_lower_str(spec.kind.trim()) == "secret"
+}
+
+pub fn plugin_setting_is_secret(manifest: PluginManifest, key: str) -> bool {
+    let k = key.trim()
+    if k.is_empty() { return false }
+    for sb in manifest.caps.secrets {
+        if sb.key == k { return true }
+    }
+    for spec in manifest.settings {
+        if spec.key == k && setting_is_secret(spec) { return true }
+    }
+    false
+}
+
+pub fn PluginSettingsStore.get_for(store: PluginSettingsStore, plugin_id: str, manifest: PluginManifest) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let secret_keys: Set<str> = Set.new()
+    for sb in manifest.caps.secrets {
+        let _ = secret_keys.insert(sb.key.clone())
+    }
+    for spec in manifest.settings {
+        if !spec.key.is_empty() && setting_is_secret(spec) {
+            let _ = secret_keys.insert(spec.key.clone())
+        }
+    }
+    for spec in manifest.settings {
+        if spec.key.is_empty() || secret_keys.contains(spec.key) { continue }
+        out.insert(spec.key.clone(), spec.default_value.clone())
+    }
+    for entry in store.entries {
+        if entry.plugin_id != plugin_id { continue }
+        for k in entry.values.keys_view() {
+            if secret_keys.contains(k) { continue }
+            if entry.values.lookup(k) is .Some(v) {
+                out.insert(k.clone(), v)
+            }
+        }
+    }
+    out
+}
+
+pub fn PluginSettingsStore.set_value(mut store: PluginSettingsStore, plugin_id: str, key: str, value: str) {
+    if plugin_id.is_empty() || key.is_empty() { return }
+    for entry in mut store.entries {
+        if entry.plugin_id == plugin_id {
+            entry.values.insert(key.clone(), value.clone())
+            return
+        }
+    }
+    let values: Map<str, str> = Map.new()
+    values.insert(key.clone(), value.clone())
+    store.entries.push(PluginSettingsEntry { plugin_id: plugin_id.clone(), values })
+}

@@ -1,0 +1,241 @@
+namespace splatter
+
+priv struct Phase0ProbeState {
+    loads: u64
+    decision_modules: Vec<str>
+    result_labels: Vec<str>
+    sink_btoa_labeled: bool
+    sink_concat_labeled: bool
+}
+
+priv fn phase0_probe_state_new() -> Phase0ProbeState {
+    Phase0ProbeState {
+        loads: 0,
+        decision_modules: [],
+        result_labels: [],
+        sink_btoa_labeled: false,
+        sink_concat_labeled: false,
+    }
+}
+
+priv layer Phase0ModuleHost(shared: std.sync.Shared<std.sync.Mutex<Phase0ProbeState>>): ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "probe_sink" && args.len() >= 2 {
+            let tag = args[0].text() ?? ""
+            let has_clip = args[1] is .Labeled { labels, .. } && labels.contains("clipboard")
+            shared.with_mutex { mut st =>
+                if tag == "btoa" { st.sink_btoa_labeled = has_clip }
+                if tag == "concat" { st.sink_concat_labeled = has_clip }
+            }
+            return ps.Return.Value { value: ps.Value.Null }
+        }
+        ps.Return.Fail { failure: ps.failure("PermissionDenied", "Host calls disabled in Phase 0B test") }
+    }
+
+    fn decide(d: ps.Decision) -> ps.Verdict {
+        shared.with_mutex { mut st =>
+            if d.at.module is .Some(mod_name) {
+                st.decision_modules.push(mod_name.clone())
+            }
+            if d.kind is .Result {
+                for l in d.labels.items {
+                    st.result_labels.push(l.clone())
+                }
+            }
+        }
+        ps.Verdict.Allow
+    }
+
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("PermissionDenied", "Namespaces disabled") }
+    }
+
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "splatter/base64" {
+            shared.with_mutex { mut st => st.loads += 1 }
+            return ps.ModuleSource.Code {
+                name: "splatter/base64",
+                code: """
+let evalCount = 0;
+evalCount += 1;
+function encode(input) { return btoa(input); }
+function decode(input) { return atob(input); }
+function tag(input) { return "clip:" + input; }
+function isSecret(input) { return input === "secret" ? "yes" : "no"; }
+return { encode, decode, tag, isSecret, evalCount };
+""",
+            }
+        }
+        if name == "splatter/bad-esm-export" {
+            return ps.ModuleSource.Code {
+                name: "splatter/bad-esm-export",
+                code: "export function encode(s) { return btoa(s); }",
+            }
+        }
+        ps.ModuleSource.Missing {
+            failure: ps.failure("ModuleNotFound", "Unknown Splatter module: ${name}"),
+        }
+    }
+
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn phase0_run_ts(code: str, globals: Vec<ps.Global>) -> (ps.Outcome, Phase0ProbeState) needs { std.sys.Clock } {
+    let script = ps.Script { name: "plugin.ts", code: code.clone() }
+    let .Ok(compiled) = ps.compile_ts_script(script, true, .Some(262_144u64)) else {
+        assert false
+        return (
+            ps.Outcome {
+                result: ps.RunResult.Failed {
+                    error: ps.RunError {
+                        kind: "CompileFailed",
+                        message: "compile_ts_script failed",
+                        line: 0,
+                        column: 0,
+                        located: false,
+                        suggestions: [],
+                    },
+                },
+                logs: [],
+            },
+            phase0_probe_state_new(),
+        )
+    }
+    let spec = ps.run_spec_default()
+    spec.std = .None
+    spec.labels = true
+    spec.globals = globals.clone()
+    let shared = std.sync.Shared.new_mutex(phase0_probe_state_new())
+    let outcome = provide { ps.InternalSecrets, Phase0ModuleHost(shared) } {
+        ps.run_pure_compiled(spec, compiled)
+    }
+    let state = shared.with_mutex { mut st => std.mem.replace(mut st, phase0_probe_state_new()) }
+    shared.release_mutex()
+    (move outcome, move state)
+}
+
+test "phase0b: splatter/* ESM named, default, namespace imports and require() share one module instance" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import type { Anything } from "splatter/does-not-exist-at-runtime";
+import { encode, decode, encode as enc } from "splatter/base64";
+import b64Default from "splatter/base64";
+import * as b64Ns from "splatter/base64";
+const b64Req = require("splatter/base64");
+
+const sample: string = "hello splatter";
+const encoded: string = encode(sample);
+return {
+    encoded,
+    decoded: decode(encoded),
+    aliased: enc(sample),
+    viaDefault: b64Default.encode(sample),
+    viaNs: b64Ns.encode(sample),
+    viaNsDefault: b64Ns.default.encode(sample),
+    viaReq: b64Req.encode(sample),
+    sameObj: b64Default === b64Req,
+    sameFn: b64Ns.encode === encode,
+    evalCount: b64Req.evalCount,
+};
+"""
+        let (outcome, state) = phase0_run_ts(code, [])
+        assert state.loads == 1
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "encoded").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "decoded").text() == .Some("hello splatter")
+        assert plugin_field(value, "aliased").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "viaDefault").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "viaNs").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "viaNsDefault").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "viaReq").text() == .Some("aGVsbG8gc3BsYXR0ZXI=")
+        assert plugin_field(value, "sameObj") is .Bool { value: same_obj } && same_obj
+        assert plugin_field(value, "sameFn") is .Bool { value: same_fn } && same_fn
+        assert plugin_field(value, "evalCount") is .Number { value: n } && n == 1.0
+    }
+}
+
+test "phase0b: labels=true propagates taint and attributes decisions inside imported splatter/* modules" {
+    provide { std.sys.Clock.Live } {
+        let code = """
+import { encode, tag, isSecret } from "splatter/base64";
+const encoded: string = encode(tainted_clip);
+const tagged: string = tag(tainted_clip);
+probe_sink("btoa", encoded);
+probe_sink("concat", tagged);
+const verdict: string = isSecret(tainted_clip);
+return { encoded, tagged, verdict };
+"""
+        let globals: Vec<ps.Global> = [
+            ps.Global.Value {
+                name: "tainted_clip",
+                value: ps.labeled(ps.str("secret"), ps.labels(["clipboard"])),
+            },
+            ps.Global.HostFn { name: "probe_sink" },
+        ]
+        let (outcome, state) = phase0_run_ts(code, globals)
+        let .Done { value } = outcome.result else { assert false; return }
+        assert plugin_field(value, "encoded").text() == .Some("c2VjcmV0")
+        assert plugin_field(value, "tagged").text() == .Some("clip:secret")
+        assert plugin_field(value, "verdict").text() == .Some("yes")
+        assert state.sink_concat_labeled
+        assert state.sink_btoa_labeled
+        let saw_mod = false
+        for m in state.decision_modules {
+            if m == "splatter/base64" { saw_mod = true }
+        }
+        assert saw_mod
+        let saw_result_clip = false
+        for l in state.result_labels {
+            if l == "clipboard" { saw_result_clip = true }
+        }
+        assert saw_result_clip
+    }
+}
+
+test "phase0b: missing splatter/nope fails cleanly via ESM import and require()" {
+    provide { std.sys.Clock.Live } {
+        let cases = [
+            "import { nope } from 'splatter/nope'; return nope;",
+            "const nope = require('splatter/nope'); return nope;",
+        ]
+        for code in cases {
+            let (outcome, state) = phase0_run_ts(code, [])
+            assert state.loads == 0
+            let .Failed { error } = outcome.result else { assert false; return }
+            assert error.message.contains("Unknown Splatter module: splatter/nope")
+        }
+    }
+}
+
+test "phase0b: non-splatter imports fail cleanly with spec.std = .None" {
+    provide { std.sys.Clock.Live } {
+        let cases = [
+            "import fs from 'fs'; return fs;",
+            "import fs from 'node:fs'; return fs;",
+            "import b64 from 'node:splatter/base64'; return b64;",
+            "import _ from 'lodash'; return _;",
+            "import x from './local.ts'; return x;",
+            "const fs = require('fs'); return fs;",
+            "const b64 = require('node:splatter/base64'); return b64;",
+        ]
+        for code in cases {
+            let (outcome, state) = phase0_run_ts(code, [])
+            assert state.loads == 0
+            let .Failed { error } = outcome.result else { assert false; return }
+            assert error.message.contains("Cannot import")
+        }
+    }
+}
+
+test "phase0b: splatter/* module using ESM export fails cleanly (must return exports object)" {
+    provide { std.sys.Clock.Live } {
+        let (outcome, _state) = phase0_run_ts(
+            "import { encode } from 'splatter/bad-esm-export'; return encode('hi');",
+            [],
+        )
+        let .Failed { error } = outcome.result else { assert false; return }
+        assert error.message.contains("Exports aren't available")
+    }
+}

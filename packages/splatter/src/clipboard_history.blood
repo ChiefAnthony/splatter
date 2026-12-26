@@ -1,0 +1,355 @@
+namespace splatter
+
+priv const MAX_CLIPBOARD_ENTRIES: u64 = 100u64
+priv const MAX_CLIPBOARD_BYTES: u64 = 65_536u64
+priv const MAX_CLIPBOARD_RESULTS: u64 = 25u64
+priv const PREVIEW_MAX_CHARS: u64 = 54u64
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardEntry {
+    pub id: str
+    pub text: str
+    pub app_name: str = ""
+    pub copied_at: u64 = 0u64
+    pub pinned: bool = false
+    pub char_count: u64 = 0u64
+    pub word_count: u64 = 0u64
+    pub line_count: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardHistoryStore {
+    pub entries: Vec<ClipboardEntry> = []
+    pub next_seq: u64 = 1u64
+}
+
+pub fn default_clipboard_history_path(home: str) -> str {
+    if home.is_empty() { return "clipboard-history.json" }
+    std.path.join(home, ".local/share/splatter/clipboard-history.json")
+}
+
+pub fn load_clipboard_history(path: str) -> ClipboardHistoryStore needs { std.sys.Fs } {
+    if path.is_empty() { return ClipboardHistoryStore {} }
+    let text = std.sys.Fs.read_text(path) ?? return ClipboardHistoryStore {}
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return ClipboardHistoryStore {} }
+    let store = (try std.json.decode<ClipboardHistoryStore>(trimmed)).ok() ?? return ClipboardHistoryStore {}
+    if store.next_seq == 0u64 {
+        store.next_seq = 1u64
+    }
+    store
+}
+
+pub fn save_clipboard_history(path: str, store: ClipboardHistoryStore) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let parent = std.path.parent(path) ?? ""
+    try {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.write_text(path, std.json.encode<ClipboardHistoryStore>(store))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_ascii_ws(ch: u32) -> bool {
+    ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 11u32 || ch == 12u32
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn count_words(text: str) -> u64 {
+    let n: u64 = 0u64
+    let in_word = false
+    for ch in text.chars() {
+        if is_ascii_ws(ch) {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let lines = text.lines().len()
+    if lines == 0u64 { 1u64 } else { lines }
+}
+
+priv fn evict_one_oldest(mut entries: Vec<ClipboardEntry>) {
+    if entries.is_empty() { return }
+    let evict_idx = entries.len() - 1u64
+    let i = entries.len()
+    while i > 1u64 {
+        i -= 1u64
+        if !entries[i].pinned {
+            evict_idx = i
+            break
+        }
+    }
+    let kept: Vec<ClipboardEntry> = Vec.with_capacity<ClipboardEntry>(entries.len() - 1u64)
+    for j in 0u64..entries.len() {
+        if j != evict_idx {
+            kept.push(entries[j].clone())
+        }
+    }
+    entries = move kept
+}
+
+pub fn ClipboardHistoryStore.record(
+    mut store: ClipboardHistoryStore,
+    text: str,
+    app_name: str,
+    now_ts: u64,
+) -> bool {
+    if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+        return false
+    }
+    let char_count = count_chars(text)
+    let word_count = count_words(text)
+    let line_count = count_lines(text)
+
+    let existing_idx: Option<u64> = .None
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].text == text {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+
+    if existing_idx is .Some(idx) {
+        let prev = store.entries[idx].clone()
+        let updated = ClipboardEntry {
+            id: prev.id
+            text: text.clone()
+            app_name: app_name.clone()
+            copied_at: now_ts
+            pinned: prev.pinned
+            char_count
+            word_count
+            line_count
+        }
+        let next: Vec<ClipboardEntry> = Vec.with_capacity<ClipboardEntry>(store.entries.len())
+        next.push(updated)
+        for i in 0u64..store.entries.len() {
+            if i != idx {
+                next.push(store.entries[i].clone())
+            }
+        }
+        store.entries = move next
+        return true
+    }
+
+    if store.next_seq == 0u64 {
+        store.next_seq = 1u64
+    }
+    let entry_id = "${store.next_seq}"
+    store.next_seq += 1u64
+
+    let fresh = ClipboardEntry {
+        id: entry_id
+        text: text.clone()
+        app_name: app_name.clone()
+        copied_at: now_ts
+        pinned: false
+        char_count
+        word_count
+        line_count
+    }
+    let next: Vec<ClipboardEntry> = Vec.with_capacity<ClipboardEntry>(store.entries.len() + 1u64)
+    next.push(fresh)
+    for entry in store.entries {
+        next.push(entry.clone())
+    }
+    while next.len() > MAX_CLIPBOARD_ENTRIES {
+        evict_one_oldest(mut next)
+    }
+    store.entries = move next
+    true
+}
+
+/// Toggles the pinned state of `entry_id`. Returns true if the entry was found.
+pub fn ClipboardHistoryStore.toggle_pin(mut store: ClipboardHistoryStore, entry_id: str) -> bool {
+    if entry_id.is_empty() { return false }
+    for entry in mut store.entries {
+        if entry.id == entry_id {
+            entry.pinned = !entry.pinned
+            return true
+        }
+    }
+    false
+}
+
+pub fn ClipboardHistoryStore.delete_entry(mut store: ClipboardHistoryStore, entry_id: str) -> bool {
+    if entry_id.is_empty() { return false }
+    let kept: Vec<ClipboardEntry> = []
+    let deleted = false
+    for entry in store.entries {
+        if entry.id == entry_id {
+            deleted = true
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    if deleted {
+        store.entries = move kept
+    }
+    deleted
+}
+
+pub fn ClipboardHistoryStore.clear(mut store: ClipboardHistoryStore, include_pinned: bool) -> u64 {
+    if include_pinned {
+        let removed = store.entries.len()
+        store.entries.clear()
+        return removed
+    }
+    let before = store.entries.len()
+    let kept: Vec<ClipboardEntry> = []
+    for entry in store.entries {
+        if entry.pinned {
+            kept.push(entry.clone())
+        }
+    }
+    let removed = before - kept.len()
+    store.entries = move kept
+    removed
+}
+
+pub fn ClipboardHistoryStore.recent_texts(store: ClipboardHistoryStore, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if limit == 0u64 { return out }
+    for entry in store.entries {
+        if out.len() >= limit { break }
+        out.push(entry.text.clone())
+    }
+    out
+}
+
+priv fn clipboard_preview(text: str) -> str {
+    let single = text
+        .replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", " ")
+        .trim()
+    if count_chars(single) <= PREVIEW_MAX_CHARS {
+        return single
+    }
+    let keep = PREVIEW_MAX_CHARS - 1u64
+    let byte_end: u64 = 0u64
+    let seen: u64 = 0u64
+    while byte_end < single.len() && seen < keep {
+        byte_end += std.text.decode_char(single, byte_end).len
+        seen += 1u64
+    }
+    let out = single[0u64..byte_end].trim()
+    out.push("…")
+    out
+}
+
+priv fn entry_matches_query(entry: ClipboardEntry, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(entry.text).contains(needle)
+        || std.text.ascii_lower_str(entry.app_name).contains(needle)
+}
+
+priv fn entry_to_command_item(entry: ClipboardEntry) -> CommandItem {
+    let subtitle = if !entry.app_name.is_empty() {
+        "${entry.app_name} · ${entry.char_count} chars"
+    } else {
+        "${entry.char_count} chars"
+    }
+    let heading = if !entry.app_name.is_empty() {
+        entry.app_name.clone()
+    } else {
+        "Clipboard"
+    }
+    let keywords = if !entry.app_name.is_empty() {
+        "clip cb clipboard ${entry.app_name}"
+    } else {
+        "clip cb clipboard"
+    }
+    CommandItem {
+        id: "clip:${entry.id}"
+        title: clipboard_preview(entry.text)
+        subtitle
+        keywords
+        icon_path: ""
+        source: .Plugin
+        action: .CopyText { text: entry.text.clone() }
+        badge: if entry.pinned { "PIN" } else { "" }
+        secondary_actions: [
+            PluginSecondaryAction {
+                label: "paste into app"
+                hint: "⇧↵"
+                action: .PasteText { text: entry.text.clone() }
+            },
+            PluginSecondaryAction {
+                label: if entry.pinned { "unpin" } else { "pin" }
+                hint: "⌘P"
+                action: .ClipboardOp { op: "pin", entry_id: entry.id.clone() }
+            },
+            PluginSecondaryAction {
+                label: "delete entry"
+                hint: "⌘⌫"
+                action: .ClipboardOp { op: "delete", entry_id: entry.id.clone() }
+            },
+            PluginSecondaryAction {
+                label: "clear history"
+                hint: ""
+                action: .ClipboardOp { op: "clear", entry_id: "" }
+            },
+        ]
+        detail: .Some(PluginDetail {
+            heading
+            body: entry.text.clone()
+            fields: [
+                PluginDetailField { label: "CHARS", value: "${entry.char_count}" },
+                PluginDetailField { label: "WORDS", value: "${entry.word_count}" },
+                PluginDetailField { label: "LINES", value: "${entry.line_count}" },
+                PluginDetailField { label: "STATE", value: if entry.pinned { "pinned" } else { "recent" } },
+            ]
+        })
+    }
+}
+
+pub fn is_clipboard_history_query(query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    q == "clip" || q == "cb" || q.starts_with("clip ") || q.starts_with("cb ")
+}
+
+pub fn clipboard_history_items(store: ClipboardHistoryStore, query: str) -> Vec<CommandItem> {
+    let lowered = std.text.ascii_lower_str(query.trim())
+    let needle: str = if lowered == "clip" || lowered == "cb" {
+        ""
+    } else if lowered.starts_with("clip ") {
+        lowered[5u64..lowered.len()].trim()
+    } else if lowered.starts_with("cb ") {
+        lowered[3u64..lowered.len()].trim()
+    } else {
+        return []
+    }
+
+    let out: Vec<CommandItem> = []
+    for entry in store.entries {
+        if out.len() >= MAX_CLIPBOARD_RESULTS { break }
+        if entry.pinned && entry_matches_query(entry, needle) {
+            out.push(entry_to_command_item(entry))
+        }
+    }
+    for entry in store.entries {
+        if out.len() >= MAX_CLIPBOARD_RESULTS { break }
+        if !entry.pinned && entry_matches_query(entry, needle) {
+            out.push(entry_to_command_item(entry))
+        }
+    }
+    out
+}

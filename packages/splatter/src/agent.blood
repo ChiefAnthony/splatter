@@ -4,6 +4,7 @@ namespace splatter
 pub enum AiMode {
     Ask
     CreatePlugin
+    EditPlugin
 }
 
 @derive(Copy, Eq, Show)
@@ -41,6 +42,7 @@ pub fn ai_mode_name(mode: AiMode) -> str {
     match mode {
         .Ask => "ask"
         .CreatePlugin => "create_plugin"
+        .EditPlugin => "edit_plugin"
     }
 }
 
@@ -48,6 +50,8 @@ pub fn parse_ai_mode(name: str) -> AiMode {
     let lower = std.text.ascii_lower_str(name.trim())
     if lower == "create_plugin" || lower == "plugin" {
         .CreatePlugin
+    } else if lower == "edit_plugin" || lower == "edit" {
+        .EditPlugin
     } else {
         .Ask
     }
@@ -81,6 +85,9 @@ priv fn detect_special_intent(raw: str, lower: str) -> Option<AiIntent> {
     }
     if strip_prefix_ci(raw, lower, "new plugin ") is .Some(body) {
         return .Some(AiIntent { mode: .CreatePlugin, prompt: body })
+    }
+    if strip_prefix_ci(raw, lower, "edit plugin ") is .Some(body) {
+        return .Some(AiIntent { mode: .EditPlugin, prompt: body })
     }
     if strip_prefix_ci(raw, lower, "plugin ") is .Some(body) {
         return .Some(AiIntent { mode: .CreatePlugin, prompt: body })
@@ -121,6 +128,7 @@ pub fn ai_command_item(intent: AiIntent) -> CommandItem {
     let (id, title, icon) = match intent.mode {
         .Ask => ("builtin:ai:ask", "Ask AI: ${intent.prompt}", "sparkles")
         .CreatePlugin => ("builtin:ai:create_plugin", "Create plugin: ${intent.prompt}", "puzzlepiece.extension")
+        .EditPlugin => ("builtin:ai:edit_plugin", "Edit plugin: ${intent.prompt}", "puzzlepiece.extension")
     }
     CommandItem {
         id
@@ -147,8 +155,65 @@ pub fn build_ask_prompt(question: str) -> str {
     "Answer the following question concisely in plain text suitable for a compact launcher panel. Do not use markdown code fences or bullet clutter. Keep the answer direct and under 8 short lines unless more detail is strictly needed.\n\nQuestion: $question"
 }
 
+pub struct AiPluginArtifact {
+    pub id: str
+    pub plugin_toml: str
+    pub index_ts: str
+    pub tests_json: str
+    pub summary: str = ""
+}
+
+pub fn parse_ai_plugin_artifact(raw: str) -> Result<AiPluginArtifact, str> {
+    let trimmed = raw.trim()
+    let .Ok(start) = try trimmed.find("{") else {
+        return .Err("agent reply did not contain a JSON artifact object")
+    }
+    let .Ok(end) = try trimmed.rfind("}") else {
+        return .Err("agent reply did not contain a closing JSON brace")
+    }
+    if end <= start {
+        return .Err("agent reply JSON bounds invalid")
+    }
+    let slice = trimmed[start..(end + 1u64)]
+    let root = match (try std.json.Value.parse(slice)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("agent reply JSON could not be parsed"),
+    }
+    let id = match root.get_view("id") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let plugin_toml = match root.get_view("plugin_toml") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let index_ts = match root.get_view("index_ts") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let tests_json = match root.get_view("tests_json") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let summary = match root.get_view("summary") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if !valid_plugin_id(id) {
+        return .Err("artifact has missing or invalid plugin id")
+    }
+    if plugin_toml.trim().is_empty() || index_ts.trim().is_empty() || tests_json.trim().is_empty() {
+        return .Err("artifact must include plugin_toml, index_ts, and tests_json")
+    }
+    .Ok(AiPluginArtifact { id, plugin_toml, index_ts, tests_json, summary })
+}
+
 pub fn build_create_plugin_prompt(plugins_dir: str, request: str) -> str {
-    "Create a Splatter plugin in a new subdirectory under $plugins_dir/<plugin-id>/ containing plugin.toml and index.ts.\n\nSplatter plugin contract:\n1. plugin.toml fields: id (lowercase a-z, 0-9, -, _), name, description, entry = \"index.ts\", keyword (optional trigger word), commands (optional space-separated trigger words), timeout_ms = 80, and optional [caps] table with booleans: clipboard_read, clipboard_write, storage, open_url.\n2. index.ts runs in Splatter's sandboxed Psychoscript TypeScript engine with NO imports, NO Node/Bun APIs, and NO network fetch. Standard JS/TS syntax, JSON, Math, RegExp, encodeURIComponent, Date are available.\n3. Injected globals: splatter_query (string), splatter_mode (\"query\" or \"action\"), splatter_action_id (string), splatter_payload (string), and host functions splatter_read_clipboard(), splatter_storage_get(key), splatter_storage_set(key, value) when granted in [caps].\n4. The final expression of index.ts is its return value. When splatter_mode === \"query\", return an array of objects: { id: \"<plugin-id>:<item>\", title: string, subtitle?: string, keywords?: string, action: { kind: \"copy\", text } | { kind: \"open_url\", url } | { kind: \"run\", actionId, payload } }. When splatter_mode === \"action\", return a single action object.\n5. Only request capabilities in [caps] that the plugin actually uses.\n\nAfter writing plugin.toml and index.ts, verify the files exist and reply in 2-4 plain-text lines with the plugin id, trigger keyword/commands, and directory path.\n\nPlugin request: $request"
+    "Generate a Splatter plugin targeting $plugins_dir as a single JSON object on stdout with keys: id, plugin_toml, index_ts, tests_json, summary. Do NOT write files or run shell commands.\n\nSplatter plugin contract:\n1. plugin.toml fields: id (lowercase a-z, 0-9, -, _), name, description, entry = \"index.ts\", keyword, commands, timeout_ms = 80, optional [caps] (clipboard_read, storage, open_url, net_hosts, read_paths, paste_text).\n2. index.ts runs in Splatter's sandboxed Psychoscript TypeScript engine with NO Node/Bun APIs. Curated imports available: splatter/base64, splatter/url, splatter/text, splatter/date, splatter/fuzzy.\n3. Injected globals: splatter_query, splatter_mode (\"query\" | \"action\" | \"operation\"), splatter_action_id, splatter_payload, splatter_config, and capability-gated host calls: splatter_read_clipboard(), splatter_storage_get(key), splatter_storage_set(key, value), splatter_url(url), splatter_http(req), splatter_list_files(dir), splatter_read_file(path).\n4. The final expression is the return value. Query mode returns [{ id: \"<id>:<item>\", title, subtitle?, keywords?, action, actions?, detail? }].\n5. tests_json must be valid JSON {\"fixtures\":[...]} with at least one meaningful assertion (expect_min_items >= 1 or expect_ids).\n\nReturn ONLY the raw JSON object.\n\nPlugin request: $request"
+}
+
+pub fn build_edit_plugin_prompt(plugin_id: str, cur_toml: str, cur_ts: str, cur_tests: str, request: str) -> str {
+    "Edit existing Splatter plugin '$plugin_id'. Return ONLY a single raw JSON object on stdout with keys: id (must remain '$plugin_id'), plugin_toml, index_ts, tests_json, summary. Do NOT write files or run shell commands.\n\nCurrent plugin.toml:\n$cur_toml\n\nCurrent index.ts:\n$cur_ts\n\nCurrent tests.json:\n$cur_tests\n\nEdit request: $request"
 }
 
 pub fn clean_agent_output(raw: str) -> str {
@@ -177,7 +242,7 @@ pub fn ai_action_items(ai: AiState) -> Vec<MenuItem> {
         .Done => {
             let text = if ai.answer.is_empty() { "done" } else { ai.answer.clone() }
             match ai.mode {
-                .CreatePlugin => [
+                .CreatePlugin | .EditPlugin => [
                     MenuItem { label: "back to search", hint: "esc", action: .Noop }
                     MenuItem { label: "copy summary", hint: "↵", action: .CopyText { text } }
                     MenuItem { label: "reload plugins", hint: "", action: .ReloadIndex }

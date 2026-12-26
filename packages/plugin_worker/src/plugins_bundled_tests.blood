@@ -71,7 +71,7 @@ priv layer BundledTestHost: ps.Host needs { BundledHostCtrl } {
         ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
     }
     fn module(name: str) -> ps.ModuleSource {
-        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+        splatter_stdlib_module(name)
     }
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
@@ -486,5 +486,66 @@ test "bundled plugins: scratch-notes add persists to storage, lists newest first
         bundled_expect_text(after_clear[0], "title", "Save note: again")
         bundled_expect_action(after_clear[0], "kind", "run")
         bundled_expect_action(after_clear[0], "actionId", "add")
+    }
+}
+
+priv fn bundled_plugins_root() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("plugins/text-tools/plugin.toml") ?? false {
+        return "plugins"
+    }
+    "../../plugins"
+}
+
+priv fn bundled_visible_plugin_rows(mut reg: PluginRegistry, all_routes: [PluginRoute], query: str) -> Vec<RankedItem> needs { std.sys.Clock, std.sys.Fs } {
+    let selected = select_search_routes(all_routes, RouteSelection { query: query.clone() })
+    let items = reg.query_all(query, "hello", selected)
+    group_search_results(rank_catalog(query, items.view_of(), { _ => 0i64 }, 9u64))
+}
+
+test "phase1: all six bundled visibility probe queries survive routing and ranking" {
+    provide { std.sys.Host } {
+        let errs: Vec<str> = []
+        let routes = discover_routes([bundled_plugins_root()], mut errs)
+        assert errs.is_empty()
+        assert routes.len() == 5u64
+        let reg = PluginRegistry.new()
+        reg.load_routes(routes.view_of())
+        assert reg.errors.is_empty()
+
+        let r_txt = bundled_visible_plugin_rows(mut reg, routes.view_of(), "txt hello")
+        assert r_txt.len() == 8u64
+        assert r_txt[0].item.id == "text-tools:uppercase"
+
+        let r_slug = bundled_visible_plugin_rows(mut reg, routes.view_of(), "slug hello")
+        assert r_slug.len() == 1u64
+        assert r_slug[0].item.id == "dev-ids:slug"
+
+        let r_tok = bundled_visible_plugin_rows(mut reg, routes.view_of(), "token hello")
+        assert r_tok.len() == 2u64
+        assert r_tok[0].item.id == "dev-ids:token"
+
+        let r_255 = bundled_visible_plugin_rows(mut reg, routes.view_of(), "255")
+        let dev_255: u64 = 0u64
+        for r in r_255 {
+            if r.item.id.starts_with("dev-ids:") { dev_255 += 1u64 }
+        }
+        assert dev_255 == 3u64
+        assert r_255[0].item.id == "dev-ids:hex"
+
+        let r_ts = bundled_visible_plugin_rows(mut reg, routes.view_of(), "1700000000")
+        let dev_ts: u64 = 0u64
+        for r in r_ts {
+            if r.item.id.starts_with("dev-ids:") { dev_ts += 1u64 }
+        }
+        assert dev_ts == 4u64
+        assert r_ts[0].item.id == "dev-ids:iso"
+
+        let r_hex = bundled_visible_plugin_rows(mut reg, routes.view_of(), "0xff")
+        let dev_hex: u64 = 0u64
+        for r in r_hex {
+            if r.item.id.starts_with("dev-ids:") { dev_hex += 1u64 }
+        }
+        assert dev_hex == 3u64
+        assert r_hex[0].item.id == "dev-ids:hex"
     }
 }

@@ -160,9 +160,13 @@ pub fn parse_config_toml(text: str) -> SplatterConfig {
     cfg.plugins_dir = doc.get_str("plugins_dir") ?? ""
     cfg.agent_cmd = doc.get_str("agent_cmd") ?? ""
     cfg.agent_model = doc.get_str("agent_model") ?? ""
+    let raw_theme = (doc.get_str("theme") ?? "blood").trim()
+    cfg.theme = if raw_theme.is_empty() { "blood" } else { raw_theme }
     cfg.favorites = config_str_list(doc, "favorites")
     cfg.hidden_apps = config_str_list(doc, "hidden_apps")
+    cfg.disabled_plugins = config_str_list(doc, "disabled_plugins")
     cfg.plugin_clipboard = doc.get_bool("plugin_clipboard") ?? cfg.plugin_clipboard
+    cfg.clipboard_history = doc.get_bool("clipboard_history") ?? cfg.clipboard_history
     cfg.onboarded = doc.get_bool("onboarded") ?? cfg.onboarded
     cfg
 }
@@ -186,9 +190,12 @@ pub fn encode_config_toml(cfg: SplatterConfig) -> str {
     out.push("plugins_dir = ${quote_toml_str(cfg.plugins_dir)}\n")
     out.push("agent_cmd = ${quote_toml_str(cfg.agent_cmd)}\n")
     out.push("agent_model = ${quote_toml_str(cfg.agent_model)}\n")
+    out.push("theme = ${quote_toml_str(cfg.theme)}\n")
     out.push("favorites = ${encode_toml_str_array(cfg.favorites.view_of())}\n")
     out.push("hidden_apps = ${encode_toml_str_array(cfg.hidden_apps.view_of())}\n")
+    out.push("disabled_plugins = ${encode_toml_str_array(cfg.disabled_plugins.view_of())}\n")
     out.push("plugin_clipboard = ${cfg.plugin_clipboard}\n")
+    out.push("clipboard_history = ${cfg.clipboard_history}\n")
     out.push("onboarded = ${cfg.onboarded}\n")
     out
 }
@@ -266,4 +273,21 @@ pub fn clear_hidden_items(mut cfg: SplatterConfig) -> u64 {
     let n = cfg.hidden_apps.len()
     cfg.hidden_apps.clear()
     n
+}
+
+pub fn set_plugin_disabled(mut cfg: SplatterConfig, plugin_id: str, disabled: bool) -> bool {
+    if plugin_id.is_empty() { return false }
+    let has = cfg.disabled_plugins.contains(plugin_id)
+    if disabled {
+        if has { return false }
+        cfg.disabled_plugins.push(plugin_id.clone())
+        return true
+    }
+    if !has { return false }
+    let kept: Vec<str> = []
+    for id in cfg.disabled_plugins {
+        if id != plugin_id { kept.push(id.clone()) }
+    }
+    cfg.disabled_plugins = move kept
+    true
 }

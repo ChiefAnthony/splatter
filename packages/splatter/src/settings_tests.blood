@@ -70,3 +70,124 @@ test "every settings tab draws" {
         assert v.node_count() > 10u64
     }
 }
+
+test "SelectTheme switches active theme, saves once, and updates panel palette" {
+    let app = settings_app()
+    assert app.cfg.theme == "blood"
+    assert app.panel.palette == ThemePalette.blood()
+
+    let fx = update_settings(mut app, .SelectTheme("obsidian"), 1_000)
+    assert fx.save
+    assert app.cfg.theme == "obsidian"
+    assert app.panel.palette == ThemePalette.obsidian()
+
+    let same = update_settings(mut app, .SelectTheme("obsidian"), 1_000)
+    assert !same.save
+    assert app.panel.palette == ThemePalette.obsidian()
+
+    let fx2 = update_settings(mut app, .SelectTheme("bone-amber"), 1_000)
+    assert fx2.save
+    assert app.cfg.theme == "bone-amber"
+    assert app.panel.palette == ThemePalette.bone_amber()
+
+    // Unknown theme falls back to Blood.
+    let fx3 = update_settings(mut app, .SelectTheme("missing-theme"), 1_000)
+    assert fx3.save
+    assert app.cfg.theme == "blood"
+    assert app.panel.palette == ThemePalette.blood()
+}
+
+test "TogglePluginEnabled toggles disabled_plugins and triggers save and reload" {
+    let app = settings_app()
+    assert app.cfg.disabled_plugins.is_empty()
+
+    let fx1 = update_settings(mut app, .TogglePluginEnabled("quick-search"), 1_000)
+    assert fx1.save && fx1.reload
+    assert app.cfg.disabled_plugins == ["quick-search"]
+
+    let fx2 = update_settings(mut app, .TogglePluginEnabled("quick-search"), 1_000)
+    assert fx2.save && fx2.reload
+    assert app.cfg.disabled_plugins.is_empty()
+}
+
+test "ApprovePlugin, RevokePlugin, and RollbackPlugin emit targeted effects" {
+    let app = settings_app()
+    let approve = update_settings(mut app, .ApprovePlugin("weather"), 1_000)
+    assert approve.approve_plugin == "weather"
+    assert approve.reload
+
+    let revoke = update_settings(mut app, .RevokePlugin("weather"), 1_000)
+    assert revoke.revoke_plugin == "weather"
+    assert revoke.reload
+
+    let rollback = update_settings(mut app, .RollbackPlugin("weather"), 1_000)
+    assert rollback.rollback_plugin == "weather"
+    assert rollback.reload
+}
+
+test "InspectPlugin edits and saves plugin settings and secrets and draws Plugins tab" {
+    let app = settings_app()
+    let _ = update_settings(mut app, .SelectTheme("obsidian"), 1_000)
+    let route = PluginRoute {
+        dir: "/tmp/weather"
+        origin: .User
+        pending_approval: true
+        manifest: PluginManifest {
+            id: "weather"
+            name: "Weather"
+            description: "Local forecast"
+            keyword: "wx"
+            caps: PluginCaps {
+                net_hosts: ["api.weather.example"]
+                clipboard_write: true
+                storage: true
+                open_url: true
+                paste_text: true
+                read_paths: ["~/.weather"]
+                secrets: [PluginSecretBinding { key: "api_token", host: "api.weather.example", header: "Authorization" }]
+            }
+            settings: [PluginSettingSpec { key: "units", label: "Units", default_value: "metric", required: true }]
+        }
+    }
+    let routes: Vec<PluginRoute> = [route]
+
+    app.settings.tab = .Plugins
+    let v_list = ui.View.empty<PanelMsg>(SETTINGS_WIDTH, SETTINGS_HEIGHT)
+    v_list.begin()
+    draw_settings(app, routes.view_of(), mut v_list)
+    assert v_list.node_count() > 20u64
+
+    let _ = update_settings(mut app, .InspectPlugin("weather"), 1_000)
+    assert app.settings.selected_plugin_id == "weather"
+    let v_inspect = ui.View.empty<PanelMsg>(SETTINGS_WIDTH, SETTINGS_HEIGHT)
+    v_inspect.begin()
+    draw_settings(app, routes.view_of(), mut v_inspect)
+    assert v_inspect.node_count() > 15u64
+
+    let _ = update_settings(mut app, .EditPluginSetting("units"), 1_000)
+    let _ = update_settings(mut app, .PluginFieldChanged(ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+        text: "imperial"
+    }), 1_000)
+    let save_setting = update_settings(mut app, .SavePluginSetting, 1_000)
+    assert save_setting.save_plugin_setting_plugin == "weather"
+    assert save_setting.save_plugin_setting_key == "units"
+    assert save_setting.save_plugin_setting_val == "imperial"
+    assert app.settings.editing_plugin_key == ""
+
+    let _ = update_settings(mut app, .EditPluginSecret("api_token"), 1_000)
+    let _ = update_settings(mut app, .PluginFieldChanged(ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+        text: "sk-123"
+    }), 1_000)
+    let save_secret = update_settings(mut app, .SavePluginSecret, 1_000)
+    assert save_secret.save_plugin_secret_plugin == "weather"
+    assert save_secret.save_plugin_secret_key == "api_token"
+    assert save_secret.save_plugin_secret_val == "sk-123"
+
+    let del_secret = update_settings(mut app, .DeletePluginSecret("api_token"), 1_000)
+    assert del_secret.delete_plugin_secret_plugin == "weather"
+    assert del_secret.delete_plugin_secret_key == "api_token"
+}

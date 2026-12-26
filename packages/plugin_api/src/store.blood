@@ -1,0 +1,1324 @@
+namespace splatter
+
+priv const MAX_STAGE_FILES: u64 = 32u64
+priv const MAX_STAGE_TOTAL_BYTES: u64 = 1048576u64
+priv const MAX_TREE_DEPTH: u64 = 16u64
+
+@derive(Eq, Show, std.Json)
+pub struct StagedFile {
+    pub rel_path: str
+    pub content: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginRevisionMeta {
+    pub digest: str
+    pub storage_schema: u32 = 0u32
+    pub created_at: str = ""
+    pub source: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginHistory {
+    pub plugin_id: str
+    pub active_digest: str
+    pub revisions: Vec<PluginRevisionMeta> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginTxn {
+    pub op_id: str
+    pub phase: str
+    pub kind: str
+    pub plugin_id: str
+    pub target_digest: str
+    pub prev_digest: str = ""
+    pub stage_dir: str = ""
+    pub created_at: str = ""
+    pub storage_schema: u32 = 0u32
+    pub source: str = ""
+    pub force_storage_restore: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromoteOptions {
+    pub plugins_root: str
+    pub storage_dir: str
+    pub plugin_id: str
+    pub stage_payload_dir: str
+    pub expected_digest: str
+    pub storage_schema: u32 = 0u32
+    pub source: str = ""
+    pub op_id: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromoteResult {
+    pub plugin_id: str
+    pub active_digest: str
+    pub prev_digest: str
+    pub live_dir: str
+    pub revision_dir: str
+    pub storage_snapshotted: bool
+    pub is_update: bool
+    pub recovered_ops: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RollbackOptions {
+    pub plugins_root: str
+    pub storage_dir: str
+    pub plugin_id: str
+    pub target_digest: str = ""
+    pub op_id: str = ""
+    pub force_storage_restore: bool = false
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RollbackResult {
+    pub plugin_id: str
+    pub active_digest: str
+    pub prev_digest: str
+    pub live_dir: str
+    pub storage_restored: bool
+    pub schema_mismatch: bool
+    pub recovered_ops: Vec<str>
+}
+
+priv struct StoreLayout {
+    plugins_root: str
+    storage_dir: str
+    plugin_id: str
+}
+
+priv struct RecoverScope {
+    plugins_root: str
+    storage_dir: str
+    keep_stage_path: str
+}
+
+priv struct RevMaterialize {
+    src_dir: str
+    digest: str
+    tmp_dir: str
+}
+
+priv struct WalkCtx {
+    root_dir: str
+    files: Vec<str> = []
+    total_bytes: u64 = 0u64
+}
+
+priv linear struct StoreLock {
+    fd: std.os.Fd
+    locked: bool
+}
+
+priv fn unlock_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn StoreLock.release(move lk: StoreLock) needs { std.sys.Fs } {
+    let StoreLock { fd, locked } = move lk
+    if locked {
+        let _ = unlock_best_effort(fd)
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn io_err_text(context: str, err: std.sys.IoError) -> str {
+    let msg = std.sys.IoKind.message(err.kind)
+    if err.path.is_empty() {
+        "${context}: ${msg}"
+    } else {
+        "${context} (${err.path}): ${msg}"
+    }
+}
+
+priv fn store_valid_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let b: [u8] = id
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn store_valid_op_id(op_id: str) -> bool {
+    if op_id.is_empty() || op_id.starts_with(".") || op_id.contains("..") {
+        return false
+    }
+    let b: [u8] = op_id
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn store_valid_digest(digest: str) -> bool {
+    digest.len() == 64u64 && std.enc.is_lower_hex(digest)
+}
+
+priv fn validate_stage_rel_path(rel: str) -> Result<(), str> {
+    if rel.is_empty() {
+        return .Err("empty staged file path")
+    }
+    if rel.starts_with("/") || rel.ends_with("/") {
+        return .Err("absolute or trailing-slash path rejected: ${rel}")
+    }
+    if rel.contains("\\") {
+        return .Err("backslash path rejected: ${rel}")
+    }
+    let b: [u8] = rel
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 {
+            return .Err("nul byte in path rejected")
+        }
+    }
+    let parts = rel.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+            return .Err("invalid path segment in staged file: ${rel}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn stage_file_allowed(rel: str, manifest_entry: str) -> bool {
+    if rel == "plugin.toml" || rel == "index.ts" || rel == "index.js" || rel == "tests.json" {
+        return true
+    }
+    !manifest_entry.is_empty() && rel == manifest_entry
+}
+
+priv fn staging_root(plugins_root: str) -> str {
+    std.path.join(plugins_root, ".staging")
+}
+
+priv fn txn_root(plugins_root: str) -> str {
+    std.path.join(plugins_root, ".txn")
+}
+
+priv fn revisions_root(plugins_root: str) -> str {
+    std.path.join(plugins_root, ".revisions")
+}
+
+priv fn StoreLayout.live_dir(s: StoreLayout) -> str {
+    std.path.join(s.plugins_root, s.plugin_id)
+}
+
+priv fn StoreLayout.revisions_dir(s: StoreLayout) -> str {
+    std.path.join(revisions_root(s.plugins_root), s.plugin_id)
+}
+
+priv fn StoreLayout.revision_dir(s: StoreLayout, digest: str) -> str {
+    std.path.join(s.revisions_dir(), digest)
+}
+
+priv fn StoreLayout.storage_snapshots_dir(s: StoreLayout) -> str {
+    std.path.join(s.revisions_dir(), ".storage")
+}
+
+priv fn StoreLayout.storage_snapshot_path(s: StoreLayout, digest: str) -> str {
+    std.path.join(s.storage_snapshots_dir(), "${digest}.kv")
+}
+
+priv fn StoreLayout.live_storage_schema_path(s: StoreLayout) -> str {
+    std.path.join(s.storage_snapshots_dir(), ".live_schema")
+}
+
+priv fn read_live_storage_schema(layout: StoreLayout) -> Option<u32> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(layout.live_storage_schema_path()) ?? return .None
+    let parsed = std.num.parse_u64(text.trim()) ?? return .None
+    .Some(parsed.to_u32())
+}
+
+priv fn read_manifest_storage_schema(dir: str) -> u32 needs { std.sys.Fs } {
+    let manifest_path = std.path.join(dir, "plugin.toml")
+    let text = std.sys.Fs.read_text(manifest_path) ?? return 1u32
+    match (try parse_plugin_manifest(text)) {
+        .Ok(m) => m.storage_schema,
+        .Err(_) => 1u32,
+    }
+}
+
+priv fn write_live_storage_schema(layout: StoreLayout, schema: u32) -> bool needs { std.sys.Fs } {
+    let snap_dir = layout.storage_snapshots_dir()
+    try {
+        std.sys.Fs.make_dir_all(snap_dir)?
+        std.sys.write_text(layout.live_storage_schema_path(), "${schema}")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn StoreLayout.history_path(s: StoreLayout) -> str {
+    std.path.join(s.revisions_dir(), "history.json")
+}
+
+priv fn StoreLayout.live_storage_path(s: StoreLayout) -> str {
+    if s.storage_dir.is_empty() { return "" }
+    std.path.join(s.storage_dir, "${s.plugin_id}.kv")
+}
+
+priv fn sync_dir_best_effort(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn acquire_store_lock(plugins_root: str) -> Result<StoreLock, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(plugins_root)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create plugins_root", e)),
+    }
+    let lock_path = std.path.join(plugins_root, ".lock")
+    let fd = match (try std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(io_err_text("open store lock", e)),
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("store lock path is not a regular file: ${lock_path}")
+            }
+        },
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(io_err_text("stat store lock", e))
+        },
+    }
+    match (try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)) {
+        .Ok(_) => .Ok(StoreLock { fd: move fd, locked: true }),
+        .Err(e) => {
+            let unsupported = match e.kind {
+                .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS,
+                _ => false,
+            }
+            if unsupported {
+                .Ok(StoreLock { fd: move fd, locked: false })
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                .Err(io_err_text("lock store", e))
+            }
+        },
+    }
+}
+
+priv fn walk_plugin_dir(mut ctx: WalkCtx, cur_dir: str, rel_prefix: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > MAX_TREE_DEPTH {
+        return .Err("plugin directory nesting exceeds limit")
+    }
+    let entries = match (try std.sys.Fs.list(cur_dir)) {
+        .Ok(es) => es,
+        .Err(e) => return .Err(io_err_text("list plugin dir", e)),
+    }
+    for entry in entries {
+        if entry.name.is_empty() || entry.name.starts_with(".") {
+            return .Err("dot-entry rejected: ${entry.name}")
+        }
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "${rel_prefix}/${entry.name}"
+        }
+        if entry.kind is std.sys.FileKind.Symlink {
+            return .Err("symlink rejected: ${rel}")
+        }
+        let full = std.path.join(cur_dir, entry.name)
+        let st = match (try std.sys.Fs.lstat(full)) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(io_err_text("lstat entry", e)),
+        }
+        match st.kind {
+            .Symlink => return .Err("symlink rejected: ${rel}"),
+            .Dir => {
+                match walk_plugin_dir(mut ctx, full, rel, depth + 1u64) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            },
+            .File => {
+                if ctx.files.len() >= MAX_STAGE_FILES {
+                    return .Err("plugin tree exceeds max file count (${MAX_STAGE_FILES})")
+                }
+                if st.len > MAX_STAGE_TOTAL_BYTES || ctx.total_bytes + st.len > MAX_STAGE_TOTAL_BYTES {
+                    return .Err("plugin tree exceeds max total size (${MAX_STAGE_TOTAL_BYTES} bytes)")
+                }
+                ctx.total_bytes += st.len
+                ctx.files.push(rel)
+            },
+            .Other => return .Err("non-regular file rejected: ${rel}"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_sorted_tree_files(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .Err("plugin directory path is empty")
+    }
+    let st = match (try std.sys.Fs.lstat(dir)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(io_err_text("lstat plugin dir", e)),
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        return .Err("symlink rejected: ${dir}")
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return .Err("not a directory: ${dir}")
+    }
+    let ctx = WalkCtx { root_dir: dir.clone() }
+    match walk_plugin_dir(mut ctx, dir, "", 0u64) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    ctx.files.sort()
+    .Ok(ctx.files)
+}
+
+pub fn plugin_tree_digest(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let rel_paths = match collect_sorted_tree_files(dir) {
+        .Ok(paths) => paths,
+        .Err(e) => return .Err(e),
+    }
+    let hasher = std.crypto.Sha256.new()
+    let header = std.bytes.Bytes.new()
+    header.push_str("splatter-plugin-tree-v1\n")
+    hasher.update(header.view_of())
+    let total_read: u64 = 0u64
+    let frame = std.bytes.Bytes.new()
+    for rel in rel_paths {
+        let full = std.path.join(dir, rel)
+        let remaining = MAX_STAGE_TOTAL_BYTES - total_read
+        let data = match (try std.sys.Fs.read_regular_bounded_nofollow(full, remaining)) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(io_err_text("read plugin file", e)),
+        }
+        let n = data.len()
+        if total_read + n > MAX_STAGE_TOTAL_BYTES {
+            return .Err("plugin tree exceeds max total size (${MAX_STAGE_TOTAL_BYTES} bytes)")
+        }
+        total_read += n
+        frame.clear()
+        frame.push_str("file")
+        frame.push_byte(0u8)
+        frame.push_u64_le(rel.len())
+        frame.push_str(rel)
+        frame.push_byte(0u8)
+        frame.push_u64_le(n)
+        frame.push_byte(0u8)
+        hasher.update(frame.view_of())
+        hasher.update(data.view_of())
+        frame.clear()
+        frame.push_byte(10u8)
+        hasher.update(frame.view_of())
+    }
+    let raw = hasher.finish()
+    .Ok(std.enc.hex_32(raw))
+}
+
+priv fn copy_plugin_tree(src_dir: str, dst_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let rel_paths = match collect_sorted_tree_files(src_dir) {
+        .Ok(paths) => paths,
+        .Err(e) => return .Err(e),
+    }
+    if std.sys.Fs.exists(dst_dir) ?? false {
+        match (try std.sys.Fs.lstat(dst_dir)) {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    return .Err("destination is a symlink: ${dst_dir}")
+                }
+            },
+            .Err(e) => return .Err(io_err_text("lstat destination", e)),
+        }
+        match (try std.sys.Fs.remove_tree(dst_dir)) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(io_err_text("clean destination dir", e)),
+        }
+    }
+    match (try std.sys.Fs.make_dir_all(dst_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create destination dir", e)),
+    }
+    let total_copied: u64 = 0u64
+    for rel in rel_paths {
+        let src_path = std.path.join(src_dir, rel)
+        let dst_path = std.path.join(dst_dir, rel)
+        let remaining = MAX_STAGE_TOTAL_BYTES - total_copied
+        let data = match (try std.sys.Fs.read_regular_bounded_nofollow(src_path, remaining)) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(io_err_text("read source file", e)),
+        }
+        total_copied += data.len()
+        let parent = std.path.parent(dst_path) ?? ""
+        if !parent.is_empty() && parent != dst_dir {
+            match (try std.sys.Fs.make_dir_all(parent)) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(io_err_text("create parent dir", e)),
+            }
+        }
+        match (try std.sys.Fs.write(dst_path, std.bytes.Bytes.into_vec(move data))) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(io_err_text("write copied file", e)),
+        }
+    }
+    .Ok(())
+}
+
+pub fn plugin_store_import_stage(stage_dir: str, files: Vec<StagedFile>) -> Result<str, str> needs { std.sys.Fs } {
+    if stage_dir.is_empty() {
+        return .Err("stage_dir is empty")
+    }
+    if files.is_empty() {
+        return .Err("stage contains no files")
+    }
+    if files.len() > MAX_STAGE_FILES {
+        return .Err("stage exceeds max file count (${MAX_STAGE_FILES})")
+    }
+    let manifest_entry = ""
+    for f in files {
+        if f.rel_path == "plugin.toml" {
+            match (try parse_plugin_manifest(f.content)) {
+                .Ok(m) => { manifest_entry = m.entry },
+                .Err(e) => return .Err("invalid plugin.toml: ${e}"),
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let total_bytes: u64 = 0u64
+    for f in files {
+        match validate_stage_rel_path(f.rel_path) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        if !seen.insert(f.rel_path.clone()) {
+            return .Err("duplicate staged file: ${f.rel_path}")
+        }
+        if !stage_file_allowed(f.rel_path, manifest_entry) {
+            return .Err("disallowed staged file: ${f.rel_path}")
+        }
+        let n = f.content.len()
+        if n > MAX_STAGE_TOTAL_BYTES || total_bytes + n > MAX_STAGE_TOTAL_BYTES {
+            return .Err("stage exceeds max total size (${MAX_STAGE_TOTAL_BYTES} bytes)")
+        }
+        total_bytes += n
+    }
+    if std.sys.Fs.exists(stage_dir) ?? false {
+        match (try std.sys.Fs.lstat(stage_dir)) {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    return .Err("stage_dir cannot be a symlink: ${stage_dir}")
+                }
+            },
+            .Err(e) => return .Err(io_err_text("lstat stage_dir", e)),
+        }
+        match (try std.sys.Fs.remove_tree(stage_dir)) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(io_err_text("clean stage_dir", e)),
+        }
+    }
+    match (try std.sys.Fs.make_dir_all(stage_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create stage_dir", e)),
+    }
+    for f in files {
+        let dest = std.path.join(stage_dir, f.rel_path)
+        let parent = std.path.parent(dest) ?? ""
+        if !parent.is_empty() && parent != stage_dir {
+            match (try std.sys.Fs.make_dir_all(parent)) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(io_err_text("create stage subdir", e)),
+            }
+        }
+        match (try std.sys.write_text(dest, f.content)) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(io_err_text("write staged file", e)),
+        }
+    }
+    plugin_tree_digest(stage_dir)
+}
+
+priv fn read_history_for_layout(layout: StoreLayout) -> Option<PluginHistory> needs { std.sys.Fs } {
+    let path = layout.history_path()
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    (try std.json.decode<PluginHistory>(text)).ok()
+}
+
+priv fn write_history_for_layout(layout: StoreLayout, history: PluginHistory) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = layout.revisions_dir()
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create revisions dir", e)),
+    }
+    let encoded = std.json.encode<PluginHistory>(history)
+    match (try std.sys.write_text(layout.history_path(), encoded)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(io_err_text("write history.json", e)),
+    }
+}
+
+pub fn plugin_store_history(plugins_root: str, plugin_id: str) -> Option<PluginHistory> needs { std.sys.Fs } {
+    if plugins_root.is_empty() || !store_valid_id(plugin_id) {
+        return .None
+    }
+    let layout = StoreLayout { plugins_root: plugins_root.clone(), storage_dir: "", plugin_id: plugin_id.clone() }
+    read_history_for_layout(layout)
+}
+
+priv fn history_has_digest(history: PluginHistory, digest: str) -> bool {
+    for r in history.revisions {
+        if r.digest == digest { return true }
+    }
+    false
+}
+
+priv fn history_schema_for(history: PluginHistory, digest: str) -> Option<u32> {
+    for r in history.revisions {
+        if r.digest == digest { return .Some(r.storage_schema) }
+    }
+    .None
+}
+
+priv fn history_upsert_at_end(mut history: PluginHistory, move meta: PluginRevisionMeta) {
+    let next: Vec<PluginRevisionMeta> = []
+    for r in history.revisions {
+        if r.digest != meta.digest {
+            next.push(r.clone())
+        }
+    }
+    next.push(move meta)
+    history.revisions = move next
+}
+
+priv fn history_ensure_revision(mut history: PluginHistory, move meta: PluginRevisionMeta) {
+    if !history_has_digest(history, meta.digest) {
+        history.revisions.push(move meta)
+    }
+}
+
+priv fn find_previous_revision_digest(history: PluginHistory, active_digest: str) -> Option<str> {
+    let active_idx: Option<u64> = .None
+    for i in 0u64..history.revisions.len() {
+        if history.revisions[i].digest == active_digest {
+            active_idx = .Some(i)
+        }
+    }
+    if active_idx is .Some(idx) && idx > 0u64 {
+        return .Some(history.revisions[idx - 1u64].digest.clone())
+    }
+    let i = history.revisions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if history.revisions[i].digest != active_digest {
+            return .Some(history.revisions[i].digest.clone())
+        }
+    }
+    .None
+}
+
+priv fn snapshot_storage_if_present(layout: StoreLayout, digest: str, expected_schema: u32) -> Result<bool, str> needs { std.sys.Fs } {
+    if digest.is_empty() { return .Ok(false) }
+    let live_kv = layout.live_storage_path()
+    if live_kv.is_empty() { return .Ok(false) }
+    if !(std.sys.Fs.exists(live_kv) ?? false) {
+        return .Ok(false)
+    }
+    if read_live_storage_schema(layout) is .Some(live_schema) && live_schema != expected_schema {
+        // Live storage was kept from a different schema (e.g. skipped rollback restore);
+        // do not overwrite this revision's snapshot with incompatible schema bytes.
+        return .Ok(false)
+    }
+    let st = match (try std.sys.Fs.lstat(live_kv)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(io_err_text("lstat storage file", e)),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err("plugin storage file is not a regular file: ${live_kv}")
+    }
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(live_kv, MAX_STAGE_TOTAL_BYTES)) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err_text("read storage file", e)),
+    }
+    let snap_dir = layout.storage_snapshots_dir()
+    match (try std.sys.Fs.make_dir_all(snap_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create storage snapshots dir", e)),
+    }
+    let snap_path = layout.storage_snapshot_path(digest)
+    match (try std.sys.Fs.write(snap_path, std.bytes.Bytes.into_vec(move bytes))) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(io_err_text("write storage snapshot", e)),
+    }
+}
+
+priv fn restore_storage_if_present(layout: StoreLayout, digest: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if digest.is_empty() || layout.storage_dir.is_empty() {
+        return .Ok(false)
+    }
+    let snap_path = layout.storage_snapshot_path(digest)
+    if !(std.sys.Fs.exists(snap_path) ?? false) {
+        return .Ok(false)
+    }
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(snap_path, MAX_STAGE_TOTAL_BYTES)) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err_text("read storage snapshot", e)),
+    }
+    match (try std.sys.Fs.make_dir_all(layout.storage_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create storage dir", e)),
+    }
+    let live_kv = layout.live_storage_path()
+    match (try std.sys.Fs.write(live_kv, std.bytes.Bytes.into_vec(move bytes))) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(io_err_text("restore storage file", e)),
+    }
+}
+
+priv fn materialize_revision(layout: StoreLayout, spec: RevMaterialize) -> Result<(), str> needs { std.sys.Fs } {
+    let rev_dir = layout.revision_dir(spec.digest)
+    if std.sys.Fs.exists(rev_dir) ?? false {
+        let actual = match plugin_tree_digest(rev_dir) {
+            .Ok(d) => d,
+            .Err(e) => return .Err("existing revision corrupt (${spec.digest}): ${e}"),
+        }
+        if actual != spec.digest {
+            return .Err("existing revision digest mismatch: expected ${spec.digest}, got ${actual}")
+        }
+        return .Ok(())
+    }
+    match copy_plugin_tree(spec.src_dir, spec.tmp_dir) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let copied_digest = match plugin_tree_digest(spec.tmp_dir) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = remove_tree_quiet(spec.tmp_dir)
+            return .Err(e)
+        },
+    }
+    if copied_digest != spec.digest {
+        let _ = remove_tree_quiet(spec.tmp_dir)
+        return .Err("materialized revision digest mismatch: expected ${spec.digest}, got ${copied_digest}")
+    }
+    let parent = layout.revisions_dir()
+    match (try std.sys.Fs.make_dir_all(parent)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = remove_tree_quiet(spec.tmp_dir)
+            return .Err(io_err_text("create plugin revisions dir", e))
+        },
+    }
+    match (try std.sys.Fs.rename(spec.tmp_dir, rev_dir)) {
+        .Ok(_) => {
+            let _ = sync_dir_best_effort(parent)
+            .Ok(())
+        },
+        .Err(e) => {
+            let _ = remove_tree_quiet(spec.tmp_dir)
+            if (std.sys.Fs.exists(rev_dir) ?? false) {
+                match plugin_tree_digest(rev_dir) {
+                    .Ok(d) if d == spec.digest => return .Ok(()),
+                    _ => {},
+                }
+            }
+            .Err(io_err_text("rename revision into place", e))
+        },
+    }
+}
+
+priv fn write_txn_file(plugins_root: str, txn: PluginTxn) -> Result<str, str> needs { std.sys.Fs } {
+    let dir = txn_root(plugins_root)
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create txn dir", e)),
+    }
+    let path = std.path.join(dir, "${txn.op_id}.json")
+    let encoded = std.json.encode<PluginTxn>(txn)
+    match (try std.sys.write_text(path, encoded)) {
+        .Ok(_) => .Ok(path),
+        .Err(e) => .Err(io_err_text("write txn file", e)),
+    }
+}
+
+priv fn path_contains_keep(candidate: str, keep_path: str) -> bool {
+    if keep_path.is_empty() || candidate.is_empty() {
+        return false
+    }
+    keep_path == candidate || keep_path.starts_with("${candidate}/")
+}
+
+priv fn safe_remove_stage_dir(scope: RecoverScope, stage_dir: str) needs { std.sys.Fs } {
+    if stage_dir.is_empty() || path_contains_keep(stage_dir, scope.keep_stage_path) {
+        return
+    }
+    let sroot = staging_root(scope.plugins_root)
+    let prefix = "${sroot}/"
+    if !stage_dir.starts_with(prefix) || stage_dir.contains("..") {
+        return
+    }
+    if !(std.sys.Fs.exists(stage_dir) ?? false) {
+        return
+    }
+    match (try std.sys.Fs.lstat(stage_dir)) {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                let _ = remove_quiet(stage_dir)
+                return
+            }
+        },
+        .Err(_) => return,
+    }
+    let _ = remove_tree_quiet(stage_dir)
+}
+
+priv fn finish_committed_txn(scope: RecoverScope, txn: PluginTxn) needs { std.sys.Fs } {
+    if !store_valid_id(txn.plugin_id) || !store_valid_digest(txn.target_digest) {
+        return
+    }
+    let layout = StoreLayout {
+        plugins_root: scope.plugins_root.clone()
+        storage_dir: scope.storage_dir.clone()
+        plugin_id: txn.plugin_id.clone()
+    }
+    let history = read_history_for_layout(layout) ?? PluginHistory {
+        plugin_id: txn.plugin_id.clone()
+        active_digest: ""
+    }
+    if txn.kind == "rollback" && !scope.storage_dir.is_empty() {
+        let prev_schema = history_schema_for(history, txn.prev_digest) ?? 0u32
+        let target_schema = history_schema_for(history, txn.target_digest) ?? txn.storage_schema
+        if prev_schema == target_schema || txn.force_storage_restore {
+            if restore_storage_if_present(layout, txn.target_digest) is .Ok(true) {
+                write_live_storage_schema(layout, target_schema)
+            }
+        }
+    }
+    if !txn.prev_digest.is_empty() && store_valid_digest(txn.prev_digest) {
+        let prev_schema_val = read_manifest_storage_schema(layout.revision_dir(txn.prev_digest))
+        history_ensure_revision(mut history, move PluginRevisionMeta {
+            digest: txn.prev_digest.clone()
+            storage_schema: prev_schema_val
+            created_at: txn.created_at.clone()
+            source: "recovered-prev"
+        })
+    }
+    if txn.kind == "rollback" {
+        history_ensure_revision(mut history, move PluginRevisionMeta {
+            digest: txn.target_digest.clone()
+            storage_schema: txn.storage_schema
+            created_at: txn.created_at.clone()
+            source: if txn.source.is_empty() { "rollback" } else { txn.source.clone() }
+        })
+    } else {
+        history_upsert_at_end(mut history, move PluginRevisionMeta {
+            digest: txn.target_digest.clone()
+            storage_schema: txn.storage_schema
+            created_at: txn.created_at.clone()
+            source: txn.source.clone()
+        })
+    }
+    history.active_digest = txn.target_digest.clone()
+    let _ = write_history_for_layout(layout, history)
+}
+
+priv fn recover_unlocked(scope: RecoverScope) -> Vec<str> needs { std.sys.Fs } {
+    let recovered: Vec<str> = []
+    if !(std.sys.Fs.exists(scope.plugins_root) ?? false) {
+        return recovered
+    }
+    let troot = txn_root(scope.plugins_root)
+    if std.sys.Fs.exists(troot) ?? false {
+        let entries = std.sys.Fs.list(troot) ?? []
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        for name in names {
+            if !name.ends_with(".json") { continue }
+            let path = std.path.join(troot, name)
+            let st_ok = match (try std.sys.Fs.lstat(path)) {
+                .Ok(st) => st.kind is std.sys.FileKind.File,
+                .Err(_) => false,
+            }
+            if !st_ok {
+                remove_quiet(path)
+                continue
+            }
+            let text = std.sys.Fs.read_text(path) ?? ""
+            let decoded: Option<PluginTxn> = (try std.json.decode<PluginTxn>(text)).ok()
+            let .Some(txn) = decoded else {
+                remove_quiet(path)
+                recovered.push("corrupt:${name}")
+                continue
+            }
+            let committed = txn.phase == "committed_swap"
+            if !committed && txn.phase == "preparing" && store_valid_id(txn.plugin_id) && store_valid_digest(txn.target_digest) && txn.target_digest != txn.prev_digest {
+                let live_dir = std.path.join(scope.plugins_root, txn.plugin_id)
+                if plugin_tree_digest(live_dir) is .Ok(live_digest) && live_digest == txn.target_digest {
+                    committed = true
+                }
+            }
+            if committed {
+                finish_committed_txn(scope, txn)
+                safe_remove_stage_dir(scope, txn.stage_dir)
+                let _ = remove_quiet(path)
+                recovered.push("committed:${txn.op_id}")
+            } else {
+                safe_remove_stage_dir(scope, txn.stage_dir)
+                let _ = remove_quiet(path)
+                recovered.push("aborted:${txn.op_id}")
+            }
+        }
+    }
+    let sroot = staging_root(scope.plugins_root)
+    if std.sys.Fs.exists(sroot) ?? false {
+        let entries = std.sys.Fs.list(sroot) ?? []
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        for name in names {
+            let child = std.path.join(sroot, name)
+            if path_contains_keep(child, scope.keep_stage_path) {
+                continue
+            }
+            match (try std.sys.Fs.lstat(child)) {
+                .Ok(st) => {
+                    if st.kind is std.sys.FileKind.Symlink {
+                        remove_quiet(child)
+                    } else {
+                        remove_tree_quiet(child)
+                    }
+                    recovered.push("orphan:${name}")
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    recovered
+}
+
+pub fn plugin_store_recover(plugins_root: str, storage_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if plugins_root.is_empty() || !(std.sys.Fs.exists(plugins_root) ?? false) {
+        return []
+    }
+    let lk = match acquire_store_lock(plugins_root) {
+        .Ok(l) => l,
+        .Err(_) => return [],
+    }
+    defer StoreLock.release(move lk)
+    let scope = RecoverScope {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        keep_stage_path: ""
+    }
+    recover_unlocked(scope)
+}
+
+pub fn plugin_store_promote(opts: PromoteOptions) -> Result<PromoteResult, str> needs { std.sys.Fs } {
+    if opts.plugins_root.is_empty() {
+        return .Err("plugins_root is empty")
+    }
+    if !store_valid_id(opts.plugin_id) {
+        return .Err("invalid plugin_id: ${opts.plugin_id}")
+    }
+    if !store_valid_digest(opts.expected_digest) {
+        return .Err("invalid expected_digest: ${opts.expected_digest}")
+    }
+    let now_rfc3339 = if opts.created_at.is_empty() { "0" } else { opts.created_at.clone() }
+    let op_id = if opts.op_id.is_empty() {
+        "promote-${opts.plugin_id}-${opts.expected_digest[0u64..8u64]}"
+    } else {
+        opts.op_id.clone()
+    }
+    if !store_valid_op_id(op_id) {
+        return .Err("invalid op_id: ${op_id}")
+    }
+
+    let lk = match acquire_store_lock(opts.plugins_root) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    defer StoreLock.release(move lk)
+
+    let scope = RecoverScope {
+        plugins_root: opts.plugins_root.clone()
+        storage_dir: opts.storage_dir.clone()
+        keep_stage_path: opts.stage_payload_dir.clone()
+    }
+    let recovered_ops = recover_unlocked(scope)
+
+    let actual_digest = match plugin_tree_digest(opts.stage_payload_dir) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("stage verification failed: ${e}"),
+    }
+    if actual_digest != opts.expected_digest {
+        return .Err("stage digest mismatch: expected ${opts.expected_digest}, got ${actual_digest}")
+    }
+
+    let layout = StoreLayout {
+        plugins_root: opts.plugins_root.clone()
+        storage_dir: opts.storage_dir.clone()
+        plugin_id: opts.plugin_id.clone()
+    }
+    let live_dir = layout.live_dir()
+    let is_update = false
+    if std.sys.Fs.exists(live_dir) ?? false {
+        match (try std.sys.Fs.lstat(live_dir)) {
+            .Ok(st) => {
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    return .Err("live plugin path is not a directory: ${live_dir}")
+                }
+                is_update = true
+            },
+            .Err(e) => return .Err(io_err_text("lstat live plugin dir", e)),
+        }
+    }
+
+    let op_stage_dir = std.path.join(staging_root(opts.plugins_root), op_id)
+    match (try std.sys.Fs.make_dir_all(op_stage_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create op staging dir", e)),
+    }
+
+    let history = read_history_for_layout(layout) ?? PluginHistory {
+        plugin_id: opts.plugin_id.clone()
+        active_digest: ""
+    }
+    let prev_digest = ""
+    let storage_snapshotted = false
+    if is_update {
+        prev_digest = match plugin_tree_digest(live_dir) {
+            .Ok(d) => d,
+            .Err(e) => {
+                if store_valid_digest(history.active_digest) {
+                    history.active_digest.clone()
+                } else {
+                    return .Err("cannot digest existing live plugin: ${e}")
+                }
+            },
+        }
+        let prev_rev_tmp = std.path.join(op_stage_dir, "prev_rev_tmp")
+        match materialize_revision(layout, RevMaterialize { src_dir: live_dir.clone(), digest: prev_digest.clone(), tmp_dir: prev_rev_tmp }) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("snapshot previous live revision failed: ${e}"),
+        }
+        let existing_schema = read_manifest_storage_schema(live_dir)
+        history_ensure_revision(mut history, move PluginRevisionMeta {
+            digest: prev_digest.clone()
+            storage_schema: existing_schema
+            created_at: now_rfc3339.clone()
+            source: "existing-live"
+        })
+        let prev_schema = history_schema_for(history, prev_digest) ?? existing_schema
+        storage_snapshotted = match snapshot_storage_if_present(layout, prev_digest, prev_schema) {
+            .Ok(saved) => saved,
+            .Err(e) => return .Err("snapshot previous storage failed: ${e}"),
+        }
+    }
+
+    let target_rev_tmp = std.path.join(op_stage_dir, "target_rev_tmp")
+    match materialize_revision(layout, RevMaterialize { src_dir: opts.stage_payload_dir.clone(), digest: opts.expected_digest.clone(), tmp_dir: target_rev_tmp }) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("materialize target revision failed: ${e}"),
+    }
+
+    let rev_dir = layout.revision_dir(opts.expected_digest)
+    let live_tmp = std.path.join(op_stage_dir, "live")
+    match copy_plugin_tree(rev_dir, live_tmp) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("prepare disposable live dir failed: ${e}"),
+    }
+    sync_dir_best_effort(op_stage_dir)
+
+    let txn = PluginTxn {
+        op_id: op_id.clone()
+        phase: "preparing"
+        kind: if is_update { "update" } else { "install" }
+        plugin_id: opts.plugin_id.clone()
+        target_digest: opts.expected_digest.clone()
+        prev_digest: prev_digest.clone()
+        stage_dir: op_stage_dir.clone()
+        created_at: now_rfc3339.clone()
+        storage_schema: opts.storage_schema
+        source: opts.source.clone()
+        force_storage_restore: false
+    }
+    let txn_path = match write_txn_file(opts.plugins_root, txn) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+
+    if is_update {
+        match (try std.sys.Fs.exchange(live_tmp, live_dir)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                remove_tree_quiet(op_stage_dir)
+                remove_quiet(txn_path)
+                return .Err(io_err_text("atomic exchange live plugin", e))
+            },
+        }
+    } else {
+        match (try std.sys.Fs.rename(live_tmp, live_dir)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                remove_tree_quiet(op_stage_dir)
+                remove_quiet(txn_path)
+                return .Err(io_err_text("rename live plugin into place", e))
+            },
+        }
+    }
+    sync_dir_best_effort(opts.plugins_root)
+
+    txn.phase = "committed_swap"
+    let _ = write_txn_file(opts.plugins_root, txn)
+
+    history_upsert_at_end(mut history, move PluginRevisionMeta {
+        digest: opts.expected_digest.clone()
+        storage_schema: opts.storage_schema
+        created_at: now_rfc3339
+        source: opts.source.clone()
+    })
+    history.active_digest = opts.expected_digest.clone()
+    match write_history_for_layout(layout, history) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    write_live_storage_schema(layout, opts.storage_schema)
+
+    remove_tree_quiet(op_stage_dir)
+    remove_quiet(txn_path)
+
+    .Ok(PromoteResult {
+        plugin_id: opts.plugin_id.clone()
+        active_digest: opts.expected_digest.clone()
+        prev_digest: prev_digest
+        live_dir: live_dir
+        revision_dir: rev_dir
+        storage_snapshotted: storage_snapshotted
+        is_update: is_update
+        recovered_ops: recovered_ops
+    })
+}
+
+pub fn plugin_store_rollback(opts: RollbackOptions) -> Result<RollbackResult, str> needs { std.sys.Fs } {
+    if opts.plugins_root.is_empty() {
+        return .Err("plugins_root is empty")
+    }
+    if !store_valid_id(opts.plugin_id) {
+        return .Err("invalid plugin_id: ${opts.plugin_id}")
+    }
+    if !opts.target_digest.is_empty() && !store_valid_digest(opts.target_digest) {
+        return .Err("invalid target_digest: ${opts.target_digest}")
+    }
+    let now_rfc3339 = if opts.created_at.is_empty() { "0" } else { opts.created_at.clone() }
+    let op_id = if opts.op_id.is_empty() {
+        "rollback-${opts.plugin_id}"
+    } else {
+        opts.op_id.clone()
+    }
+    if !store_valid_op_id(op_id) {
+        return .Err("invalid op_id: ${op_id}")
+    }
+
+    let lk = match acquire_store_lock(opts.plugins_root) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    defer StoreLock.release(move lk)
+
+    let scope = RecoverScope {
+        plugins_root: opts.plugins_root.clone()
+        storage_dir: opts.storage_dir.clone()
+        keep_stage_path: ""
+    }
+    let recovered_ops = recover_unlocked(scope)
+
+    let layout = StoreLayout {
+        plugins_root: opts.plugins_root.clone()
+        storage_dir: opts.storage_dir.clone()
+        plugin_id: opts.plugin_id.clone()
+    }
+    let .Some(history) = read_history_for_layout(layout) else {
+        return .Err("no revision history for plugin: ${opts.plugin_id}")
+    }
+
+    let prev_digest = history.active_digest.clone()
+    let live_dir = layout.live_dir()
+    let live_exists = std.sys.Fs.exists(live_dir) ?? false
+    if prev_digest.is_empty() && live_exists {
+        if plugin_tree_digest(live_dir) is .Ok(d) {
+            prev_digest = d
+        }
+    }
+
+    let target_digest = if !opts.target_digest.is_empty() {
+        opts.target_digest.clone()
+    } else {
+        match find_previous_revision_digest(history, prev_digest) {
+            .Some(d) => d,
+            .None => return .Err("no previous revision available for plugin: ${opts.plugin_id}"),
+        }
+    }
+    if target_digest == prev_digest {
+        return .Err("plugin ${opts.plugin_id} is already at revision ${target_digest}")
+    }
+
+    let target_rev_dir = layout.revision_dir(target_digest)
+    let verified_target = match plugin_tree_digest(target_rev_dir) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("target revision unavailable (${target_digest}): ${e}"),
+    }
+    if verified_target != target_digest {
+        return .Err("target revision integrity check failed: expected ${target_digest}, got ${verified_target}")
+    }
+
+    let prev_schema = history_schema_for(history, prev_digest) ?? 0u32
+    let target_schema = history_schema_for(history, target_digest) ?? 0u32
+    let schema_mismatch = prev_schema != target_schema
+    let should_restore_storage = !schema_mismatch || opts.force_storage_restore
+
+    let op_stage_dir = std.path.join(staging_root(opts.plugins_root), op_id)
+    match (try std.sys.Fs.make_dir_all(op_stage_dir)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(io_err_text("create rollback staging dir", e)),
+    }
+
+    if live_exists && store_valid_digest(prev_digest) {
+        let prev_rev_tmp = std.path.join(op_stage_dir, "prev_rev_tmp")
+        let _ = materialize_revision(layout, RevMaterialize { src_dir: live_dir.clone(), digest: prev_digest.clone(), tmp_dir: prev_rev_tmp })
+        match snapshot_storage_if_present(layout, prev_digest, prev_schema) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("snapshot current storage before rollback failed: ${e}"),
+        }
+    }
+
+    let live_tmp = std.path.join(op_stage_dir, "live")
+    match copy_plugin_tree(target_rev_dir, live_tmp) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("prepare rollback live dir failed: ${e}"),
+    }
+    sync_dir_best_effort(op_stage_dir)
+
+    let txn = PluginTxn {
+        op_id: op_id.clone()
+        phase: "preparing"
+        kind: "rollback"
+        plugin_id: opts.plugin_id.clone()
+        target_digest: target_digest.clone()
+        prev_digest: prev_digest.clone()
+        stage_dir: op_stage_dir.clone()
+        created_at: now_rfc3339.clone()
+        storage_schema: target_schema
+        source: "rollback"
+        force_storage_restore: opts.force_storage_restore
+    }
+    let txn_path = match write_txn_file(opts.plugins_root, txn) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+
+    if live_exists {
+        match (try std.sys.Fs.exchange(live_tmp, live_dir)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                remove_tree_quiet(op_stage_dir)
+                remove_quiet(txn_path)
+                return .Err(io_err_text("atomic exchange rollback plugin", e))
+            },
+        }
+    } else {
+        match (try std.sys.Fs.rename(live_tmp, live_dir)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                remove_tree_quiet(op_stage_dir)
+                remove_quiet(txn_path)
+                return .Err(io_err_text("rename rollback plugin into place", e))
+            },
+        }
+    }
+    sync_dir_best_effort(opts.plugins_root)
+
+    txn.phase = "committed_swap"
+    let _ = write_txn_file(opts.plugins_root, txn)
+
+    let storage_restored = false
+    if should_restore_storage {
+        storage_restored = match restore_storage_if_present(layout, target_digest) {
+            .Ok(restored) => restored,
+            .Err(e) => return .Err("restore storage snapshot failed: ${e}"),
+        }
+        if storage_restored {
+            write_live_storage_schema(layout, target_schema)
+        }
+    }
+
+    history_ensure_revision(mut history, move PluginRevisionMeta {
+        digest: target_digest.clone()
+        storage_schema: target_schema
+        created_at: now_rfc3339
+        source: "rollback"
+    })
+    history.active_digest = target_digest.clone()
+    match write_history_for_layout(layout, history) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    remove_tree_quiet(op_stage_dir)
+    remove_quiet(txn_path)
+
+    .Ok(RollbackResult {
+        plugin_id: opts.plugin_id.clone()
+        active_digest: target_digest
+        prev_digest: prev_digest
+        live_dir: live_dir
+        storage_restored: storage_restored
+        schema_mismatch: schema_mismatch
+        recovered_ops: recovered_ops
+    })
+}

@@ -1,0 +1,10 @@
+id = "color-studio"
+name = "Color Studio"
+description = "Color swatches, palette grid, RGB/HSL & WCAG contrast"
+entry = "index.ts"
+keyword = "color"
+commands = "color hex palette"
+timeout_ms = 80
+
+[caps]
+clipboard_read = true

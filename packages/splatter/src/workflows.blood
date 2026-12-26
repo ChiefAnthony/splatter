@@ -1,0 +1,363 @@
+namespace splatter
+
+priv const MAX_WORKFLOW_STEPS: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub enum WorkflowInput {
+    Query
+    Clipboard
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkflowOutput {
+    Copy
+    OpenUrl
+    Toast
+}
+
+@derive(Eq, Show)
+pub struct WorkflowStep {
+    pub plugin_id: str
+    pub op_id: str
+}
+
+@derive(Eq, Show)
+pub struct WorkflowSpec {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub keyword: str = ""
+    pub input: WorkflowInput = .Query
+    pub output: WorkflowOutput = .Copy
+    pub steps: Vec<WorkflowStep>
+    pub allow_taint: Vec<str> = []
+}
+
+priv fn parse_workflow_input(doc: toml.Value) -> Result<WorkflowInput, str> {
+    let .Some(val) = doc.get("input") else { return .Ok(.Query) }
+    let toml.Value.Str { v: raw } = val else {
+        return .Err("workflow field 'input' must be a string")
+    }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "query" => .Ok(.Query),
+        "clipboard" => .Ok(.Clipboard),
+        _ => .Err("invalid workflow input '${raw}'"),
+    }
+}
+
+priv fn parse_workflow_output(doc: toml.Value) -> Result<WorkflowOutput, str> {
+    let .Some(val) = doc.get("output") else { return .Ok(.Copy) }
+    let toml.Value.Str { v: raw } = val else {
+        return .Err("workflow field 'output' must be a string")
+    }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "copy" => .Ok(.Copy),
+        "open_url" | "open-url" => .Ok(.OpenUrl),
+        "toast" => .Ok(.Toast),
+        _ => .Err("invalid workflow output '${raw}'"),
+    }
+}
+
+priv fn parse_workflow_allow_taint(doc: toml.Value) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let .Some(val) = doc.get("allow_taint") else { return .Ok(out) }
+    let toml.Value.Array { items } = val else {
+        return .Err("workflow field 'allow_taint' must be an array of strings")
+    }
+    for item in items {
+        let toml.Value.Str { v: raw } = item else {
+            return .Err("workflow 'allow_taint' entries must be strings")
+        }
+        let s = raw.trim()
+        if !s.is_empty() && seen.insert(s.clone()) {
+            out.push(s)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_step_field(step_tbl: toml.Value, primary: str, alias: str, index: u64) -> Result<str, str> {
+    let raw_val = match step_tbl.get(primary) {
+        .Some(v) => Option.Some(v),
+        .None => step_tbl.get(alias),
+    }
+    let .Some(val) = raw_val else {
+        return .Err("workflow step ${index} missing required field '${primary}'")
+    }
+    let toml.Value.Str { v: text } = val else {
+        return .Err("workflow step ${index} field '${primary}' must be a string")
+    }
+    if !valid_plugin_id(text) {
+        return .Err("workflow step ${index} has invalid ${primary} '${text}'")
+    }
+    .Ok(text)
+}
+
+pub fn parse_workflow_toml(toml_text: str) -> Result<WorkflowSpec, str> {
+    let doc = match (try toml.parse(toml_text)) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("invalid workflow TOML: ${e}"),
+    }
+
+    let .Some(id_val) = doc.get("id") else {
+        return .Err("workflow missing required field 'id'")
+    }
+    let toml.Value.Str { v: id } = id_val else {
+        return .Err("workflow field 'id' must be a string")
+    }
+    if !valid_plugin_id(id) {
+        return .Err("invalid workflow id '${id}'")
+    }
+
+    let .Some(name_val) = doc.get("name") else {
+        return .Err("workflow missing required field 'name'")
+    }
+    let toml.Value.Str { v: raw_name } = name_val else {
+        return .Err("workflow field 'name' must be a string")
+    }
+    let name = raw_name.trim()
+    if name.is_empty() {
+        return .Err("workflow field 'name' must not be empty")
+    }
+
+    let description = match doc.get("description") {
+        .Some(v) => {
+            let toml.Value.Str { v: s } = v else {
+                return .Err("workflow field 'description' must be a string")
+            }
+            s.trim()
+        }
+        .None => "",
+    }
+
+    let keyword = match doc.get("keyword") {
+        .Some(v) => {
+            let toml.Value.Str { v: s } = v else {
+                return .Err("workflow field 'keyword' must be a string")
+            }
+            s.trim()
+        }
+        .None => "",
+    }
+
+    let input = parse_workflow_input(doc)?
+    let output = parse_workflow_output(doc)?
+    let allow_taint = parse_workflow_allow_taint(doc)?
+
+    let .Some(steps_val) = doc.get("steps") else {
+        return .Err("workflow must declare between 1 and ${MAX_WORKFLOW_STEPS} steps")
+    }
+    let toml.Value.Array { items: step_items } = steps_val else {
+        return .Err("workflow field 'steps' must be an array of tables")
+    }
+    if step_items.is_empty() {
+        return .Err("workflow must declare at least 1 step")
+    }
+    if step_items.len() > MAX_WORKFLOW_STEPS {
+        return .Err("workflow exceeds maximum of ${MAX_WORKFLOW_STEPS} steps")
+    }
+
+    let steps: Vec<WorkflowStep> = []
+    for i in 0u64..step_items.len() {
+        let item = step_items[i]
+        if !(item is toml.Value.Table { .. }) {
+            return .Err("workflow step ${i} must be a table")
+        }
+        let plugin_id = parse_step_field(item, "plugin_id", "plugin", i)?
+        let op_id = parse_step_field(item, "op_id", "op", i)?
+        steps.push(WorkflowStep { plugin_id, op_id })
+    }
+
+    .Ok(WorkflowSpec {
+        id
+        name
+        description
+        keyword
+        input
+        output
+        steps
+        allow_taint
+    })
+}
+
+pub fn validate_workflow_against_routes(wf: WorkflowSpec, routes: [PluginRoute]) -> Result<(), str> {
+    if wf.steps.is_empty() {
+        return .Err("workflow '${wf.id}': must declare at least 1 step")
+    }
+    if wf.steps.len() > MAX_WORKFLOW_STEPS {
+        return .Err("workflow '${wf.id}': exceeds maximum of ${MAX_WORKFLOW_STEPS} steps")
+    }
+    for step in wf.steps {
+        let found_route = for i in 0u64..routes.len {
+            if routes[i].manifest.id == step.plugin_id {
+                break Option.Some(i)
+            }
+        } else { Option.None }
+        let .Some(idx) = found_route else {
+            return .Err("workflow '${wf.id}': unknown plugin '${step.plugin_id}'")
+        }
+        let has_op = for op in routes[idx].manifest.operations {
+            if op.id == step.op_id { break true }
+        } else { false }
+        if !has_op {
+            return .Err("workflow '${wf.id}': plugin '${step.plugin_id}' does not declare operation '${step.op_id}'")
+        }
+    }
+    .Ok(())
+}
+
+pub fn discover_workflows(workflows_dir: str, routes: [PluginRoute], mut errors: Vec<str>) -> Vec<WorkflowSpec> needs { std.sys.Fs } {
+    let specs: Vec<WorkflowSpec> = []
+    let entries = std.sys.Fs.list(workflows_dir) ?? []
+    let names: Vec<str> = []
+    for child in entries {
+        if !(child.kind is .File | .Symlink) { continue }
+        if child.name.starts_with(".") || !child.name.ends_with(".toml") { continue }
+        names.push(child.name.clone())
+    }
+    names.sort()
+
+    let seen_ids: Set<str> = Set.new<str>()
+    for name in names {
+        let path = std.path.join(workflows_dir, name)
+        let content: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = content else {
+            errors.push("${path}: cannot read workflow file")
+            continue
+        }
+        let wf = match parse_workflow_toml(text) {
+            .Ok(parsed) => parsed,
+            .Err(err) => {
+                errors.push("${path}: ${err}")
+                continue
+            }
+        }
+        if !seen_ids.insert(wf.id.clone()) {
+            errors.push("${path}: duplicate workflow id '${wf.id}'")
+            continue
+        }
+        match validate_workflow_against_routes(wf, routes) {
+            .Ok(()) => specs.push(wf),
+            .Err(err) => errors.push("${path}: ${err}"),
+        }
+    }
+    specs
+}
+
+priv fn merge_provenance(mut prov: Vec<str>, mut seen: Set<str>, incoming: [str]) {
+    for raw in incoming {
+        let label = raw.trim()
+        if !label.is_empty() && seen.insert(label.clone()) {
+            prov.push(label)
+        }
+    }
+}
+
+pub fn run_workflow_pipeline(
+    wf: WorkflowSpec,
+    initial_text: str,
+    initial_prov: Vec<str>,
+    exec_step: (str, str, str, Vec<str>) -> WorkflowStepResult,
+) -> Result<Action, str> {
+    if wf.steps.is_empty() {
+        return .Err("workflow '${wf.id}': must declare at least 1 step")
+    }
+    if wf.steps.len() > MAX_WORKFLOW_STEPS {
+        return .Err("workflow '${wf.id}': exceeds maximum of ${MAX_WORKFLOW_STEPS} steps")
+    }
+
+    let current_text = initial_text.clone()
+    let provenance: Vec<str> = []
+    let seen_prov: Set<str> = Set.new<str>()
+    merge_provenance(mut provenance, mut seen_prov, initial_prov.view_of())
+
+    for step in wf.steps {
+        match exec_step(step.plugin_id, step.op_id, current_text, provenance.clone()) {
+            .Value { text, provenance: step_prov } => {
+                current_text = text.clone()
+                merge_provenance(mut provenance, mut seen_prov, step_prov.view_of())
+            }
+            .Error { code, message } => {
+                return .Err("workflow '${wf.id}' step '${step.plugin_id}.${step.op_id}' failed (${code}): ${message}")
+            }
+        }
+    }
+
+    match wf.output {
+        .Copy => .Ok(Action.CopyText { text: current_text }),
+        .Toast => .Ok(Action.Toast { message: current_text }),
+        .OpenUrl => {
+            let allowed: Set<str> = Set.new<str>()
+            for label in wf.allow_taint {
+                let s = label.trim()
+                if !s.is_empty() {
+                    let _ = allowed.insert(s)
+                }
+            }
+            for label in provenance {
+                if !allowed.contains(label) {
+                    return .Err("workflow '${wf.id}': blocked tainted open_url (unallowed provenance '${label}')")
+                }
+            }
+            if (!current_text.starts_with("https://") && !current_text.starts_with("http://"))
+                || current_text.contains("\r")
+                || current_text.contains("\n")
+            {
+                return .Err("workflow '${wf.id}': open_url requires http:// or https:// URL")
+            }
+            .Ok(Action.OpenUrl { url: current_text })
+        }
+    }
+}
+
+priv fn workflow_matches_query(wf: WorkflowSpec, lower_query: str) -> bool {
+    if lower_query.is_empty() { return true }
+    let kw = std.text.ascii_lower_str(wf.keyword.trim())
+    if !kw.is_empty() {
+        if kw.starts_with(lower_query) { return true }
+        if lower_query.starts_with(kw) {
+            if lower_query.len() == kw.len() { return true }
+            let sep = lower_query.byte(kw.len())
+            if sep == ' ' || sep == '\t' { return true }
+        }
+    }
+    if std.text.ascii_lower_str(wf.id).contains(lower_query) { return true }
+    if std.text.ascii_lower_str(wf.name).contains(lower_query) { return true }
+    std.text.ascii_lower_str(wf.description).contains(lower_query)
+}
+
+pub fn matching_workflows(workflows: [WorkflowSpec], query: str) -> Vec<WorkflowSpec> {
+    let lower_query = std.text.ascii_lower_str(query.trim())
+    let out: Vec<WorkflowSpec> = []
+    for wf in workflows {
+        if workflow_matches_query(wf, lower_query) {
+            out.push(wf.clone())
+        }
+    }
+    out
+}
+
+pub fn workflow_command_items(workflows: [WorkflowSpec], query: str) -> Vec<CommandItem> {
+    let matched = matching_workflows(workflows, query)
+    let items: Vec<CommandItem> = []
+    for wf in matched {
+        let subtitle = if wf.description.is_empty() {
+            "${wf.steps.len()} step workflow"
+        } else {
+            wf.description.clone()
+        }
+        let keywords = "${wf.keyword} ${wf.id} workflow".trim()
+        items.push(CommandItem {
+            id: "workflow:${wf.id}"
+            title: wf.name.clone()
+            subtitle
+            keywords
+            icon_path: "arrow.triangle.branch"
+            source: .Builtin
+            action: .Noop
+            badge: "WORKFLOW"
+        })
+    }
+    items
+}

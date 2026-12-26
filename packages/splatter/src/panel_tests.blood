@@ -353,3 +353,386 @@ test "every row says what kind of item it is" {
     tool.item.subtitle = "UUID v4"
     assert item_kind(tool.item) == "UUID v4"
 }
+
+test "PluginScope enter, dismiss before hiding, LeavePluginScope, and draw_panel" {
+    let s = new_panel_state(SplatterConfig { compact_mode: true })
+    assert is_collapsed(s)
+    enter_plugin_scope(mut s, "scratch-notes", "NOTES", "todo ")
+    assert !is_collapsed(s)
+    assert s.query == "todo "
+    assert s.field.value == "todo "
+    let .Some(sc) = s.scope else { assert false; return }
+    assert sc.plugin_id == "scratch-notes"
+    assert sc.label == "NOTES"
+
+    let v = ui.View.empty<PanelMsg>(PANEL_WIDTH, panel_height_for(s))
+    v.begin()
+    draw_panel(s, mut v)
+    assert v.node_count() > 0u64
+
+    // First Dismiss exits plugin scope without hiding the panel.
+    assert update_panel(mut s, .Dismiss) is .None
+    assert s.scope.is_none()
+    assert s.visible
+    assert s.query == ""
+
+    // Second Dismiss hides the panel.
+    assert update_panel(mut s, .Dismiss) is .None
+    assert !s.visible
+
+    // Re-enter and exit via LeavePluginScope.
+    s.visible = true
+    enter_plugin_scope(mut s, "scratch-notes", "", "")
+    assert s.scope is .Some(sc2) && sc2.label == "scratch-notes"
+    assert update_panel(mut s, .LeavePluginScope) is .None
+    assert s.scope.is_none()
+    assert s.visible
+}
+
+test "Cmd+K menu includes plugin secondary actions" {
+    let s = new_panel_state(SplatterConfig {})
+    let plugin_item = CommandItem {
+        id: "plugin:notes:1"
+        title: "Shopping list"
+        subtitle: "scratch-notes"
+        keywords: "notes"
+        icon_path: ""
+        source: .Plugin
+        action: .CopyText { text: "milk, eggs" }
+        secondary_actions: [
+            PluginSecondaryAction {
+                label: "paste note"
+                hint: "⇧↵"
+                action: .PasteText { text: "milk, eggs" }
+            },
+            PluginSecondaryAction {
+                label: "delete note"
+                hint: "⌘⌫"
+                action: .RunPluginAction { plugin_id: "notes", action_id: "delete", payload: "1" }
+            },
+        ]
+    }
+    set_panel_results(mut s, [RankedItem { item: plugin_item, score: 100, match_positions: [], group: .Plugins }])
+    let items = menu_items(s)
+    assert items.len() == 3u64
+    assert items[0].label == "copy"
+    assert items[1].label == "paste note"
+    assert items[1].hint == "⇧↵"
+    assert items[1].action == .PasteText { text: "milk, eggs" }
+    assert items[2].label == "delete note"
+
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert s.menu_open
+    let _ = update_panel(mut s, .MoveDown)
+    let .Some(act) = update_panel(mut s, .ActivateSelected) else { assert false; return }
+    assert act == .PasteText { text: "milk, eggs" }
+}
+
+test "split detail pane clamps panel height to at least 280pt body and draws cleanly" {
+    let s = new_panel_state(SplatterConfig {})
+    let plain = test_ranked("plugin:a", "Alpha", .CopyText { text: "alpha" })
+    plain.item.source = .Plugin
+    set_panel_results(mut s, [plain.clone()])
+    let without_detail = panel_height_for(s)
+    // SEARCH_H (64) + ROW_H (44) + LIST_PAD_BOTTOM (12) + FOOTER_H (40) = 160
+    assert without_detail == 160.0
+
+    plain.item.detail = .Some(PluginDetail {
+        heading: "Alpha Note"
+        body: "First line of a longer note body that wraps cleanly inside the right-hand detail card."
+        fields: [
+            PluginDetailField { label: "UPDATED", value: "2m ago" },
+            PluginDetailField { label: "TAG", value: "work" },
+        ]
+    })
+    set_panel_results(mut s, [plain])
+    let with_detail = panel_height_for(s)
+    // SEARCH_H (64) + 280 + LIST_PAD_BOTTOM (12) + FOOTER_H (40) = 396
+    assert with_detail == 396.0
+
+    let v = ui.View.empty<PanelMsg>(PANEL_WIDTH, with_detail)
+    v.begin()
+    draw_panel(s, mut v)
+    assert v.node_count() > 15u64
+}
+
+test "panel toast displays in footer without altering height and clears without closing menu" {
+    let s = new_panel_state(SplatterConfig {})
+    set_panel_results(mut s, move three_results())
+    let base_h = panel_height_for(s)
+    show_panel_toast(mut s, "Copied to clipboard", 5_000_000_000u64)
+    assert s.toast is .Some(t) && t.text == "Copied to clipboard" && t.expires_ns == 5_000_000_000u64
+    assert panel_height_for(s) == base_h
+
+    let v = ui.View.empty<PanelMsg>(PANEL_WIDTH, base_h)
+    v.begin()
+    draw_panel(s, mut v)
+    assert v.node_count() > 0u64
+
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert s.menu_open
+    let _ = update_panel(mut s, .ClearToast)
+    assert s.toast.is_none()
+    assert s.menu_open
+}
+
+test "root_panel_style matches Blood palette and non-default themes render cleanly" {
+    let solid_cfg = SplatterConfig { liquid_glass: false }
+    let glass_cfg = SplatterConfig { liquid_glass: true }
+    assert root_panel_style(solid_cfg) == root_panel_style_for(solid_cfg, ThemePalette.blood())
+    assert root_panel_style(glass_cfg) == root_panel_style_for(glass_cfg, ThemePalette.blood())
+    assert root_panel_style_for(solid_cfg, ThemePalette.obsidian()) != root_panel_style(solid_cfg)
+
+    let s = new_panel_state(SplatterConfig { theme: "obsidian" })
+    assert s.palette == ThemePalette.obsidian()
+    set_panel_results(mut s, move three_results())
+    let v = ui.View.empty<PanelMsg>(PANEL_WIDTH, panel_height_for(s))
+    v.begin()
+    draw_panel(s, mut v)
+    assert v.node_count() > 0u64
+}
+
+priv fn sample_form_spec() -> PluginFormSpec {
+    PluginFormSpec {
+        plugin_id: "notes"
+        title: "New Note"
+        submit_label: "create note"
+        action_id: "create_note"
+        fields: [
+            PluginFormField {
+                key: "title"
+                label: "Title"
+                kind: "text"
+                placeholder: "note title"
+                default_value: ""
+                required: true
+            },
+            PluginFormField {
+                key: "folder"
+                label: "Folder"
+                kind: "select"
+                options: ["inbox", "work", "personal"]
+                required: true
+            },
+            PluginFormField {
+                key: "pinned"
+                label: "Pin note"
+                kind: "toggle"
+                default_value: "false"
+            },
+        ]
+    }
+}
+
+test "open_plugin_form initializes fields, navigates, edits, validates, and submits JSON" {
+    let s = new_panel_state(SplatterConfig { compact_mode: true })
+    set_panel_results(mut s, move three_results())
+    let _ = update_panel(mut s, .ToggleMenu)
+    assert s.menu_open
+    s.ai.active = true
+
+    open_plugin_form(mut s, sample_form_spec())
+    assert s.form.active
+    assert !s.menu_open
+    assert !s.ai.active
+    assert !is_collapsed(s)
+    assert s.form.focused == 0u64
+    assert s.form.text_fields.len() == 3u64
+    assert s.form.values.len() == 3u64
+    assert s.form.values[0] == ""
+    assert s.form.values[1] == "inbox"
+    assert s.form.values[2] == "false"
+    assert form_field_id(0u64) == "form_field_0"
+
+    let h = panel_height_for(s)
+    assert h >= 260.0 && h <= PANEL_HEIGHT
+
+    // Navigating wraps through fields + submit CTA (0 -> 1 -> 2 -> 3 -> 0).
+    let _ = update_panel(mut s, .FormNextField)
+    assert s.form.focused == 1u64
+    let _ = update_panel(mut s, .FormStepOption(true))
+    assert s.form.values[1] == "work"
+    let _ = update_panel(mut s, .FormStepOption(true))
+    assert s.form.values[1] == "personal"
+    let _ = update_panel(mut s, .FormStepOption(true))
+    assert s.form.values[1] == "inbox"
+    let _ = update_panel(mut s, .FormStepOption(false))
+    assert s.form.values[1] == "personal"
+    let _ = update_panel(mut s, .FormSelectOption(1u64, "work"))
+    assert s.form.values[1] == "work"
+
+    // Move to toggle field and toggle via ActivateSelected and FormToggle.
+    let _ = update_panel(mut s, .MoveDown)
+    assert s.form.focused == 2u64
+    assert update_panel(mut s, .ActivateSelected) is .None
+    assert s.form.values[2] == "true"
+    let _ = update_panel(mut s, .FormToggle(2u64))
+    assert s.form.values[2] == "false"
+    let _ = update_panel(mut s, .FormToggle(2u64))
+    assert s.form.values[2] == "true"
+
+    // Move to submit button, wrap around, and step backward.
+    let _ = update_panel(mut s, .FormNextField)
+    assert s.form.focused == 3u64
+    let _ = update_panel(mut s, .FormNextField)
+    assert s.form.focused == 0u64
+    let _ = update_panel(mut s, .FormPrevField)
+    assert s.form.focused == 3u64
+
+    // Submitting with empty required title fails validation and focuses field 0.
+    let failed = update_panel(mut s, .FormSubmit)
+    assert failed is .None
+    assert s.form.active
+    assert s.form.focused == 0u64
+    assert s.form.error == "Title is required"
+
+    // Render with validation error and check form_field_0 is registered at its full ui.Id path.
+    let v_err = ui.View.empty<PanelMsg>(PANEL_WIDTH, panel_height_for(s))
+    v_err.begin()
+    draw_panel(s, mut v_err)
+    assert v_err.node_count() > 10u64
+    let expected_form_id = ui.key("panel_root")
+        .child("panel")
+        .child("results")
+        .child("form_scroll")
+        .child("form_fields")
+        .child("form_row_0")
+        .child(form_field_id(0u64))
+    let matched_form_field = false
+    for f in v_err.fields {
+        if f.id == expected_form_id {
+            matched_form_field = true
+        }
+    }
+    assert matched_form_field
+
+    // Edit field 0 with quotes to verify JSON escaping.
+    let ch = ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+        text: "Blood \"v1\""
+    }
+    let _ = update_panel(mut s, .FormFieldChanged(0u64, move ch))
+    assert s.form.values[0] == "Blood \"v1\""
+    assert s.form.error == ""
+
+    // Focus submit and activate -> returns RunPluginAction with JSON payload and provenance ["form"].
+    let _ = update_panel(mut s, .FormFocus(3u64))
+    assert s.form.focused == 3u64
+    let v_sub = ui.View.empty<PanelMsg>(PANEL_WIDTH, panel_height_for(s))
+    v_sub.begin()
+    draw_panel(s, mut v_sub)
+    assert v_sub.node_count() > 10u64
+
+    let .Some(act) = update_panel(mut s, .ActivateSelected) else { assert false; return }
+    assert !s.form.active
+    let Action.RunPluginAction { plugin_id, action_id, payload, provenance } = act else { assert false; return }
+    assert plugin_id == "notes"
+    assert action_id == "create_note"
+    assert provenance == ["form"]
+    let .Ok(parsed) = try std.json.Value.parse(payload) else { assert false; return }
+    assert parsed.get_view("title") is .Some(tv) && tv.as_str() is .Some(ts) && ts == "Blood \"v1\""
+    assert parsed.get_view("folder") is .Some(fv) && fv.as_str() is .Some(fs) && fs == "work"
+    assert parsed.get_view("pinned") is .Some(pv) && pv.as_bool() is .Some(pb) && pb
+}
+
+test "Dismiss closes active plugin form without hiding panel" {
+    let s = new_panel_state(SplatterConfig {})
+    open_plugin_form(mut s, sample_form_spec())
+    assert s.form.active
+    assert s.visible
+
+    assert update_panel(mut s, .Dismiss) is .None
+    assert !s.form.active
+    assert s.visible
+
+    assert update_panel(mut s, .Dismiss) is .None
+    assert !s.visible
+}
+
+priv fn grid_swatch_item(id: str, title: str, rgb: Option<u32>, badge: str) -> RankedItem {
+    let item = CommandItem {
+        id: id.clone()
+        title: title.clone()
+        subtitle: badge.clone()
+        keywords: "color"
+        icon_path: ""
+        source: .Plugin
+        action: .CopyText { text: badge.clone() }
+        badge: badge.clone()
+        layout: "grid"
+        swatch_rgb: rgb
+    }
+    RankedItem { item, score: 100, match_positions: [], group: .Plugins }
+}
+
+test "is_grid_results, grid navigation, panel_height_for, swatches, and detail hero" {
+    let s = new_panel_state(SplatterConfig {})
+    assert !is_grid_results(s)
+
+    set_panel_results(mut s, move three_results())
+    assert !is_grid_results(s)
+
+    let grid_items: Vec<RankedItem> = [
+        grid_swatch_item("c1", "Blood Crimson", .Some(0xDC1F3Au32), "#DC1F3A"),
+        grid_swatch_item("c2", "Bone", .Some(0xEFEEE9u32), "#EFEEE9"),
+        grid_swatch_item("c3", "Gold", .Some(0xD1BC8Cu32), "#D1BC8C"),
+        grid_swatch_item("c4", "Glyph Card", .None, "HEX"),
+    ]
+    set_panel_results(mut s, move grid_items)
+    assert is_grid_results(s)
+
+    // 4 items in 3 cols = 2 rows: SEARCH_H(64) + 2*108 + 8 + LIST_PAD_BOTTOM(12) + FOOTER_H(40) = 340
+    let full_h = panel_height_for(s)
+    assert full_h == 340.0
+
+    // Grid MoveLeft/MoveRight wrap through items.
+    let _ = update_panel(mut s, .MoveRight)
+    assert s.selected == 1u64
+    let _ = update_panel(mut s, .MoveLeft)
+    assert s.selected == 0u64
+    let _ = update_panel(mut s, .MoveLeft)
+    assert s.selected == 3u64
+    let _ = update_panel(mut s, .MoveRight)
+    assert s.selected == 0u64
+
+    let v_grid = ui.View.empty<PanelMsg>(PANEL_WIDTH, full_h)
+    v_grid.begin()
+    draw_panel(s, mut v_grid)
+    assert v_grid.node_count() > 20u64
+
+    // Attach detail with swatch_rgb, hero, and swatches -> split view (2 cols -> 2 rows, clamped >= 280pt body).
+    s.results[0].item.detail = .Some(PluginDetail {
+        heading: "Blood Crimson"
+        hero: "#DC1F3A"
+        body: "Primary Blood-lang accent color."
+        swatch_rgb: .Some(0xDC1F3Au32)
+        swatches: [
+            PluginSwatch { label: "500", hex: "#DC1F3A", rgb: 0xDC1F3Au32 },
+            PluginSwatch { label: "STAMP", hex: "#E62641", rgb: 0xE62641u32 },
+            PluginSwatch { label: "", hex: "#3A0D16", rgb: 0x3A0D16u32 },
+        ]
+        fields: [
+            PluginDetailField { label: "RGB", value: "220, 31, 58" },
+            PluginDetailField { label: "HSL", value: "351, 75%, 49%" },
+        ]
+    })
+    let split_h = panel_height_for(s)
+    // SEARCH_H(64) + max(2*108+8, 280) + LIST_PAD_BOTTOM(12) + FOOTER_H(40) = 396
+    assert split_h == 396.0
+
+    let v_split = ui.View.empty<PanelMsg>(PANEL_WIDTH, split_h)
+    v_split.begin()
+    draw_panel(s, mut v_split)
+    assert v_split.node_count() > 30u64
+
+    // Standard list row with swatch_rgb renders cleanly and is not grid.
+    let row_item = test_ranked("swatch:row", "Crimson", .CopyText { text: "#DC1F3A" })
+    row_item.item.swatch_rgb = .Some(0xDC1F3Au32)
+    set_panel_results(mut s, [row_item])
+    assert !is_grid_results(s)
+    let v_row = ui.View.empty<PanelMsg>(PANEL_WIDTH, panel_height_for(s))
+    v_row.begin()
+    draw_panel(s, mut v_row)
+    assert v_row.node_count() > 10u64
+}

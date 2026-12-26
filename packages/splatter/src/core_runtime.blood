@@ -17,6 +17,9 @@ pub struct CoreApp {
     pub background_app_ids: Vec<str> = []
     pub running_app_ids: Vec<str> = []
     pub plugin_items: Vec<CommandItem>
+    pub workflows: Vec<WorkflowSpec> = []
+    pub clipboard_history: ClipboardHistoryStore = ClipboardHistoryStore {}
+    pub clipboard_history_path: str = ""
     pub frecency: FrecencyStore
     pub panel: PanelState
     pub settings: SettingsState = SettingsState {}
@@ -96,6 +99,7 @@ pub fn sync_panel_theme(mut app: CoreApp) {
     app.panel.glass_tint_rgb = app.cfg.glass_tint_rgb
     app.panel.glass_tint_alpha = app.cfg.glass_tint_alpha
     app.panel.agent_model = app.cfg.agent_model.clone()
+    app.panel.palette = resolve_theme(app.settings.available_themes.view_of(), app.cfg.theme)
 }
 
 pub fn new_core_app_with(
@@ -192,12 +196,33 @@ pub fn rebuild_results(mut app: CoreApp, now_ts: u64) {
         set_panel_results(mut app.panel, move only)
         return
     }
+    if is_clipboard_history_query(app.panel.query) {
+        let clip_items = clipboard_history_items(app.clipboard_history, app.panel.query)
+        let ranked_clips: Vec<RankedItem> = []
+        let cap = std.num.min<u64>(clip_items.len(), app.cfg.max_results)
+        for i in 0u64..cap {
+            ranked_clips.push(RankedItem {
+                item: clip_items[i].clone()
+                score: 1000i64 - i.to_i64()
+                match_positions: []
+                group: .Plugins
+            })
+        }
+        set_panel_results(mut app.panel, move ranked_clips)
+        return
+    }
     let catalog: Vec<CommandItem> = core_builtins()
     for item in app.app_items {
         catalog.push(item.clone())
     }
     for item in app.plugin_items {
         catalog.push(item.clone())
+    }
+    for wf_item in workflow_command_items(app.workflows.view_of(), app.panel.query) {
+        catalog.push(wf_item.clone())
+    }
+    for clip_item in clipboard_history_items(app.clipboard_history, app.panel.query) {
+        catalog.push(clip_item.clone())
     }
     let opts = SearchOptions {
         compact_mode: app.cfg.compact_mode
@@ -297,6 +322,46 @@ pub fn execute_core_action(
                 let _ = restore_frontmost_app(app.prev_pid)
             }
         }
+        .PasteText { text } => {
+            hide_core_panel(mut app.panel)
+            let rc = paste_text(app.prev_pid, text)
+            if rc == -2i32 {
+                show_panel_toast(mut app.panel, "Copied (enable Accessibility for paste)", 0u64)
+            }
+        }
+        .EnterPlugin { plugin_id, prefix } => {
+            enter_plugin_scope(mut app.panel, plugin_id, plugin_id, prefix)
+            rebuild_results(mut app, now_ts)
+        }
+        .OpenForm { form } => {
+            open_plugin_form(mut app.panel, form)
+        }
+        .ClipboardOp { op, entry_id } => {
+            let msg: str = if op == "pin" {
+                let _ = app.clipboard_history.toggle_pin(entry_id)
+                "Updated clipboard pin"
+            } else if op == "delete" {
+                let _ = app.clipboard_history.delete_entry(entry_id)
+                "Deleted clipboard entry"
+            } else if op == "clear" {
+                let n = app.clipboard_history.clear(false)
+                if n == 0u64 { "No unpinned entries to clear" } else { "Cleared ${n} clipboard entries" }
+            } else {
+                ""
+            }
+            if !app.clipboard_history_path.is_empty() {
+                if save_clipboard_history(app.clipboard_history_path, app.clipboard_history) {
+                    let _ = chmod_0600(app.clipboard_history_path)
+                }
+            }
+            rebuild_results(mut app, now_ts)
+            if !msg.is_empty() {
+                show_panel_toast(mut app.panel, msg, 0u64)
+            }
+        }
+        .Toast { message } => {
+            show_panel_toast(mut app.panel, message, 0u64)
+        }
         .OpenSettings => {
             open_settings(mut app.settings)
             hide_core_panel(mut app.panel)
@@ -345,7 +410,7 @@ pub fn execute_core_action(
             }
             hide_core_panel(mut app.panel)
         }
-        .RunPluginAction { plugin_id, action_id, payload } => {
+        .RunPluginAction { plugin_id, action_id, payload, .. } => {
             record_item_use(mut app, "plugin:$plugin_id:$action_id", now_ts)
             on_plugin_action(plugin_id, action_id, payload)
             hide_core_panel(mut app.panel)

@@ -12,6 +12,10 @@ extern service SplatterMacSys {
     fn open_url_chrome(url: [u8]) -> i32 = "splatter_mac_open_url_chrome"
     fn copy_text(text: [u8]) -> i32 = "splatter_mac_copy_text"
     fn read_clipboard(mut out_buf: [u8]) -> i64 = "splatter_mac_read_clipboard"
+    fn clipboard_change_count() -> i64 = "splatter_mac_clipboard_change_count"
+    fn clipboard_is_concealed() -> i32 = "splatter_mac_clipboard_is_concealed"
+    fn frontmost_app_name(mut out_buf: [u8]) -> i64 = "splatter_mac_frontmost_app_name"
+    fn chmod_0600(path: [u8]) -> i32 = "splatter_mac_chmod_0600"
     fn bundle_plugins_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_plugins_dir"
     fn bundle_assets_dir(mut out_buf: [u8]) -> i64 = "splatter_mac_bundle_assets_dir"
     fn open_file(path: [u8]) -> i32 = "splatter_mac_open_file"
@@ -38,6 +42,7 @@ extern service SplatterMacSys {
     fn system_hotkey_on(key_code: i32, mods: i32) -> i32 = "splatter_mac_system_hotkey_on"
     fn open_spotlight_settings() = "splatter_mac_open_spotlight_settings"
     fn login_set(on: i32) -> i32 = "splatter_mac_login_set"
+    fn open_login_settings() = "splatter_mac_open_login_settings"
     fn agent_available(cmd: [u8]) -> i32 = "splatter_mac_agent_available"
     fn agent_start(cmd: [u8], model: [u8], cwd: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start"
     fn agent_poll() -> i32 = "splatter_mac_agent_poll"
@@ -56,6 +61,18 @@ extern service SplatterMacSys {
     fn opencode_status() -> i32 = "splatter_mac_opencode_status"
     fn opencode_size() -> i64 = "splatter_mac_opencode_size"
     fn opencode_take(mut dst: [u8]) -> i32 = "splatter_mac_opencode_take"
+    fn secret_set(svc: [u8], acct: [u8], val: [u8]) -> i32 = "splatter_mac_secret_set"
+    fn secret_get(svc: [u8], acct: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_secret_get"
+    fn secret_delete(svc: [u8], acct: [u8]) -> i32 = "splatter_mac_secret_delete"
+    fn secret_list(svc: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_secret_list"
+    fn read_secret_stdin(prompt: [u8], mut out_buf: [u8]) -> i64 = "splatter_mac_read_secret_stdin"
+    fn paste_text(target_pid: i32, text: [u8]) -> i32 = "splatter_mac_paste_text"
+    fn net_worker_submit(request: [u8]) -> i32 = "splatter_mac_net_worker_submit"
+    fn net_worker_cancel() -> i32 = "splatter_mac_net_worker_cancel"
+    fn net_worker_size(wait_ms: i32) -> i64 = "splatter_mac_net_worker_size"
+    fn net_worker_take(mut result: [u8]) -> i32 = "splatter_mac_net_worker_take"
+    fn net_cache_clear() -> i32 = "splatter_mac_net_cache_clear"
+    fn agent_start_isolated(cmd: [u8], model: [u8], stage_dir: [u8], prompt: [u8]) -> i32 = "splatter_mac_agent_start_isolated"
 }
 
 pub fn sound_open(dir: str) -> bool needs { SplatterMacSys } {
@@ -82,14 +99,29 @@ pub fn system_hotkey_on(hk: HotkeySpec) -> bool needs { SplatterMacSys } {
 
 pub fn open_spotlight_settings() needs { SplatterMacSys } { SplatterMacSys.open_spotlight_settings() }
 
+@derive(Copy, Eq, Show)
+pub enum LoginSetResult {
+    Ok
+    RequiresApproval
+    Failed
+}
+
 pub fn login_enabled() -> bool needs { SplatterMacSys } {
     SplatterMacSys.login_enabled() == 1i32
 }
 
-/// False when macOS refused the change.
-pub fn login_set(on: bool) -> bool needs { SplatterMacSys } {
-    SplatterMacSys.login_set(if on { 1i32 } else { 0i32 }) == 1i32
+pub fn login_set(on: bool) -> LoginSetResult needs { SplatterMacSys } {
+    let rc = SplatterMacSys.login_set(if on { 1i32 } else { 0i32 })
+    if rc == 1i32 {
+        .Ok
+    } else if rc == 2i32 {
+        .RequiresApproval
+    } else {
+        .Failed
+    }
 }
+
+pub fn open_login_settings() needs { SplatterMacSys } { SplatterMacSys.open_login_settings() }
 
 @derive(Eq, Show)
 pub struct AppBundleMeta {
@@ -477,4 +509,134 @@ pub fn opencode_take_reply() -> Option<OpenCodeApiReply> needs { SplatterMacSys 
     if SplatterMacSys.opencode_take(mut dst) != 1i32 { return .None }
     let output = (try raw.to_str()).ok() ?? ""
     .Some(OpenCodeApiReply { tag, exit_code, output })
+}
+
+priv const SECRET_INITIAL_BYTES: u64 = 256u64
+priv const SECRET_MAX_BYTES: u64 = 65536u64
+priv const SECRET_STDIN_BYTES: u64 = 16384u64
+
+pub fn secret_set(service: str, account: str, value: str) -> bool needs { SplatterMacSys } {
+    if service.is_empty() || account.is_empty() { return false }
+    SplatterMacSys.secret_set(service, account, value) == 1i32
+}
+
+pub fn secret_get(service: str, account: str) -> Option<str> needs { SplatterMacSys } {
+    if service.is_empty() || account.is_empty() { return .None }
+    let cap: u64 = SECRET_INITIAL_BYTES
+    while cap <= SECRET_MAX_BYTES {
+        let raw = std.bytes.Bytes.zeroed(cap)
+        let dst: [u8] = raw.slice_mut(0u64, cap)
+        let n: i64 = SplatterMacSys.secret_get(service, account, mut dst)
+        if n == ERR_OVERFLOW {
+            cap = cap * 2u64
+            continue
+        }
+        if n < 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        if len > cap { return .None }
+        if len == 0u64 { return .Some("") }
+        let bytes: [u8] = raw.view_range(0u64, len)
+        let text: str = (try std.bytes.to_str(bytes)).ok() ?? return .None
+        return .Some(move text)
+    }
+    .None
+}
+
+pub fn secret_delete(service: str, account: str) -> bool needs { SplatterMacSys } {
+    if service.is_empty() || account.is_empty() { return false }
+    SplatterMacSys.secret_delete(service, account) == 1i32
+}
+
+pub fn secret_list(service: str) -> Vec<str> needs { SplatterMacSys } {
+    if service.is_empty() { return [] }
+    let cap: u64 = 512u64
+    while cap <= SECRET_MAX_BYTES {
+        let raw = std.bytes.Bytes.zeroed(cap)
+        let dst: [u8] = raw.slice_mut(0u64, cap)
+        let n: i64 = SplatterMacSys.secret_list(service, mut dst)
+        if n == ERR_OVERFLOW {
+            cap = cap * 2u64
+            continue
+        }
+        if n <= 0i64 { return [] }
+        let len: u64 = n.to_u64()
+        if len > cap { return [] }
+        let bytes: [u8] = raw.view_range(0u64, len)
+        let text: str = (try std.bytes.to_str(bytes)).ok() ?? return []
+        let out: Vec<str> = []
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+        }
+        return out
+    }
+    []
+}
+
+pub fn read_secret_stdin(prompt: str) -> Option<str> needs { SplatterMacSys } {
+    let raw = std.bytes.Bytes.zeroed(SECRET_STDIN_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, SECRET_STDIN_BYTES)
+    let n: i64 = SplatterMacSys.read_secret_stdin(prompt, mut dst)
+    if n < 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > SECRET_STDIN_BYTES { return .None }
+    if len == 0u64 { return .Some("") }
+    let bytes: [u8] = raw.view_range(0u64, len)
+    (try std.bytes.to_str(bytes)).ok()
+}
+
+/// Returns 1 on paste, -2 if copied to pasteboard but Accessibility permission is needed, 0 on failure.
+pub fn paste_text(target_pid: i32, text: str) -> i32 needs { SplatterMacSys } {
+    if target_pid <= 0i32 { return 0i32 }
+    SplatterMacSys.paste_text(target_pid, text)
+}
+
+pub fn net_worker_submit(request: str) -> i32 needs { SplatterMacSys } {
+    if request.is_empty() { return -1i32 }
+    SplatterMacSys.net_worker_submit(request)
+}
+
+pub fn net_worker_cancel() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.net_worker_cancel() == 1i32
+}
+
+pub fn net_worker_size(wait_ms: i32) -> i64 needs { SplatterMacSys } {
+    SplatterMacSys.net_worker_size(wait_ms)
+}
+
+pub fn net_worker_take(mut dst: [u8]) -> bool needs { SplatterMacSys } {
+    SplatterMacSys.net_worker_take(mut dst) == 1i32
+}
+
+pub fn net_cache_clear() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.net_cache_clear() == 1i32
+}
+
+pub fn agent_start_isolated(cmd: str, model: str, stage_dir: str, prompt: str) -> i32 needs { SplatterMacSys } {
+    if stage_dir.is_empty() || prompt.is_empty() { return -1i32 }
+    SplatterMacSys.agent_start_isolated(cmd, model, stage_dir, prompt)
+}
+
+pub fn clipboard_change_count() -> i64 needs { SplatterMacSys } {
+    SplatterMacSys.clipboard_change_count()
+}
+
+pub fn clipboard_is_concealed() -> bool needs { SplatterMacSys } {
+    SplatterMacSys.clipboard_is_concealed() == 1i32
+}
+
+pub fn frontmost_app_name() -> str needs { SplatterMacSys } {
+    let raw = std.bytes.Bytes.zeroed(1024u64)
+    let dst: [u8] = raw.slice_mut(0u64, 1024u64)
+    let n: i64 = SplatterMacSys.frontmost_app_name(mut dst)
+    if n <= 0i64 { return "" }
+    let len: u64 = n.to_u64()
+    if len > 1024u64 { return "" }
+    let bytes: [u8] = raw.view_range(0u64, len)
+    (try std.bytes.to_str(bytes)).ok() ?? ""
+}
+
+pub fn chmod_0600(path: str) -> bool needs { SplatterMacSys } {
+    if path.is_empty() { return false }
+    SplatterMacSys.chmod_0600(path) == 1i32
 }

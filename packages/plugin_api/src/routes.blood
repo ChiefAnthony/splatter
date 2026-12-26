@@ -1,9 +1,12 @@
 namespace splatter
 
-@derive(std.Json)
+@derive(Eq, Show, std.Json)
 pub struct PluginRoute {
     pub dir: str
     pub manifest: PluginManifest
+    pub origin: PluginOrigin = .User
+    pub digest: str = ""
+    pub pending_approval: bool = false
 }
 
 pub fn route_contains(routes: [PluginRoute], manifest: PluginManifest) -> bool {
@@ -11,29 +14,6 @@ pub fn route_contains(routes: [PluginRoute], manifest: PluginManifest) -> bool {
         if route.manifest == manifest { return true }
     }
     false
-}
-
-pub fn discover_routes(dirs: [str], mut errors: Vec<str>) -> Vec<PluginRoute> needs { std.sys.Fs } {
-    let routes: Vec<PluginRoute> = []
-    for root in dirs {
-        let entries = std.sys.Fs.list(root) ?? []
-        for child in entries {
-            if !(child.kind is .Dir | .Symlink) { continue }
-            let dir = std.path.join(root, child.name)
-            let path = std.path.join(dir, "plugin.toml")
-            if !(std.sys.Fs.exists(path) ?? false) { continue }
-            let content: Option<str> = try std.sys.Fs.read_text(path)
-            let .Some(text) = content else {
-                errors.push("${dir}: cannot read plugin.toml")
-                continue
-            }
-            match (try parse_plugin_manifest(text)) {
-                .Ok(manifest) => routes.push(PluginRoute { dir, manifest }),
-                .Err(e) => errors.push("${dir}: invalid plugin.toml: ${e}"),
-            }
-        }
-    }
-    routes
 }
 
 priv fn ascii_lower(text: str) -> str {
@@ -44,15 +24,180 @@ priv fn ascii_lower(text: str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-pub fn PluginManifest.matches(m: PluginManifest, trimmed: str) -> bool {
-    let key = m.keyword
-    if key.is_empty() || key.starts_with(trimmed) { return true }
-    if trimmed.starts_with(key) && trimmed.byte(key.len()) == ' ' { return true }
-    ascii_lower(m.name).contains(ascii_lower(trimmed))
+pub fn plugin_command_tokens(m: PluginManifest) -> Vec<str> {
+    let out: Vec<str> = []
+    let kw = ascii_lower(m.keyword.trim())
+    if !kw.is_empty() { out.push(kw) }
+    for part in m.commands.split(" ") {
+        let tok = ascii_lower(part.trim())
+        if !tok.is_empty() && !out.contains(tok) {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn first_query_word(trimmed: str) -> str {
+    let lower = ascii_lower(trimmed)
+    let end = lower.len()
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if c == ' ' || c == '\t' {
+            end = i
+            break
+        }
+    }
+    lower[0..end].clone()
 }
 
 pub fn PluginManifest.explicit_command(m: PluginManifest, query: str) -> bool {
-    let end = query.find(" ") ?? query.len()
-    let word = query[0..end]
-    !word.is_empty() && (m.keyword == word || " ${m.commands} ".contains(" $word "))
+    let q = query.trim()
+    if q.is_empty() { return false }
+    let word = first_query_word(q)
+    if word.is_empty() { return false }
+    for tok in plugin_command_tokens(m) {
+        if tok == word { return true }
+    }
+    false
+}
+
+pub fn PluginManifest.matches(m: PluginManifest, trimmed: str) -> bool {
+    let q = ascii_lower(trimmed.trim())
+    if q.is_empty() { return true }
+    if m.routing is .Scoped { return false }
+    let tokens = plugin_command_tokens(m)
+    for tok in tokens {
+        if tok.starts_with(q) { return true }
+        if q.starts_with(tok) && q.len() > tok.len() {
+            let sep = q.byte(tok.len())
+            if sep == ' ' || sep == '\t' { return true }
+        }
+    }
+    if m.routing is .Ambient && m.keyword.is_empty() {
+        return true
+    }
+    ascii_lower(m.name).contains(q)
+}
+
+pub fn query_is_ai_prompt(query: str) -> bool {
+    let raw = query.trim()
+    if raw.is_empty() { return false }
+    if raw.starts_with("?") { return true }
+    let lower = ascii_lower(raw)
+    if lower.starts_with("ask ")
+        || lower.starts_with("create plugin ")
+        || lower.starts_with("create a plugin ")
+        || lower.starts_with("make a plugin ")
+        || lower.starts_with("new plugin ")
+        || lower.starts_with("edit plugin ")
+        || lower.starts_with("plugin ")
+    {
+        return true
+    }
+    if lower.starts_with("ai ") {
+        let body = lower[3u64..lower.len()].trim()
+        if !body.starts_with("provider") && !body.starts_with("setting") && !body.starts_with("auth")
+            && !body.starts_with("login") && !body.starts_with("sign") && !body.starts_with("account")
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub struct RouteSelection {
+    pub query: str
+    pub has_native_match: bool = false
+    pub active_scope: str = ""
+}
+
+pub fn select_search_routes(routes: [PluginRoute], sel: RouteSelection) -> Vec<PluginRoute> {
+    if !sel.active_scope.is_empty() {
+        let scoped: Vec<PluginRoute> = []
+        for route in routes {
+            if route.manifest.id == sel.active_scope {
+                scoped.push(route.clone())
+            }
+        }
+        return scoped
+    }
+    let q = sel.query.trim()
+    if q.is_empty() || query_is_ai_prompt(q) { return [] }
+
+    let explicit: Vec<PluginRoute> = []
+    for route in routes {
+        if route.manifest.explicit_command(q) {
+            explicit.push(route.clone())
+        }
+    }
+    if !explicit.is_empty() {
+        return explicit
+    }
+    if sel.has_native_match { return [] }
+
+    let matched: Vec<PluginRoute> = []
+    for route in routes {
+        if route.manifest.routing is .Scoped { continue }
+        if route.manifest.matches(q) {
+            matched.push(route.clone())
+        }
+    }
+    matched
+}
+
+pub fn discover_routes_with_origins(roots: [(str, PluginOrigin)], mut errors: Vec<str>) -> Vec<PluginRoute> needs { std.sys.Fs } {
+    let routes: Vec<PluginRoute> = []
+    for pair in roots {
+        let root = pair.0
+        let origin = pair.1
+        let entries = std.sys.Fs.list(root) ?? []
+        let names: Vec<str> = []
+        for child in entries {
+            if child.name.starts_with(".") { continue }
+            if child.kind is .Symlink {
+                errors.push("${std.path.join(root, child.name)}: symlinked plugin directory rejected")
+                continue
+            }
+            if !(child.kind is .Dir) { continue }
+            names.push(child.name.clone())
+        }
+        names.sort()
+        let seen_in_origin: Set<str> = Set.new()
+        let dup_in_origin: Set<str> = Set.new()
+        let root_routes: Vec<PluginRoute> = []
+        for name in names {
+            let dir = std.path.join(root, name)
+            let path = std.path.join(dir, "plugin.toml")
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let content: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = content else {
+                errors.push("${dir}: cannot read plugin.toml")
+                continue
+            }
+            match (try parse_plugin_manifest(text)) {
+                .Ok(manifest) => {
+                    if !seen_in_origin.insert(manifest.id.clone()) {
+                        let _ = dup_in_origin.insert(manifest.id.clone())
+                        errors.push("${dir}: duplicate plugin id '${manifest.id}'")
+                        continue
+                    }
+                    root_routes.push(PluginRoute { dir, manifest, origin })
+                }
+                .Err(e) => errors.push("${dir}: invalid plugin.toml: ${e}"),
+            }
+        }
+        for route in move root_routes {
+            if dup_in_origin.contains(route.manifest.id) { continue }
+            routes.push(route)
+        }
+    }
+    routes
+}
+
+pub fn discover_routes(dirs: [str], mut errors: Vec<str>) -> Vec<PluginRoute> needs { std.sys.Fs } {
+    let pairs: Vec<(str, PluginOrigin)> = []
+    for d in dirs {
+        pairs.push((d.clone(), PluginOrigin.User))
+    }
+    discover_routes_with_origins(pairs.view_of(), mut errors)
 }

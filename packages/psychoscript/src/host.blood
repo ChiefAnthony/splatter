@@ -2242,7 +2242,14 @@ priv fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.S
     let name: str = host_module_name(spec)
     let cached: Option<Slot> = vm.modules_loaded.lookup_str(name)
     if cached is .Some(v) { return .Some(v) }
-    let found: Option<Slot> = host_global_value(mut vm, name)
+    let found: Option<Slot> = if vm.use_blood_host && spec.starts_with("splatter/") {
+        let sid: u32 = str_intern(mut vm.strs, name)
+        let loaded: Slot = bi_core_ps_module(mut vm, [val_str(sid)])
+        if vm.has_exception || vm.has_fatal { return .None }
+        .Some(loaded)
+    } else {
+        host_global_value(mut vm, name)
+    }
     if found is .None {
         found = host_module_alias(mut vm, name)
         if vm.has_exception || vm.has_fatal { return .None }

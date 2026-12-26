@@ -1,0 +1,629 @@
+namespace splatter
+
+priv fn sample_plugin_files(id: str, version_tag: str) -> Vec<StagedFile> {
+    [
+        StagedFile {
+            rel_path: "plugin.toml"
+            content: "id = \"${id}\"\nname = \"Demo ${version_tag}\"\nentry = \"index.ts\"\n[caps]\nstorage = true\n"
+        },
+        StagedFile {
+            rel_path: "index.ts"
+            content: "const version = \"${version_tag}\";\n[{ id: version, title: version, action: { kind: \"copy\", text: version } }]\n"
+        },
+    ]
+}
+
+test "plugin_tree_digest is deterministic regardless of file order and rejects symlinks and dot-entries" {
+    provide { std.sys.MemFs } {
+        let files_a: Vec<StagedFile> = [
+            StagedFile { rel_path: "plugin.toml", content: "id = \"det\"\nentry = \"index.ts\"\n" },
+            StagedFile { rel_path: "index.ts", content: "1 + 1\n" },
+            StagedFile { rel_path: "tests.json", content: "[]\n" },
+        ]
+        let files_b: Vec<StagedFile> = [
+            StagedFile { rel_path: "tests.json", content: "[]\n" },
+            StagedFile { rel_path: "index.ts", content: "1 + 1\n" },
+            StagedFile { rel_path: "plugin.toml", content: "id = \"det\"\nentry = \"index.ts\"\n" },
+        ]
+        let .Ok(d1) = plugin_store_import_stage("/stage/a", files_a) else { assert false; return }
+        let .Ok(d2) = plugin_store_import_stage("/stage/b", files_b) else { assert false; return }
+        assert d1.len() == 64u64
+        assert std.enc.is_lower_hex(d1)
+        assert d1 == d2
+
+        // Mutating content changes digest
+        let files_c: Vec<StagedFile> = [
+            StagedFile { rel_path: "plugin.toml", content: "id = \"det\"\nentry = \"index.ts\"\n" },
+            StagedFile { rel_path: "index.ts", content: "1 + 2\n" },
+            StagedFile { rel_path: "tests.json", content: "[]\n" },
+        ]
+        let .Ok(d3) = plugin_store_import_stage("/stage/c", files_c) else { assert false; return }
+        assert d3 != d1
+
+        // Dot-entry rejected
+        let _ = try std.sys.write_text("/stage/a/.hidden", "secret")
+        assert plugin_tree_digest("/stage/a").is_err()
+
+        // Symlink inside tree rejected
+        let _ = try std.sys.Fs.symlink("/stage/c/index.ts", "/stage/b/link.ts")
+        assert plugin_tree_digest("/stage/b").is_err()
+
+        // Symlink as root directory rejected
+        let _ = try std.sys.Fs.symlink("/stage/c", "/stage/root-link")
+        assert plugin_tree_digest("/stage/root-link").is_err()
+    }
+}
+
+test "plugin_store_import_stage enforces allowlist, path hygiene, and limits" {
+    provide { std.sys.MemFs } {
+        // Custom manifest entry is allowed
+        let custom: Vec<StagedFile> = [
+            StagedFile { rel_path: "plugin.toml", content: "id = \"custom\"\nentry = \"src/main.ts\"\n" },
+            StagedFile { rel_path: "src/main.ts", content: "[]\n" },
+        ]
+        assert plugin_store_import_stage("/s/custom", custom).is_ok()
+
+        // Disallowed filename rejected
+        let disallowed: Vec<StagedFile> = [
+            StagedFile { rel_path: "plugin.toml", content: "id = \"bad\"\n" },
+            StagedFile { rel_path: "evil.sh", content: "rm -rf /\n" },
+        ]
+        assert plugin_store_import_stage("/s/bad1", disallowed).is_err()
+
+        // Path traversal, absolute path, backslash, dot-segment all rejected
+        let bad_paths: Vec<str> = ["../index.ts", "a/../index.ts", "/index.ts", "src\\index.ts", ".env", ".git/index.ts"]
+        for bp in bad_paths {
+            let files: Vec<StagedFile> = [StagedFile { rel_path: bp.clone(), content: "x" }]
+            assert plugin_store_import_stage("/s/badpath", files).is_err()
+        }
+
+        // Duplicate paths rejected
+        let dup: Vec<StagedFile> = [
+            StagedFile { rel_path: "index.ts", content: "a" },
+            StagedFile { rel_path: "index.ts", content: "b" },
+        ]
+        assert plugin_store_import_stage("/s/dup", dup).is_err()
+
+        // Empty stage rejected
+        let empty: Vec<StagedFile> = []
+        assert plugin_store_import_stage("/s/empty", empty).is_err()
+
+        // > 32 files rejected
+        let too_many: Vec<StagedFile> = []
+        for i in 0u64..33u64 {
+            too_many.push(StagedFile { rel_path: "f${i}.ts", content: "x" })
+        }
+        assert plugin_store_import_stage("/s/many", too_many).is_err()
+
+        // > 1 MiB rejected
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let big = ""
+        for _i in 0u64..16385u64 {
+            big.push(chunk)
+        }
+        let oversized: Vec<StagedFile> = [StagedFile { rel_path: "index.ts", content: big }]
+        assert plugin_store_import_stage("/s/big", oversized).is_err()
+    }
+}
+
+test "real SystemFs TempDir fresh install and atomic APFS exchange update" {
+    provide { std.sys.Host } {
+    let .Ok(tmp) = (try std.r#test.TempDir.with_prefix("splatter-store-")) else {
+        assert false
+        return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = tmp.path()
+    let plugins_root = std.path.join(root, "custom_plugins")
+    let storage_dir = std.path.join(root, "storage")
+
+    // Stage and install v1
+    let stage1 = std.path.join(plugins_root, ".staging/op-1/payload")
+    let .Ok(d1) = plugin_store_import_stage(stage1, sample_plugin_files("demo", "v1")) else {
+        assert false
+        return
+    }
+    let .Ok(res1) = plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "demo"
+        stage_payload_dir: stage1
+        expected_digest: d1.clone()
+        storage_schema: 1u32
+        source: "test-install"
+        op_id: "op-1"
+    }) else {
+        assert false
+        return
+    }
+    assert !res1.is_update
+    assert res1.active_digest == d1
+    assert res1.prev_digest.is_empty()
+    assert !res1.storage_snapshotted
+    assert (std.sys.Fs.read_text(std.path.join(res1.live_dir, "index.ts")) ?? "").contains("v1")
+    assert !(std.sys.Fs.exists(std.path.join(plugins_root, ".staging/op-1")) ?? true)
+    assert !(std.sys.Fs.exists(std.path.join(plugins_root, ".txn/op-1.json")) ?? true)
+
+    // Write live plugin storage before updating to v2
+    let _ = try std.sys.Fs.make_dir_all(storage_dir)
+    let kv_path = std.path.join(storage_dir, "demo.kv")
+    let _ = try std.sys.write_text(kv_path, "count\t42\n")
+
+    // Stage and update to v2 (exercises real SystemFs Fs.exchange -> renamex_np RENAME_SWAP on macOS!)
+    let stage2 = std.path.join(plugins_root, ".staging/op-2/payload")
+    let .Ok(d2) = plugin_store_import_stage(stage2, sample_plugin_files("demo", "v2")) else {
+        assert false
+        return
+    }
+    assert d2 != d1
+    let .Ok(res2) = plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "demo"
+        stage_payload_dir: stage2
+        expected_digest: d2.clone()
+        storage_schema: 1u32
+        source: "test-update"
+        op_id: "op-2"
+    }) else {
+        assert false
+        return
+    }
+    assert res2.is_update
+    assert res2.active_digest == d2
+    assert res2.prev_digest == d1
+    assert res2.storage_snapshotted
+    assert (std.sys.Fs.read_text(std.path.join(res2.live_dir, "index.ts")) ?? "").contains("v2")
+
+    // Immutable revision snapshots and storage snapshot exist
+    assert plugin_tree_digest(std.path.join(plugins_root, ".revisions/demo/${d1}")) == .Ok(d1.clone())
+    assert plugin_tree_digest(std.path.join(plugins_root, ".revisions/demo/${d2}")) == .Ok(d2.clone())
+    let snap1 = std.path.join(plugins_root, ".revisions/demo/.storage/${d1}.kv")
+    assert (std.sys.Fs.read_text(snap1) ?? "") == "count\t42\n"
+
+    // History records both revisions with d2 active
+    let .Some(hist) = plugin_store_history(plugins_root, "demo") else { assert false; return }
+    assert hist.plugin_id == "demo"
+    assert hist.active_digest == d2
+    assert hist.revisions.len() == 2u64
+    assert hist.revisions[0].digest == d1
+    assert hist.revisions[1].digest == d2
+    }
+}
+
+test "digest mismatch rejects promotion without mutating live plugin" {
+    provide { std.sys.Host } {
+    let .Ok(tmp) = (try std.r#test.TempDir.with_prefix("splatter-mismatch-")) else {
+        assert false
+        return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = tmp.path()
+    let plugins_root = std.path.join(root, "plugins")
+    let storage_dir = std.path.join(root, "storage")
+
+    let stage1 = std.path.join(plugins_root, ".staging/op-v1/payload")
+    let .Ok(d1) = plugin_store_import_stage(stage1, sample_plugin_files("guard", "v1")) else {
+        assert false
+        return
+    }
+    assert plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "guard"
+        stage_payload_dir: stage1
+        expected_digest: d1.clone()
+        storage_schema: 1u32
+        source: "install"
+        op_id: "op-v1"
+    }).is_ok()
+
+    // Stage v2 then tamper with payload before promoting
+    let stage2 = std.path.join(plugins_root, ".staging/op-v2/payload")
+    let .Ok(d2) = plugin_store_import_stage(stage2, sample_plugin_files("guard", "v2")) else {
+        assert false
+        return
+    }
+    let _ = try std.sys.write_text(std.path.join(stage2, "index.ts"), "// tampered after verification\n")
+
+    let bad = plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "guard"
+        stage_payload_dir: stage2
+        expected_digest: d2
+        storage_schema: 1u32
+        source: "tampered"
+        op_id: "op-v2"
+    })
+    assert bad.is_err()
+
+    // Live plugin and history remain at v1
+    let live_dir = std.path.join(plugins_root, "guard")
+    assert plugin_tree_digest(live_dir) == .Ok(d1.clone())
+    let .Some(hist) = plugin_store_history(plugins_root, "guard") else { assert false; return }
+    assert hist.active_digest == d1
+    }
+}
+
+test "rollback restores code and storage on schema match and reports schema mismatch" {
+    provide { std.sys.Host } {
+    let .Ok(tmp) = (try std.r#test.TempDir.with_prefix("splatter-rollback-")) else {
+        assert false
+        return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = tmp.path()
+    let plugins_root = std.path.join(root, "alt/plugins")
+    let storage_dir = std.path.join(root, "alt/storage")
+    let kv_path = std.path.join(storage_dir, "notes.kv")
+
+    // Install v1 (schema 1)
+    let s1 = std.path.join(plugins_root, ".staging/s1/payload")
+    let .Ok(d1) = plugin_store_import_stage(s1, sample_plugin_files("notes", "v1")) else { assert false; return }
+    assert plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        stage_payload_dir: s1
+        expected_digest: d1.clone()
+        storage_schema: 1u32
+        source: "install"
+        op_id: "s1"
+    }).is_ok()
+    let _ = try std.sys.Fs.make_dir_all(storage_dir)
+    let _ = try std.sys.write_text(kv_path, "state\tv1-data\n")
+
+    // Update to v2 (same schema 1)
+    let s2 = std.path.join(plugins_root, ".staging/s2/payload")
+    let .Ok(d2) = plugin_store_import_stage(s2, sample_plugin_files("notes", "v2")) else { assert false; return }
+    assert plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        stage_payload_dir: s2
+        expected_digest: d2.clone()
+        storage_schema: 1u32
+        source: "update"
+        op_id: "s2"
+    }).is_ok()
+    let _ = try std.sys.write_text(kv_path, "state\tv2-data\n")
+
+    // Rollback with empty target_digest -> restores v1 code AND v1 storage
+    let .Ok(rb1) = plugin_store_rollback(RollbackOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        op_id: "rb-1"
+    }) else {
+        assert false
+        return
+    }
+    assert rb1.active_digest == d1
+    assert rb1.prev_digest == d2
+    assert rb1.storage_restored
+    assert !rb1.schema_mismatch
+    assert plugin_tree_digest(rb1.live_dir) == .Ok(d1.clone())
+    assert (std.sys.Fs.read_text(kv_path) ?? "") == "state\tv1-data\n"
+
+    // Update to v3 (schema 2 - breaking storage format)
+    let s3 = std.path.join(plugins_root, ".staging/s3/payload")
+    let .Ok(d3) = plugin_store_import_stage(s3, sample_plugin_files("notes", "v3")) else { assert false; return }
+    assert plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        stage_payload_dir: s3
+        expected_digest: d3.clone()
+        storage_schema: 2u32
+        source: "update-v3"
+        op_id: "s3"
+    }).is_ok()
+    let _ = try std.sys.write_text(kv_path, "schema2\tmigrated\n")
+
+    // Rollback v3 -> v1 without force_storage_restore: code rolls back, storage skipped, schema_mismatch reported
+    let .Ok(rb2) = plugin_store_rollback(RollbackOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        target_digest: d1.clone()
+        op_id: "rb-2"
+        force_storage_restore: false
+    }) else {
+        assert false
+        return
+    }
+    assert rb2.active_digest == d1
+    assert rb2.schema_mismatch
+    assert !rb2.storage_restored
+    assert plugin_tree_digest(rb2.live_dir) == .Ok(d1.clone())
+    assert (std.sys.Fs.read_text(kv_path) ?? "") == "schema2\tmigrated\n"
+
+    // Roll forward to v3, then force rollback storage restore to v1
+    let .Ok(rb3) = plugin_store_rollback(RollbackOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        target_digest: d3.clone()
+        op_id: "rb-3"
+        force_storage_restore: false
+    }) else {
+        assert false
+        return
+    }
+    assert rb3.active_digest == d3
+
+    let .Ok(rb4) = plugin_store_rollback(RollbackOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "notes"
+        target_digest: d1.clone()
+        op_id: "rb-4"
+        force_storage_restore: true
+    }) else {
+        assert false
+        return
+    }
+    assert rb4.active_digest == d1
+    assert rb4.schema_mismatch
+    assert rb4.storage_restored
+    assert (std.sys.Fs.read_text(kv_path) ?? "") == "state\tv1-data\n"
+    }
+}
+
+test "plugin_store_recover handles pre-swap crash, post-swap crash, rollback crash, and staging orphans" {
+    provide { std.sys.Host } {
+    let .Ok(tmp) = (try std.r#test.TempDir.with_prefix("splatter-recover-")) else {
+        assert false
+        return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = tmp.path()
+    let plugins_root = std.path.join(root, "plugins")
+    let storage_dir = std.path.join(root, "storage")
+    let kv_path = std.path.join(storage_dir, "crasher.kv")
+
+    // Install v1 cleanly first
+    let s1 = std.path.join(plugins_root, ".staging/init-1/payload")
+    let .Ok(d1) = plugin_store_import_stage(s1, sample_plugin_files("crasher", "v1")) else { assert false; return }
+    assert plugin_store_promote(PromoteOptions {
+        plugins_root: plugins_root.clone()
+        storage_dir: storage_dir.clone()
+        plugin_id: "crasher"
+        stage_payload_dir: s1
+        expected_digest: d1.clone()
+        storage_schema: 1u32
+        source: "install"
+        op_id: "init-1"
+    }).is_ok()
+    let _ = try std.sys.Fs.make_dir_all(storage_dir)
+    let _ = try std.sys.write_text(kv_path, "k\tv1\n")
+
+    // Prepare v2 digest in a separate temp dir so we have its exact digest
+    let v2_tmp = std.path.join(root, "v2-src")
+    let .Ok(d2) = plugin_store_import_stage(v2_tmp, sample_plugin_files("crasher", "v2")) else { assert false; return }
+
+    // --- 1) Simulate PRE-SWAP crash ---
+    let pre_stage = std.path.join(plugins_root, ".staging/crash-pre")
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(pre_stage, "live"))
+    let _ = try std.sys.write_text(std.path.join(pre_stage, "live/index.ts"), "incomplete")
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(plugins_root, ".txn"))
+    let pre_txn = PluginTxn {
+        op_id: "crash-pre"
+        phase: "preparing"
+        kind: "update"
+        plugin_id: "crasher"
+        target_digest: d2.clone()
+        prev_digest: d1.clone()
+        stage_dir: pre_stage.clone()
+        created_at: "2026-01-01T00:00:00Z"
+        storage_schema: 1u32
+        source: "crashed-update"
+    }
+    let pre_txn_path = std.path.join(plugins_root, ".txn/crash-pre.json")
+    let _ = try std.sys.write_text(pre_txn_path, std.json.encode<PluginTxn>(pre_txn))
+
+    // Also plant an unreferenced orphan in .staging
+    let orphan_dir = std.path.join(plugins_root, ".staging/orphan-stale")
+    let _ = try std.sys.Fs.make_dir_all(orphan_dir)
+    let _ = try std.sys.write_text(std.path.join(orphan_dir, "junk.txt"), "junk")
+
+    let rec1 = plugin_store_recover(plugins_root, storage_dir)
+    assert rec1.contains("aborted:crash-pre")
+    assert rec1.contains("orphan:orphan-stale")
+    assert !(std.sys.Fs.exists(pre_stage) ?? true)
+    assert !(std.sys.Fs.exists(pre_txn_path) ?? true)
+    assert !(std.sys.Fs.exists(orphan_dir) ?? true)
+    // Live plugin and history remain untouched at v1
+    assert plugin_tree_digest(std.path.join(plugins_root, "crasher")) == .Ok(d1.clone())
+    let .Some(h1) = plugin_store_history(plugins_root, "crasher") else { assert false; return }
+    assert h1.active_digest == d1
+
+    // --- 2) Simulate POST-SWAP crash on update ---
+    // Live dir already swapped to v2, old live sits in stage dir, history still says d1
+    let post_stage = std.path.join(plugins_root, ".staging/crash-post")
+    let post_live_old = std.path.join(post_stage, "live")
+    let _ = try std.sys.Fs.make_dir_all(post_stage)
+    let _ = try std.sys.Fs.rename(std.path.join(plugins_root, "crasher"), post_live_old)
+    let .Ok(_) = plugin_store_import_stage(std.path.join(plugins_root, "crasher"), sample_plugin_files("crasher", "v2")) else {
+        assert false
+        return
+    }
+    // Snapshot v1 storage as promote would have done before the swap
+    let snap_dir = std.path.join(plugins_root, ".revisions/crasher/.storage")
+    let _ = try std.sys.Fs.make_dir_all(snap_dir)
+    let _ = try std.sys.write_text(std.path.join(snap_dir, "${d1}.kv"), "k\tv1\n")
+    let post_txn = PluginTxn {
+        op_id: "crash-post"
+        phase: "committed_swap"
+        kind: "update"
+        plugin_id: "crasher"
+        target_digest: d2.clone()
+        prev_digest: d1.clone()
+        stage_dir: post_stage.clone()
+        created_at: "2026-01-01T00:01:00Z"
+        storage_schema: 1u32
+        source: "recovered-update"
+    }
+    let post_txn_path = std.path.join(plugins_root, ".txn/crash-post.json")
+    let _ = try std.sys.write_text(post_txn_path, std.json.encode<PluginTxn>(post_txn))
+
+    let rec2 = plugin_store_recover(plugins_root, storage_dir)
+    assert rec2.contains("committed:crash-post")
+    assert !(std.sys.Fs.exists(post_stage) ?? true)
+    assert !(std.sys.Fs.exists(post_txn_path) ?? true)
+    let .Some(h2) = plugin_store_history(plugins_root, "crasher") else { assert false; return }
+    assert h2.active_digest == d2
+    assert h2.revisions.len() == 2u64
+
+    // --- 3) Simulate POST-SWAP crash on rollback (before storage restore & history update) ---
+    let _ = try std.sys.write_text(kv_path, "k\tv2\n")
+    let rb_stage = std.path.join(plugins_root, ".staging/crash-rb")
+    let _ = try std.sys.Fs.make_dir_all(rb_stage)
+    let _ = try std.sys.Fs.rename(std.path.join(plugins_root, "crasher"), std.path.join(rb_stage, "live"))
+    let .Ok(_) = plugin_store_import_stage(std.path.join(plugins_root, "crasher"), sample_plugin_files("crasher", "v1")) else {
+        assert false
+        return
+    }
+    let rb_txn = PluginTxn {
+        op_id: "crash-rb"
+        phase: "committed_swap"
+        kind: "rollback"
+        plugin_id: "crasher"
+        target_digest: d1.clone()
+        prev_digest: d2.clone()
+        stage_dir: rb_stage.clone()
+        created_at: "2026-01-01T00:02:00Z"
+        storage_schema: 1u32
+        source: "rollback"
+    }
+    let rb_txn_path = std.path.join(plugins_root, ".txn/crash-rb.json")
+    let _ = try std.sys.write_text(rb_txn_path, std.json.encode<PluginTxn>(rb_txn))
+
+    let rec3 = plugin_store_recover(plugins_root, storage_dir)
+    assert rec3.contains("committed:crash-rb")
+    assert !(std.sys.Fs.exists(rb_stage) ?? true)
+    assert !(std.sys.Fs.exists(rb_txn_path) ?? true)
+    let .Some(h3) = plugin_store_history(plugins_root, "crasher") else { assert false; return }
+    assert h3.active_digest == d1
+    assert (std.sys.Fs.read_text(kv_path) ?? "") == "k\tv1\n"
+    }
+}
+
+test "MemFs full lifecycle with custom plugins_dir and fixed clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let plugins_root = "/custom/user/plugins"
+        let storage_dir = "/custom/user/storage"
+        let stage1 = std.path.join(plugins_root, ".staging/mem-1/payload")
+        let .Ok(d1) = plugin_store_import_stage(stage1, sample_plugin_files("mem-plug", "v1")) else {
+            assert false
+            return
+        }
+        let .Ok(r1) = plugin_store_promote(PromoteOptions {
+            plugins_root: plugins_root.clone()
+            storage_dir: storage_dir.clone()
+            plugin_id: "mem-plug"
+            stage_payload_dir: stage1
+            expected_digest: d1.clone()
+            storage_schema: 1u32
+            source: "mem-install"
+            op_id: "mem-1"
+        }) else {
+            assert false
+            return
+        }
+        assert r1.active_digest == d1
+        assert r1.live_dir == "/custom/user/plugins/mem-plug"
+        assert !r1.is_update
+
+        let stage2 = std.path.join(plugins_root, ".staging/mem-2/payload")
+        let .Ok(d2) = plugin_store_import_stage(stage2, sample_plugin_files("mem-plug", "v2")) else {
+            assert false
+            return
+        }
+        let .Ok(r2) = plugin_store_promote(PromoteOptions {
+            plugins_root: plugins_root.clone()
+            storage_dir: storage_dir.clone()
+            plugin_id: "mem-plug"
+            stage_payload_dir: stage2
+            expected_digest: d2.clone()
+            storage_schema: 1u32
+            source: "mem-update"
+            op_id: "mem-2"
+        }) else {
+            assert false
+            return
+        }
+        assert r2.is_update
+        assert r2.active_digest == d2
+
+        let .Ok(rb) = plugin_store_rollback(RollbackOptions {
+            plugins_root: plugins_root.clone()
+            storage_dir: storage_dir.clone()
+            plugin_id: "mem-plug"
+            op_id: "mem-rb"
+        }) else {
+            assert false
+            return
+        }
+        assert rb.active_digest == d1
+        assert plugin_tree_digest(rb.live_dir) == .Ok(d1)
+    }
+}
+
+test "existing-live plugin promotion preserves manifest storage_schema and restores storage on rollback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let plugins_root = "/p_existing/plugins"
+        let storage_dir = "/p_existing/storage"
+        let live_dir = std.path.join(plugins_root, "notes")
+        std.sys.Fs.make_dir_all(live_dir)?
+        std.sys.Fs.make_dir_all(storage_dir)?
+        std.sys.write_text(std.path.join(live_dir, "plugin.toml"), """
+id = "notes"
+name = "Notes"
+entry = "index.ts"
+keyword = "nt"
+storage_schema = 1
+[caps]
+storage = true
+""")?
+        std.sys.write_text(std.path.join(live_dir, "index.ts"), "return [];\n")?
+        let kv_path = std.path.join(storage_dir, "notes.kv")
+        std.sys.write_text(kv_path, "k\tv1_data\n")?
+
+        let stage2 = std.path.join(plugins_root, ".staging/up-2/payload")
+        let .Ok(d2) = plugin_store_import_stage(stage2, sample_plugin_files("notes", "v2")) else {
+            assert false; return
+        }
+        let .Ok(r2) = plugin_store_promote(PromoteOptions {
+            plugins_root: plugins_root.clone()
+            storage_dir: storage_dir.clone()
+            plugin_id: "notes"
+            stage_payload_dir: stage2
+            expected_digest: d2
+            storage_schema: 1u32
+            source: "update"
+            op_id: "up-2"
+        }) else {
+            assert false; return
+        }
+        assert r2.is_update
+        std.sys.write_text(kv_path, "k\tv2_data\n")?
+
+        let .Ok(rb) = plugin_store_rollback(RollbackOptions {
+            plugins_root: plugins_root.clone()
+            storage_dir: storage_dir.clone()
+            plugin_id: "notes"
+            op_id: "rb-1"
+        }) else {
+            assert false; return
+        }
+        assert !rb.schema_mismatch
+        assert rb.storage_restored
+        assert (std.sys.Fs.read_text(kv_path) ?? "") == "k\tv1_data\n"
+    }
+}

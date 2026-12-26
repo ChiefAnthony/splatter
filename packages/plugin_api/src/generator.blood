@@ -1,0 +1,1030 @@
+namespace splatter
+
+@derive(Eq, Show, std.Json)
+pub struct GeneratedPluginFiles {
+    pub plugin_id: str
+    pub plugin_toml: str
+    pub index_ts: str
+    pub tests_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GenerateSpec {
+    pub template: str
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub keyword: str
+    pub url_template: str = ""
+    pub transform: str = "upper"
+    pub host: str = ""
+    pub title_field: str = "title"
+    pub subtitle_field: str = "subtitle"
+    pub url_field: str = "url"
+    pub sample_query: str = "example"
+}
+
+priv struct ParsedUrl {
+    host: str
+    origin: str
+}
+
+priv struct HttpFieldMap {
+    title: str
+    subtitle: str
+    url: str
+}
+
+priv struct MockNode {
+    leaf: Option<str>
+    keys: Vec<str>
+    children: Vec<MockNode>
+}
+
+priv fn mock_node_empty() -> MockNode {
+    MockNode { leaf: .None, keys: [], children: [] }
+}
+
+priv fn mock_node_insert(mut node: MockNode, parts: [str], depth: u64, value: str) {
+    if depth >= parts.len() {
+        node.leaf = .Some(value.clone())
+        return
+    }
+    let key = parts[depth]
+    for i in 0..node.keys.len() {
+        if node.keys[i] == key {
+            mock_node_insert(mut node.children[i], parts, depth + 1u64, value)
+            return
+        }
+    }
+    let child = mock_node_empty()
+    mock_node_insert(mut child, parts, depth + 1u64, value)
+    node.keys.push(key.clone())
+    node.children.push(move child)
+}
+
+priv fn mock_node_write(mut w: std.json.Writer, node: MockNode) {
+    if node.keys.is_empty() {
+        if node.leaf is .Some(v) {
+            w.str(v)
+        } else {
+            w.begin_object()
+            w.end_object()
+        }
+        return
+    }
+    w.begin_object()
+    for i in 0..node.keys.len() {
+        w.key(node.keys[i])
+        mock_node_write(mut w, node.children[i])
+    }
+    w.end_object()
+}
+
+priv fn gen_ascii_lower(text: str) -> str {
+    let buf = std.bytes.of_str(text)
+    for b in mut buf {
+        if b >= 'A' && b <= 'Z' { b += 32 }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn valid_gen_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let b: [u8] = id
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_keyword(kw: str) -> bool {
+    if kw.is_empty() { return false }
+    let b: [u8] = kw
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 32u8 || c == 127u8 { return false }
+    }
+    true
+}
+
+priv fn has_control_or_ws(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 { return false }
+    let b: [u8] = host
+    if b[0] == '.' || b[b.len() - 1u64] == '.' { return false }
+    let label_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '.' {
+            if label_len == 0u64 || label_len > 63u64 { return false }
+            if b[i - 1u64] == '-' { return false }
+            label_len = 0u64
+        } else {
+            let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+            if !ok { return false }
+            if label_len == 0u64 && c == '-' { return false }
+            label_len += 1u64
+        }
+        i += 1u64
+    }
+    if label_len == 0u64 || label_len > 63u64 { return false }
+    if b[b.len() - 1u64] == '-' { return false }
+    true
+}
+
+priv fn valid_field_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    let b: [u8] = path
+    if b[0] == '.' || b[b.len() - 1u64] == '.' { return false }
+    let seg_len: u64 = 0u64
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '.' {
+            if seg_len == 0u64 { return false }
+            seg_len = 0u64
+        } else {
+            let ok: bool = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '_' || c == '-'
+            if !ok { return false }
+            seg_len += 1u64
+        }
+    }
+    seg_len > 0u64
+}
+
+priv fn validate_url_template(raw: str) -> Result<ParsedUrl, str> {
+    if raw.is_empty() {
+        return .Err("url_template is required")
+    }
+    if has_control_or_ws(raw) {
+        return .Err("url_template must not contain whitespace or control characters")
+    }
+    let is_https: bool = raw.starts_with("https://")
+    let is_http: bool = raw.starts_with("http://")
+    if !is_https && !is_http {
+        return .Err("url_template must start with https:// or http://localhost / http://127.0.0.1")
+    }
+    let scheme_len: u64 = if is_https { 8u64 } else { 7u64 }
+    let rest: str = raw[scheme_len..raw.len()].clone()
+    let rb: [u8] = rest
+    let auth_end: u64 = rb.len()
+    for i in 0..rb.len() {
+        let c: u8 = rb[i]
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = rest[0..auth_end].clone()
+    if authority.is_empty() {
+        return .Err("url_template is missing a host")
+    }
+    if authority.contains("@") {
+        return .Err("url_template must not contain userinfo")
+    }
+    if authority.contains("{{") || authority.contains("}}") {
+        return .Err("url_template host must not contain template placeholders")
+    }
+
+    let raw_host: str = authority.clone()
+    let port_suffix: str = ""
+    if (try authority.find(":")) is .Ok(colon) {
+        raw_host = authority[0..colon].clone()
+        let port_str: str = authority[colon + 1u64..authority.len()].clone()
+        if port_str.is_empty() || port_str.len() > 5u64 {
+            return .Err("url_template has an invalid port")
+        }
+        let pb: [u8] = port_str
+        for i in 0..pb.len() {
+            if pb[i] < '0' || pb[i] > '9' {
+                return .Err("url_template port must be numeric")
+            }
+        }
+        let .Some(port_num) = (try std.num.parse_u64(port_str)).ok() else {
+            return .Err("url_template has an invalid port")
+        }
+        if port_num == 0u64 || port_num > 65535u64 {
+            return .Err("url_template port must be between 1 and 65535")
+        }
+        port_suffix = ":${port_str}"
+    }
+
+    let host: str = gen_ascii_lower(raw_host)
+    if !valid_hostname(host) {
+        return .Err("url_template has an invalid hostname")
+    }
+    if !is_https && host != "localhost" && host != "127.0.0.1" {
+        return .Err("http:// url_template is only permitted for localhost or 127.0.0.1")
+    }
+    let scheme: str = if is_https { "https" } else { "http" }
+    .Ok(ParsedUrl {
+        host: host.clone(),
+        origin: "${scheme}://${host}${port_suffix}/",
+    })
+}
+
+priv fn validate_transform(transform: str) -> Result<str, str> {
+    if transform == "upper"
+        || transform == "lower"
+        || transform == "slug"
+        || transform == "reverse"
+        || transform == "trim-lines"
+    {
+        return .Ok(transform.clone())
+    }
+    .Err("unsupported transform '${transform}': expected upper, lower, slug, reverse, or trim-lines")
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn escape_quoted(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('"')
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '"' {
+            buf.push_str("\\\"")
+        } else if c == '\\' {
+            buf.push_str("\\\\")
+        } else if c == '\n' {
+            buf.push_str("\\n")
+        } else if c == '\r' {
+            buf.push_str("\\r")
+        } else if c == '\t' {
+            buf.push_str("\\t")
+        } else if c < 32u8 || c == 127u8 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex_upper((c >> 4u8) & 15u8))
+            buf.push_byte(hex_upper(c & 15u8))
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.push_byte('"')
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn url_encode_component(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let unescaped: bool = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '!'
+            || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        if unescaped {
+            buf.push_byte(c)
+        } else {
+            buf.push_byte('%')
+            buf.push_byte(hex_upper((c >> 4u8) & 15u8))
+            buf.push_byte(hex_upper(c & 15u8))
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn build_toml(
+    spec: GenerateSpec,
+    timeout_ms: u64,
+    cap_lines: [str],
+) -> str {
+    let out: str = ""
+    out.push("id = ${escape_quoted(spec.id)}\n")
+    out.push("name = ${escape_quoted(spec.name)}\n")
+    out.push("description = ${escape_quoted(spec.description)}\n")
+    out.push("entry = \"index.ts\"\n")
+    out.push("keyword = ${escape_quoted(spec.keyword)}\n")
+    out.push("commands = ${escape_quoted(spec.keyword)}\n")
+    out.push("timeout_ms = ")
+    std.text.push_u64(mut out, timeout_ms)
+    out.push("\n\n[caps]\n")
+    for line in cap_lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn pretty_json(raw: str) -> str {
+    (try std.json.format_pretty(raw)).ok() ?? raw.clone()
+}
+
+priv fn build_url_shortcut_ts(spec: GenerateSpec, parsed_url: ParsedUrl) -> str {
+    let out: str = ""
+    out.push("interface PluginAction {\n")
+    out.push("  kind: \"copy\" | \"open_url\" | \"run\";\n")
+    out.push("  text?: string;\n")
+    out.push("  url?: string;\n")
+    out.push("  actionId?: string;\n")
+    out.push("  payload?: string;\n")
+    out.push("}\n\n")
+    out.push("interface PluginItem {\n")
+    out.push("  id: string;\n")
+    out.push("  title: string;\n")
+    out.push("  subtitle?: string;\n")
+    out.push("  keywords?: string;\n")
+    out.push("  action: PluginAction;\n")
+    out.push("}\n\n")
+    out.push("const PLUGIN_ID = ${escape_quoted(spec.id)};\n")
+    out.push("const PLUGIN_NAME = ${escape_quoted(spec.name)};\n")
+    out.push("const KEYWORD = ${escape_quoted(spec.keyword)};\n")
+    out.push("const URL_TEMPLATE = ${escape_quoted(spec.url_template)};\n")
+    out.push("const BASE_URL = ${escape_quoted(parsed_url.origin)};\n\n")
+    out.push("const raw = splatter_query.trim();\n")
+    out.push("let body = raw;\n")
+    out.push("if (raw === KEYWORD) {\n")
+    out.push("  body = \"\";\n")
+    out.push("} else if (raw.startsWith(KEYWORD + \" \")) {\n")
+    out.push("  body = raw.slice(KEYWORD.length + 1).trim();\n")
+    out.push("}\n\n")
+    out.push("const hasPlaceholder = URL_TEMPLATE.indexOf(\"{{query}}\") >= 0;\n")
+    out.push("const targetUrl = hasPlaceholder\n")
+    out.push("  ? (body.length > 0 ? URL_TEMPLATE.split(\"{{query}}\").join(encodeURIComponent(body)) : BASE_URL)\n")
+    out.push("  : URL_TEMPLATE;\n\n")
+    out.push("const title = body.length > 0 ? PLUGIN_NAME + \": \" + body : PLUGIN_NAME;\n")
+    out.push("const items: PluginItem[] = [\n")
+    out.push("  {\n")
+    out.push("    id: PLUGIN_ID + \":open\",\n")
+    out.push("    title: title,\n")
+    out.push("    subtitle: targetUrl,\n")
+    out.push("    keywords: KEYWORD,\n")
+    out.push("    action: { kind: \"open_url\", url: targetUrl },\n")
+    out.push("  },\n")
+    out.push("];\n\n")
+    out.push("items\n")
+    out
+}
+
+priv fn build_url_shortcut_tests(spec: GenerateSpec, sample: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("plugin_id", spec.id)
+    w.key("cases")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("name", "query_with_sample")
+    w.field_str("mode", "query")
+    w.field_str("query", "${spec.keyword} ${sample}")
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:open")
+    w.end_array()
+    w.field_str("expect_action_kind", "open_url")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "bare_keyword")
+    w.field_str("mode", "query")
+    w.field_str("query", spec.keyword)
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:open")
+    w.end_array()
+    w.field_str("expect_action_kind", "open_url")
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+priv fn build_text_transform_ts(spec: GenerateSpec, transform: str) -> str {
+    let out: str = ""
+    out.push("interface PluginAction {\n")
+    out.push("  kind: \"copy\" | \"open_url\" | \"run\";\n")
+    out.push("  text?: string;\n")
+    out.push("  url?: string;\n")
+    out.push("  actionId?: string;\n")
+    out.push("  payload?: string;\n")
+    out.push("}\n\n")
+    out.push("interface PluginItem {\n")
+    out.push("  id: string;\n")
+    out.push("  title: string;\n")
+    out.push("  subtitle?: string;\n")
+    out.push("  keywords?: string;\n")
+    out.push("  action: PluginAction;\n")
+    out.push("}\n\n")
+    out.push("const PLUGIN_ID = ${escape_quoted(spec.id)};\n")
+    out.push("const PLUGIN_NAME = ${escape_quoted(spec.name)};\n")
+    out.push("const KEYWORD = ${escape_quoted(spec.keyword)};\n")
+    out.push("const TRANSFORM = ${escape_quoted(transform)};\n\n")
+    out.push("function toSlug(text: string): string {\n")
+    out.push("  const lower = text.toLowerCase();\n")
+    out.push("  let out = \"\";\n")
+    out.push("  let prevDash = true;\n")
+    out.push("  for (let i = 0; i < lower.length; i += 1) {\n")
+    out.push("    const c = lower.charCodeAt(i);\n")
+    out.push("    const isAlnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);\n")
+    out.push("    if (isAlnum) {\n")
+    out.push("      out += lower.charAt(i);\n")
+    out.push("      prevDash = false;\n")
+    out.push("    } else if (!prevDash) {\n")
+    out.push("      out += \"-\";\n")
+    out.push("      prevDash = true;\n")
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("  if (out.endsWith(\"-\")) {\n")
+    out.push("    return out.slice(0, out.length - 1);\n")
+    out.push("  }\n")
+    out.push("  return out;\n")
+    out.push("}\n\n")
+    out.push("function reverseText(text: string): string {\n")
+    out.push("  let out = \"\";\n")
+    out.push("  for (let i = text.length - 1; i >= 0; i -= 1) {\n")
+    out.push("    out += text.charAt(i);\n")
+    out.push("  }\n")
+    out.push("  return out;\n")
+    out.push("}\n\n")
+    out.push("function trimLines(text: string): string {\n")
+    out.push("  const lines = text.split(\"\\n\");\n")
+    out.push("  const out: string[] = [];\n")
+    out.push("  for (let i = 0; i < lines.length; i += 1) {\n")
+    out.push("    const line = lines[i].trim();\n")
+    out.push("    if (line.length > 0) {\n")
+    out.push("      out.push(line);\n")
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("  return out.join(\"\\n\");\n")
+    out.push("}\n\n")
+    out.push("function applyTransform(text: string): string {\n")
+    out.push("  if (TRANSFORM === \"upper\") return text.toUpperCase();\n")
+    out.push("  if (TRANSFORM === \"lower\") return text.toLowerCase();\n")
+    out.push("  if (TRANSFORM === \"slug\") return toSlug(text);\n")
+    out.push("  if (TRANSFORM === \"reverse\") return reverseText(text);\n")
+    out.push("  if (TRANSFORM === \"trim-lines\") return trimLines(text);\n")
+    out.push("  return text;\n")
+    out.push("}\n\n")
+    out.push("const raw = splatter_query.trim();\n")
+    out.push("let input = raw;\n")
+    out.push("if (raw === \"\" || raw === KEYWORD) {\n")
+    out.push("  input = splatter_read_clipboard();\n")
+    out.push("} else if (raw.startsWith(KEYWORD + \" \")) {\n")
+    out.push("  input = raw.slice(KEYWORD.length + 1).trim();\n")
+    out.push("}\n\n")
+    out.push("const output = applyTransform(input);\n")
+    out.push("const items: PluginItem[] = [\n")
+    out.push("  {\n")
+    out.push("    id: PLUGIN_ID + \":\" + TRANSFORM,\n")
+    out.push("    title: output.length > 0 ? output : PLUGIN_NAME + \" (\" + TRANSFORM + \")\",\n")
+    out.push("    subtitle: PLUGIN_NAME + \" (\" + TRANSFORM + \")\",\n")
+    out.push("    keywords: KEYWORD + \" \" + TRANSFORM,\n")
+    out.push("    action: { kind: \"copy\", text: output },\n")
+    out.push("  },\n")
+    out.push("];\n\n")
+    out.push("items\n")
+    out
+}
+
+priv fn build_text_transform_tests(spec: GenerateSpec, transform: str, sample: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("plugin_id", spec.id)
+    w.key("cases")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("name", "transform_query")
+    w.field_str("mode", "query")
+    w.field_str("query", "${spec.keyword} ${sample}")
+    w.field_str("clipboard", "")
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:${transform}")
+    w.end_array()
+    w.field_str("expect_action_kind", "copy")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "transform_clipboard_on_bare_keyword")
+    w.field_str("mode", "query")
+    w.field_str("query", spec.keyword)
+    w.field_str("clipboard", sample)
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:${transform}")
+    w.end_array()
+    w.field_str("expect_action_kind", "copy")
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+priv fn build_kv_list_ts(spec: GenerateSpec) -> str {
+    let out: str = ""
+    out.push("interface PluginAction {\n")
+    out.push("  kind: \"copy\" | \"open_url\" | \"run\";\n")
+    out.push("  text?: string;\n")
+    out.push("  url?: string;\n")
+    out.push("  actionId?: string;\n")
+    out.push("  payload?: string;\n")
+    out.push("}\n\n")
+    out.push("interface PluginItem {\n")
+    out.push("  id: string;\n")
+    out.push("  title: string;\n")
+    out.push("  subtitle?: string;\n")
+    out.push("  keywords?: string;\n")
+    out.push("  action: PluginAction;\n")
+    out.push("}\n\n")
+    out.push("const PLUGIN_ID = ${escape_quoted(spec.id)};\n")
+    out.push("const PLUGIN_NAME = ${escape_quoted(spec.name)};\n")
+    out.push("const KEYWORD = ${escape_quoted(spec.keyword)};\n")
+    out.push("const STORAGE_KEY = \"items\";\n\n")
+    out.push("function loadItems(): string[] {\n")
+    out.push("  const raw = splatter_storage_get(STORAGE_KEY);\n")
+    out.push("  if (raw === null || raw === undefined || raw.length === 0) return [];\n")
+    out.push("  try {\n")
+    out.push("    const parsed = JSON.parse(raw);\n")
+    out.push("    if (Array.isArray(parsed)) {\n")
+    out.push("      const out: string[] = [];\n")
+    out.push("      for (let i = 0; i < parsed.length; i += 1) {\n")
+    out.push("        if (typeof parsed[i] === \"string\") out.push(parsed[i]);\n")
+    out.push("      }\n")
+    out.push("      return out;\n")
+    out.push("    }\n")
+    out.push("  } catch (e) {\n")
+    out.push("    return [];\n")
+    out.push("  }\n")
+    out.push("  return [];\n")
+    out.push("}\n\n")
+    out.push("function saveItems(entries: string[]): void {\n")
+    out.push("  splatter_storage_set(STORAGE_KEY, JSON.stringify(entries));\n")
+    out.push("}\n\n")
+    out.push("function runAction(): PluginAction {\n")
+    out.push("  if (splatter_action_id === \"add\") {\n")
+    out.push("    const value = splatter_payload.trim();\n")
+    out.push("    if (value.length === 0) return { kind: \"copy\", text: \"\" };\n")
+    out.push("    const entries = loadItems();\n")
+    out.push("    entries.unshift(value);\n")
+    out.push("    const capped = entries.length > 50 ? entries.slice(0, 50) : entries;\n")
+    out.push("    saveItems(capped);\n")
+    out.push("    return { kind: \"copy\", text: value };\n")
+    out.push("  }\n")
+    out.push("  if (splatter_action_id === \"clear\") {\n")
+    out.push("    saveItems([]);\n")
+    out.push("    return { kind: \"copy\", text: \"Cleared \" + PLUGIN_NAME };\n")
+    out.push("  }\n")
+    out.push("  return { kind: \"copy\", text: \"\" };\n")
+    out.push("}\n\n")
+    out.push("function runQuery(): PluginItem[] {\n")
+    out.push("  const raw = splatter_query.trim();\n")
+    out.push("  let body = raw;\n")
+    out.push("  if (raw === KEYWORD) {\n")
+    out.push("    body = \"\";\n")
+    out.push("  } else if (raw.startsWith(KEYWORD + \" \")) {\n")
+    out.push("    body = raw.slice(KEYWORD.length + 1).trim();\n")
+    out.push("  }\n\n")
+    out.push("  const items: PluginItem[] = [];\n")
+    out.push("  if (body.startsWith(\"add \")) {\n")
+    out.push("    const value = body.slice(4).trim();\n")
+    out.push("    if (value.length > 0) {\n")
+    out.push("      items.push({\n")
+    out.push("        id: PLUGIN_ID + \":add\",\n")
+    out.push("        title: \"Add: \" + value,\n")
+    out.push("        subtitle: \"Save to \" + PLUGIN_NAME,\n")
+    out.push("        keywords: KEYWORD + \" add\",\n")
+    out.push("        action: { kind: \"run\", actionId: \"add\", payload: value },\n")
+    out.push("      });\n")
+    out.push("    }\n")
+    out.push("  }\n\n")
+    out.push("  const saved = loadItems();\n")
+    out.push("  if (body === \"clear\") {\n")
+    out.push("    items.push({\n")
+    out.push("      id: PLUGIN_ID + \":clear\",\n")
+    out.push("      title: \"Clear \" + PLUGIN_NAME,\n")
+    out.push("      subtitle: saved.length + \" saved\",\n")
+    out.push("      keywords: KEYWORD + \" clear\",\n")
+    out.push("      action: { kind: \"run\", actionId: \"clear\", payload: \"\" },\n")
+    out.push("    });\n")
+    out.push("  }\n\n")
+    out.push("  const filter = (body.length > 0 && !body.startsWith(\"add \") && body !== \"clear\") ? body.toLowerCase() : \"\";\n")
+    out.push("  for (let i = 0; i < saved.length; i += 1) {\n")
+    out.push("    const entry = saved[i];\n")
+    out.push("    if (filter.length === 0 || entry.toLowerCase().indexOf(filter) >= 0) {\n")
+    out.push("      items.push({\n")
+    out.push("        id: PLUGIN_ID + \":item-\" + i,\n")
+    out.push("        title: entry,\n")
+    out.push("        subtitle: \"Copy from \" + PLUGIN_NAME,\n")
+    out.push("        keywords: KEYWORD,\n")
+    out.push("        action: { kind: \"copy\", text: entry },\n")
+    out.push("      });\n")
+    out.push("    }\n")
+    out.push("  }\n\n")
+    out.push("  if (body !== \"clear\" && saved.length > 0) {\n")
+    out.push("    items.push({\n")
+    out.push("      id: PLUGIN_ID + \":clear\",\n")
+    out.push("      title: \"Clear \" + PLUGIN_NAME,\n")
+    out.push("      subtitle: saved.length + \" saved\",\n")
+    out.push("      keywords: KEYWORD + \" clear\",\n")
+    out.push("      action: { kind: \"run\", actionId: \"clear\", payload: \"\" },\n")
+    out.push("    });\n")
+    out.push("  }\n\n")
+    out.push("  if (items.length === 0) {\n")
+    out.push("    items.push({\n")
+    out.push("      id: PLUGIN_ID + \":help\",\n")
+    out.push("      title: PLUGIN_NAME + \": type \" + KEYWORD + \" add <text>\",\n")
+    out.push("      subtitle: \"No saved items yet\",\n")
+    out.push("      keywords: KEYWORD + \" add clear\",\n")
+    out.push("      action: { kind: \"copy\", text: KEYWORD + \" add \" },\n")
+    out.push("    });\n")
+    out.push("  }\n")
+    out.push("  return items;\n")
+    out.push("}\n\n")
+    out.push("splatter_mode === \"action\" ? runAction() : runQuery()\n")
+    out
+}
+
+priv fn build_kv_list_tests(spec: GenerateSpec, sample: str) -> str {
+    let seeded_w = std.json.Writer.new()
+    seeded_w.begin_array()
+    seeded_w.str(sample)
+    seeded_w.end_array()
+    let seeded_items_json = seeded_w.finish()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("plugin_id", spec.id)
+    w.key("cases")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("name", "add_item_query")
+    w.field_str("mode", "query")
+    w.field_str("query", "${spec.keyword} add ${sample}")
+    w.key("storage")
+    w.begin_object()
+    w.end_object()
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:add")
+    w.end_array()
+    w.field_str("expect_action_kind", "run")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "list_saved_items")
+    w.field_str("mode", "query")
+    w.field_str("query", spec.keyword)
+    w.key("storage")
+    w.begin_object()
+    w.field_str("items", seeded_items_json)
+    w.end_object()
+    w.field_u64("expect_min_items", 2u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:item-0")
+    w.str("${spec.id}:clear")
+    w.end_array()
+    w.field_str("expect_action_kind", "copy")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "clear_items_query")
+    w.field_str("mode", "query")
+    w.field_str("query", "${spec.keyword} clear")
+    w.key("storage")
+    w.begin_object()
+    w.field_str("items", seeded_items_json)
+    w.end_object()
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:clear")
+    w.end_array()
+    w.field_str("expect_action_kind", "run")
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+priv fn build_http_json_ts(
+    spec: GenerateSpec,
+    fields: HttpFieldMap,
+) -> str {
+    let out: str = ""
+    out.push("interface PluginAction {\n")
+    out.push("  kind: \"copy\" | \"open_url\" | \"run\";\n")
+    out.push("  text?: string;\n")
+    out.push("  url?: string;\n")
+    out.push("  actionId?: string;\n")
+    out.push("  payload?: string;\n")
+    out.push("}\n\n")
+    out.push("interface PluginItem {\n")
+    out.push("  id: string;\n")
+    out.push("  title: string;\n")
+    out.push("  subtitle?: string;\n")
+    out.push("  keywords?: string;\n")
+    out.push("  action: PluginAction;\n")
+    out.push("}\n\n")
+    out.push("const PLUGIN_ID = ${escape_quoted(spec.id)};\n")
+    out.push("const PLUGIN_NAME = ${escape_quoted(spec.name)};\n")
+    out.push("const KEYWORD = ${escape_quoted(spec.keyword)};\n")
+    out.push("const URL_TEMPLATE = ${escape_quoted(spec.url_template)};\n")
+    out.push("const TITLE_FIELD = ${escape_quoted(fields.title)};\n")
+    out.push("const SUBTITLE_FIELD = ${escape_quoted(fields.subtitle)};\n")
+    out.push("const URL_FIELD = ${escape_quoted(fields.url)};\n\n")
+    out.push("function readPath(obj: any, path: string): string {\n")
+    out.push("  if (path.length === 0 || obj === null || obj === undefined) return \"\";\n")
+    out.push("  const parts = path.split(\".\");\n")
+    out.push("  let cur: any = obj;\n")
+    out.push("  for (let i = 0; i < parts.length; i += 1) {\n")
+    out.push("    if (cur === null || cur === undefined || typeof cur !== \"object\") return \"\";\n")
+    out.push("    cur = cur[parts[i]];\n")
+    out.push("  }\n")
+    out.push("  if (cur === null || cur === undefined) return \"\";\n")
+    out.push("  return \"\" + cur;\n")
+    out.push("}\n\n")
+    out.push("function parseHttpJson(resp: any): any {\n")
+    out.push("  if (typeof resp === \"string\") return JSON.parse(resp);\n")
+    out.push("  if (resp !== null && resp !== undefined && typeof resp.body === \"string\") {\n")
+    out.push("    return JSON.parse(resp.body);\n")
+    out.push("  }\n")
+    out.push("  return resp;\n")
+    out.push("}\n\n")
+    out.push("function extractRows(parsed: any): any[] {\n")
+    out.push("  if (Array.isArray(parsed)) return parsed;\n")
+    out.push("  if (parsed !== null && parsed !== undefined && typeof parsed === \"object\") {\n")
+    out.push("    const keys = [\"items\", \"results\", \"data\", \"hits\", \"entries\"];\n")
+    out.push("    for (let i = 0; i < keys.length; i += 1) {\n")
+    out.push("      const candidate = parsed[keys[i]];\n")
+    out.push("      if (Array.isArray(candidate)) return candidate;\n")
+    out.push("    }\n")
+    out.push("    return [parsed];\n")
+    out.push("  }\n")
+    out.push("  return [];\n")
+    out.push("}\n\n")
+    out.push("const raw = splatter_query.trim();\n")
+    out.push("let body = raw;\n")
+    out.push("if (raw === KEYWORD) {\n")
+    out.push("  body = \"\";\n")
+    out.push("} else if (raw.startsWith(KEYWORD + \" \")) {\n")
+    out.push("  body = raw.slice(KEYWORD.length + 1).trim();\n")
+    out.push("}\n\n")
+    out.push("const reqUrl = URL_TEMPLATE.split(\"{{query}}\").join(encodeURIComponent(body));\n")
+    out.push("const items: PluginItem[] = [];\n\n")
+    out.push("try {\n")
+    out.push("  const resp = splatter_http({ method: \"GET\", url: reqUrl });\n")
+    out.push("  const parsed = parseHttpJson(resp);\n")
+    out.push("  const rows = extractRows(parsed);\n")
+    out.push("  const limit = rows.length < 20 ? rows.length : 20;\n")
+    out.push("  for (let i = 0; i < limit; i += 1) {\n")
+    out.push("    const row = rows[i];\n")
+    out.push("    const title = readPath(row, TITLE_FIELD);\n")
+    out.push("    if (title.length === 0) continue;\n")
+    out.push("    const subtitle = readPath(row, SUBTITLE_FIELD);\n")
+    out.push("    const rawUrl = readPath(row, URL_FIELD);\n")
+    out.push("    let action: PluginAction = { kind: \"copy\", text: title };\n")
+    out.push("    if (rawUrl.startsWith(\"https://\") || rawUrl.startsWith(\"http://\")) {\n")
+    out.push("      action = { kind: \"open_url\", url: splatter_url(rawUrl) };\n")
+    out.push("    }\n")
+    out.push("    items.push({\n")
+    out.push("      id: PLUGIN_ID + \":item-\" + i,\n")
+    out.push("      title: title,\n")
+    out.push("      subtitle: subtitle.length > 0 ? subtitle : PLUGIN_NAME,\n")
+    out.push("      keywords: KEYWORD,\n")
+    out.push("      action: action,\n")
+    out.push("    });\n")
+    out.push("  }\n")
+    out.push("} catch (e) {\n")
+    out.push("  items.push({\n")
+    out.push("    id: PLUGIN_ID + \":error\",\n")
+    out.push("    title: PLUGIN_NAME + \" request failed\",\n")
+    out.push("    subtitle: reqUrl,\n")
+    out.push("    keywords: KEYWORD,\n")
+    out.push("    action: { kind: \"copy\", text: reqUrl },\n")
+    out.push("  });\n")
+    out.push("}\n\n")
+    out.push("items\n")
+    out
+}
+
+priv fn build_http_json_mock_body(
+    spec: GenerateSpec,
+    parsed_url: ParsedUrl,
+    fields: HttpFieldMap,
+    sample: str,
+) -> str {
+    let root = mock_node_empty()
+    let title_parts = fields.title.split(".")
+    mock_node_insert(mut root, title_parts.view_of(), 0u64, "${spec.name}: ${sample}")
+    if !fields.subtitle.is_empty() && fields.subtitle != fields.title {
+        let sub_parts = fields.subtitle.split(".")
+        mock_node_insert(mut root, sub_parts.view_of(), 0u64, "Result for ${sample}")
+    }
+    if !fields.url.is_empty() && fields.url != fields.title && fields.url != fields.subtitle {
+        let url_parts = fields.url.split(".")
+        mock_node_insert(mut root, url_parts.view_of(), 0u64, "${parsed_url.origin}item/1")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    mock_node_write(mut w, root)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_http_json_tests(
+    spec: GenerateSpec,
+    parsed_url: ParsedUrl,
+    fields: HttpFieldMap,
+    sample: str,
+) -> str {
+    let resolved_url = spec.url_template.replace("{{query}}", url_encode_component(sample))
+    let mock_body = build_http_json_mock_body(spec, parsed_url, fields, sample)
+    let expected_action = if fields.url.is_empty() { "copy" } else { "open_url" }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("plugin_id", spec.id)
+    w.key("cases")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("name", "http_search_sample")
+    w.field_str("mode", "query")
+    w.field_str("query", "${spec.keyword} ${sample}")
+    w.key("mock_http")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("method", "GET")
+    w.field_str("url", resolved_url)
+    w.field_u64("status", 200u64)
+    w.field_str("body", mock_body)
+    w.end_object()
+    w.end_array()
+    w.field_u64("expect_min_items", 1u64)
+    w.key("expect_ids")
+    w.begin_array()
+    w.str("${spec.id}:item-0")
+    w.end_array()
+    w.field_str("expect_action_kind", expected_action)
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+pub fn parse_generate_spec_json(raw: str) -> Result<GenerateSpec, str> {
+    let parsed_val: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(val) = parsed_val else {
+        return .Err("invalid JSON in generate spec")
+    }
+    if !val.is_object() {
+        return .Err("generate spec must be a JSON object")
+    }
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let decoded: Result<GenerateSpec, std.json.Bad> = try {
+        let .Some(template) = c.opt_str("template")? else {
+            return .Err("missing required field: template")
+        }
+        let .Some(id) = c.opt_str("id")? else {
+            return .Err("missing required field: id")
+        }
+        let .Some(name) = c.opt_str("name")? else {
+            return .Err("missing required field: name")
+        }
+        let .Some(keyword) = c.opt_str("keyword")? else {
+            return .Err("missing required field: keyword")
+        }
+        GenerateSpec {
+            template: template,
+            id: id,
+            name: name,
+            description: c.str_or("description", "")?,
+            keyword: keyword,
+            url_template: c.str_or("url_template", "")?,
+            transform: c.str_or("transform", "upper")?,
+            host: c.str_or("host", "")?,
+            title_field: c.str_or("title_field", "title")?,
+            subtitle_field: c.str_or("subtitle_field", "subtitle")?,
+            url_field: c.str_or("url_field", "url")?,
+            sample_query: c.str_or("sample_query", "example")?,
+        }
+    }
+    match decoded {
+        .Ok(spec) => .Ok(spec),
+        .Err(bad) => .Err("invalid generate spec field: ${bad.format()}"),
+    }
+}
+
+pub fn generate_plugin_files(spec: GenerateSpec) -> Result<GeneratedPluginFiles, str> {
+    if !valid_gen_id(spec.id) {
+        return .Err("invalid plugin id '${spec.id}': use lowercase a-z, 0-9, '-' or '_'")
+    }
+    if spec.name.trim().is_empty() {
+        return .Err("plugin name must not be empty")
+    }
+    if !valid_keyword(spec.keyword) {
+        return .Err("plugin keyword must be non-empty and contain no whitespace")
+    }
+
+    let sample_trimmed = spec.sample_query.trim()
+    let sample = if sample_trimmed.is_empty() { "example" } else { sample_trimmed }
+
+    let plugin_toml: str = ""
+    let index_ts: str = ""
+    let tests_json: str = ""
+
+    if spec.template == "url-shortcut" {
+        let parsed_url = validate_url_template(spec.url_template)?
+        let caps: Vec<str> = ["open_url = true"]
+        plugin_toml = build_toml(spec, 80u64, caps.view_of())
+        index_ts = build_url_shortcut_ts(spec, parsed_url)
+        tests_json = build_url_shortcut_tests(spec, sample)
+    } else if spec.template == "text-transform" {
+        let transform = validate_transform(spec.transform)?
+        let caps: Vec<str> = ["clipboard_read = true"]
+        plugin_toml = build_toml(spec, 80u64, caps.view_of())
+        index_ts = build_text_transform_ts(spec, transform)
+        tests_json = build_text_transform_tests(spec, transform, sample)
+    } else if spec.template == "kv-list" {
+        let caps: Vec<str> = ["storage = true"]
+        plugin_toml = build_toml(spec, 80u64, caps.view_of())
+        index_ts = build_kv_list_ts(spec)
+        tests_json = build_kv_list_tests(spec, sample)
+    } else if spec.template == "http-json" {
+        let parsed_url = validate_url_template(spec.url_template)?
+        let host_trimmed = spec.host.trim()
+        let exact_host: str = if host_trimmed.is_empty() {
+            parsed_url.host.clone()
+        } else {
+            let norm = gen_ascii_lower(host_trimmed)
+            if !valid_hostname(norm) {
+                return .Err("invalid host '${spec.host}': must be an exact hostname")
+            }
+            if norm != parsed_url.host {
+                return .Err("host '${norm}' does not match url_template host '${parsed_url.host}'")
+            }
+            norm
+        }
+        let title_field = spec.title_field.trim()
+        if !valid_field_path(title_field) {
+            return .Err("invalid title_field '${spec.title_field}'")
+        }
+        let subtitle_field = spec.subtitle_field.trim()
+        if !subtitle_field.is_empty() && !valid_field_path(subtitle_field) {
+            return .Err("invalid subtitle_field '${spec.subtitle_field}'")
+        }
+        let url_field = spec.url_field.trim()
+        if !url_field.is_empty() && !valid_field_path(url_field) {
+            return .Err("invalid url_field '${spec.url_field}'")
+        }
+        let fields = HttpFieldMap {
+            title: title_field,
+            subtitle: subtitle_field,
+            url: url_field,
+        }
+        let caps: Vec<str> = [
+            "open_url = true",
+            "net_hosts = [${escape_quoted(exact_host)}]",
+        ]
+        plugin_toml = build_toml(spec, 2500u64, caps.view_of())
+        index_ts = build_http_json_ts(spec, fields)
+        tests_json = build_http_json_tests(spec, parsed_url, fields, sample)
+    } else {
+        return .Err("unknown template '${spec.template}': expected url-shortcut, text-transform, kv-list, or http-json")
+    }
+
+    if (try parse_plugin_manifest(plugin_toml)) is .Err(e) {
+        return .Err("generated plugin.toml failed manifest validation: ${e}")
+    }
+
+    .Ok(GeneratedPluginFiles {
+        plugin_id: spec.id.clone(),
+        plugin_toml: move plugin_toml,
+        index_ts: move index_ts,
+        tests_json: move tests_json,
+    })
+}

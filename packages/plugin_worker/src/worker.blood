@@ -1,23 +1,79 @@
 namespace splatter
 
+priv layer StdioProxyNet: PluginNet needs { std.sys.Stdio } {
+    fn request(req: HttpProxyRequest) -> HttpProxyResponse {
+        let line = "{\"http_req\":${std.json.encode<HttpProxyRequest>(req)}}\n"
+        if (try std.sys.Stdio.write_out(line)).is_err() {
+            return HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy write failed" }
+        }
+        let frame = std.bytes.Bytes.new()
+        loop {
+            let .Ok(n) = try std.sys.Stdio.read_in(mut frame) else {
+                return HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy read failed" }
+            }
+            if n == 0 {
+                return HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy EOF" }
+            }
+            if frame.len() > 2_097_152 {
+                return HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy response too large" }
+            }
+            if frame.view_range(frame.len() - 1, frame.len())[0] == '\n' { break }
+        }
+        let .Ok(text) = try frame.to_str() else {
+            return HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy invalid utf8" }
+        }
+        match (try std.json.decode<HttpProxyResponse>(text)) {
+            .Ok(resp) => resp,
+            .Err(_) => HttpProxyResponse { ok: false, status: 0u32, body: "", error: "http proxy invalid json" },
+        }
+    }
+}
+
 priv struct Worker {
     registry: PluginRegistry
     session: u64 = 0
 }
 
-priv fn Worker.handle(mut w: Worker, req: PluginRequest) -> PluginResponse needs { std.sys.Fs, std.sys.Clock } {
+priv fn Worker.handle(mut w: Worker, req: PluginRequest) -> PluginResponse needs { std.sys.Fs, std.sys.Clock, PluginNet } {
     w.registry.set_storage_dir(req.storage_dir)
+    if req.job is .Verify { probes } {
+        if req.routes.is_empty() {
+            return PluginResponse {
+                serial: req.serial,
+                errors: ["verify requires a target route"],
+                reply: .Verified { ok: false, diagnostics: ["no route provided"], probes_passed: 0u64, digest: "" },
+            }
+        }
+        let report = verify_plugin_dir(req.routes[0].dir, probes, false)
+        return PluginResponse {
+            serial: req.serial,
+            errors: [],
+            reply: .Verified {
+                ok: report.ok,
+                diagnostics: report.diagnostics,
+                probes_passed: report.probes_passed,
+                digest: req.routes[0].digest.clone(),
+            },
+        }
+    }
     w.registry.load_routes(req.routes.view_of())
     let _ = w.registry.reload_if_changed(req.routes.clone(), req.session)
     w.session = req.session
     let reply: PluginReply = match req.job {
         .Search { query } => {
-            let items = w.registry.query_all(query, req.clipboard, req.routes)
+            let items = w.registry.query_all_with(query, req.clipboard, req.routes, req.config, req.net_enabled, req.clipboard_history)
             .Results { items }
         }
-        .Run { plugin_id, action_id, payload } => {
-            let action = w.registry.run_action(plugin_id, action_id, payload, req.clipboard)
+        .Run { plugin_id, action_id, payload, provenance } => {
+            let action = w.registry.run_action_with(plugin_id, action_id, payload, provenance, req.clipboard, req.config, req.net_enabled)
             .Follow { action }
+        }
+        .Operate { plugin_id, op_id, input, provenance } => {
+            let result = w.registry.run_operation(plugin_id, op_id, input, provenance, req.clipboard, req.config, req.net_enabled)
+            .Operated { result }
+        }
+        .Verify { .. } => {
+            .Verified { ok: false, diagnostics: ["unreachable"], probes_passed: 0u64, digest: "" }
         }
     }
     let errors = std.mem.replace(mut w.registry.errors, [])
@@ -38,15 +94,51 @@ pub fn serve_plugins() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } 
         let .Ok(text) = try frame.to_str() else { return 1 }
         let .Some(req) = PluginRequest.decode(text) else { return 1 }
         if req.routes.is_empty() { return 1 }
-        let response = worker.handle(req)
+        let response = if req.net_enabled {
+            provide { StdioProxyNet } { worker.handle(req) }
+        } else {
+            provide { NoPluginNet } { worker.handle(req) }
+        }
         let line = response.encode()
         line.push("\n")
         if (try std.sys.Stdio.write_out(line)).is_err() { return 1 }
     }
 }
 
+pub fn run_verify_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = ""
+    let require_fixtures = false
+    let probes: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--require-fixtures" {
+            require_fixtures = true
+        } else if a == "--probe" && i + 1u64 < args.len {
+            probes.push(args[i + 1u64].clone())
+            i += 1u64
+        } else if dir.is_empty() {
+            dir = a.clone()
+        }
+        i += 1u64
+    }
+    if dir.is_empty() {
+        let _ = try std.sys.Stdio.write_out("{\"ok\":false,\"diagnostics\":[\"usage: splatter-worker --verify <dir> [--require-fixtures] [--probe <q>]\"]}\n")
+        return 2
+    }
+    let report = verify_plugin_dir(dir, probes, require_fixtures)
+    let out = std.json.encode<VerifyReport>(report)
+    out.push("\n")
+    let _ = try std.sys.Stdio.write_out(out)
+    if report.ok { 0 } else { 1 }
+}
+
 namespace worker
 
 pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() >= 1u64 && args[0] == "--verify" {
+        return splatter.run_verify_cli(args.view_of())
+    }
     splatter.serve_plugins()
 }

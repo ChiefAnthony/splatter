@@ -1,0 +1,496 @@
+namespace splatter
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyHttpMock {
+    pub url_contains: str
+    pub status: u32 = 200u32
+    pub body: str = "{}"
+    pub ok: bool = true
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyFixture {
+    pub name: str
+    pub mode: str = "query"
+    pub query: str = ""
+    pub action_id: str = ""
+    pub payload: str = ""
+    pub clipboard: str = ""
+    pub storage: Map<str, str> = Map.new()
+    pub http_mocks: Vec<VerifyHttpMock> = []
+    pub expect_min_items: u64 = 0u64
+    pub expect_ids: Vec<str> = []
+    pub expect_visible_ids: Vec<str> = []
+    pub expect_action_kind: str = ""
+    pub expect_error_contains: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyFixtureSuite {
+    pub fixtures: Vec<VerifyFixture> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub ok: bool
+    pub plugin_id: str = ""
+    pub probes_passed: u64 = 0u64
+    pub diagnostics: Vec<str> = []
+}
+
+priv layer VerifyFixtureClock: std.sys.Clock {
+    fn now() -> u64 { 123_456_789_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer VerifyFakeNet(mocks: Vec<VerifyHttpMock>): PluginNet {
+    fn request(req: HttpProxyRequest) -> HttpProxyResponse {
+        for m in mocks {
+            if req.url.contains(m.url_contains) {
+                return HttpProxyResponse { ok: m.ok, status: m.status, body: m.body.clone(), error: m.error.clone() }
+            }
+        }
+        HttpProxyResponse { ok: false, status: 404u32, body: "", error: "no verify mock matched url '${req.url}'" }
+    }
+}
+
+priv fn action_kind_name(action: Action) -> str {
+    match action {
+        .CopyText { .. } => "copy"
+        .PasteText { .. } => "paste"
+        .OpenUrl { .. } => "open_url"
+        .EnterPlugin { .. } => "enter"
+        .OpenForm { .. } => "open_form"
+        .Toast { .. } => "toast"
+        .RunPluginAction { .. } => "run"
+        .Noop => "noop"
+        _ => "other"
+    }
+}
+
+priv fn jval_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn jval_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+priv fn jval_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn jval_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(elem) {
+                    if elem.as_str() is .Some(s) { out.push(s) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jval_str_map(obj: std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if obj.get_view(key) is .Some(m) {
+        if m is std.json.Value.Object { keys, values } {
+            for i in 0..keys.len() {
+                if i < values.len() {
+                    if values[i].as_str() is .Some(s) {
+                        out.insert(keys[i].clone(), s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jval_http_mocks(obj: std.json.Value, key: str) -> Vec<VerifyHttpMock> {
+    let out: Vec<VerifyHttpMock> = []
+    if obj.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(elem) {
+                    let url_contains = jval_str(elem, "url_contains", "")
+                    let url_exact = jval_str(elem, "url", "")
+                    let matcher = if !url_contains.is_empty() { url_contains } else { url_exact }
+                    let status = jval_u64(elem, "status", 200u64).to_u32()
+                    let body = jval_str(elem, "body", "{}")
+                    let ok = jval_bool(elem, "ok", true)
+                    let error = jval_str(elem, "error", "")
+                    if !matcher.is_empty() {
+                        out.push(VerifyHttpMock { url_contains: matcher, status, body, ok, error })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_one_fixture(elem: std.json.Value) -> VerifyFixture {
+    let name = jval_str(elem, "name", "fixture")
+    let mode = jval_str(elem, "mode", "query")
+    let query = jval_str(elem, "query", "")
+    let action_id = jval_str(elem, "action_id", "")
+    let payload = jval_str(elem, "payload", "")
+    let clipboard = jval_str(elem, "clipboard", "")
+    let expect_min_items = jval_u64(elem, "expect_min_items", 0u64)
+    let expect_action_kind = jval_str(elem, "expect_action_kind", "")
+    let expect_error_contains = jval_str(elem, "expect_error_contains", "")
+    let storage = jval_str_map(elem, "storage")
+    let http_mocks = jval_http_mocks(elem, "http_mocks")
+    if http_mocks.is_empty() {
+        http_mocks = jval_http_mocks(elem, "mock_http")
+    }
+    let expect_ids = jval_str_list(elem, "expect_ids")
+    let expect_visible_ids = jval_str_list(elem, "expect_visible_ids")
+    VerifyFixture {
+        name, mode, query, action_id, payload, clipboard, storage, http_mocks,
+        expect_min_items, expect_ids, expect_visible_ids, expect_action_kind, expect_error_contains,
+    }
+}
+
+priv fn parse_verify_fixtures(text: str) -> Result<Vec<VerifyFixture>, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Ok([]) }
+    let root = match (try std.json.Value.parse(trimmed)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("tests.json: invalid JSON"),
+    }
+    let out: Vec<VerifyFixture> = []
+    if root.is_array() {
+        for i in 0..root.len() {
+            if root.at_view(i) is .Some(elem) {
+                out.push(parse_one_fixture(elem))
+            }
+        }
+        return .Ok(out)
+    }
+    if root.get_view("fixtures") is .Some(arr) {
+        if !arr.is_array() { return .Err("tests.json: 'fixtures' must be an array") }
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(elem) {
+                out.push(parse_one_fixture(elem))
+            }
+        }
+        return .Ok(out)
+    }
+    if root.get_view("cases") is .Some(arr) {
+        if !arr.is_array() { return .Err("tests.json: 'cases' must be an array") }
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(elem) {
+                out.push(parse_one_fixture(elem))
+            }
+        }
+        return .Ok(out)
+    }
+    .Err("tests.json: expected array or object with 'fixtures'")
+}
+
+priv fn run_single_fixture(
+    route: PluginRoute,
+    compiled: ps.Compiled,
+    fx: VerifyFixture,
+    mut diagnostics: Vec<str>,
+) -> bool {
+    let manifest = route.manifest.clone()
+    let state = plugin_host_state_new()
+    for k in fx.storage.keys_view() {
+        if fx.storage.lookup(k) is .Some(v) {
+            state.storage.insert(k.clone(), v)
+        }
+    }
+    let ctx = HostRunContext {
+        manifest: manifest.clone(),
+        origin: route.origin,
+        digest: route.digest.clone(),
+        clipboard: fx.clipboard.clone(),
+        net_enabled: !manifest.caps.net_hosts.is_empty(),
+    }
+    let mode = std.text.ascii_lower_str(fx.mode.trim())
+    let decode_diags: Vec<str> = []
+
+    if mode == "action" {
+        let res = provide { VerifyFixtureClock, std.sys.MemFs, VerifyFakeNet(fx.http_mocks.clone()) } {
+            plugin_eval_action_ctx(ctx, compiled, fx.action_id, fx.payload, [], mut state, mut decode_diags)
+        }
+        match res {
+            .Err(err) => {
+                if !fx.expect_error_contains.is_empty() && err.contains(fx.expect_error_contains) {
+                    return true
+                }
+                diagnostics.push("fixture '${fx.name}': runtime error: ${err}")
+                return false
+            }
+            .Ok(action) => {
+                if !fx.expect_error_contains.is_empty() {
+                    diagnostics.push("fixture '${fx.name}': expected error containing '${fx.expect_error_contains}'")
+                    return false
+                }
+                if !decode_diags.is_empty() {
+                    for d in decode_diags { diagnostics.push("fixture '${fx.name}': ${d}") }
+                    return false
+                }
+                if !plugin_action_permitted(action, manifest, true) {
+                    diagnostics.push("fixture '${fx.name}': follow-up action denied by policy")
+                    return false
+                }
+                if !fx.expect_action_kind.is_empty() && action_kind_name(action) != fx.expect_action_kind {
+                    diagnostics.push("fixture '${fx.name}': expected action '${fx.expect_action_kind}', got '${action_kind_name(action)}'")
+                    return false
+                }
+                return true
+            }
+        }
+    }
+
+    let res = provide { VerifyFixtureClock, std.sys.MemFs, VerifyFakeNet(fx.http_mocks.clone()) } {
+        plugin_eval_compiled_ctx(ctx, compiled, fx.query, mut state, mut decode_diags)
+    }
+    match res {
+        .Err(err) => {
+            if !fx.expect_error_contains.is_empty() && err.contains(fx.expect_error_contains) {
+                return true
+            }
+            diagnostics.push("fixture '${fx.name}': runtime error: ${err}")
+            false
+        }
+        .Ok(items) => {
+            if !fx.expect_error_contains.is_empty() {
+                diagnostics.push("fixture '${fx.name}': expected error containing '${fx.expect_error_contains}'")
+                return false
+            }
+            if !decode_diags.is_empty() {
+                for d in decode_diags { diagnostics.push("fixture '${fx.name}': ${d}") }
+                return false
+            }
+            for item in items {
+                if !plugin_item_valid(item, [route.clone()]) {
+                    diagnostics.push("fixture '${fx.name}': item '${item.id}' rejected by policy")
+                    return false
+                }
+            }
+            if items.len() < fx.expect_min_items {
+                diagnostics.push("fixture '${fx.name}': expected at least ${fx.expect_min_items} items, got ${items.len()}")
+                return false
+            }
+            for want_id in fx.expect_ids {
+                let found = for item in items {
+                    if item.id == want_id { break true }
+                } else { false }
+                if !found {
+                    diagnostics.push("fixture '${fx.name}': missing expected item id '${want_id}'")
+                    return false
+                }
+            }
+            if !fx.expect_action_kind.is_empty() {
+                if items.is_empty() {
+                    diagnostics.push("fixture '${fx.name}': expected action '${fx.expect_action_kind}' but got 0 items")
+                    return false
+                }
+                if action_kind_name(items[0].action) != fx.expect_action_kind {
+                    diagnostics.push("fixture '${fx.name}': expected first action '${fx.expect_action_kind}', got '${action_kind_name(items[0].action)}'")
+                    return false
+                }
+            }
+            if !fx.query.trim().is_empty() {
+                let ranked = group_search_results(rank_catalog(fx.query, items.view_of(), { _ => 0i64 }, 9u64))
+                for want_vis in fx.expect_visible_ids {
+                    let vis = for r in ranked {
+                        if r.item.id == want_vis { break true }
+                    } else { false }
+                    if !vis {
+                        diagnostics.push("fixture '${fx.name}': item '${want_vis}' was not visible after ranking")
+                        return false
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn default_trigger_probe(manifest: PluginManifest) -> str {
+    let tokens = plugin_command_tokens(manifest)
+    if !tokens.is_empty() {
+        return "${tokens[0]} test"
+    }
+    "test"
+}
+
+priv fn verify_reject_symlinks(dir: str, rel: str, depth: u64, mut diagnostics: Vec<str>) needs { std.sys.Fs } {
+    if depth > 16u64 {
+        diagnostics.push("plugin directory nesting exceeds limit")
+        return
+    }
+    let meta = try std.sys.Fs.stat(dir)
+    if meta is .Ok(st) {
+        if st.kind is .Symlink {
+            let label = if rel.is_empty() { dir.clone() } else { rel.clone() }
+            diagnostics.push("plugin directory must not contain symlinks: '${label}'")
+            return
+        }
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "${rel}/${entry.name}" }
+        let child_path = std.path.join(dir, entry.name)
+        if entry.kind is .Symlink {
+            diagnostics.push("plugin directory must not contain symlinks: '${child_rel}'")
+        } else if entry.kind is .Dir {
+            verify_reject_symlinks(child_path, child_rel, depth + 1u64, mut diagnostics)
+        }
+    }
+}
+
+pub fn verify_plugin_dir(dir: str, extra_probes: Vec<str>, require_fixtures: bool) -> VerifyReport needs { std.sys.Fs } {
+    let diagnostics: Vec<str> = []
+    verify_reject_symlinks(dir, "", 0u64, mut diagnostics)
+    if !diagnostics.is_empty() {
+        return VerifyReport { ok: false, diagnostics }
+    }
+    let manifest_path = std.path.join(dir, "plugin.toml")
+    let manifest_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    let .Some(manifest_text) = manifest_opt else {
+        diagnostics.push("cannot read plugin.toml in '${dir}'")
+        return VerifyReport { ok: false, diagnostics }
+    }
+    let manifest = match (try parse_plugin_manifest(manifest_text)) {
+        .Ok(m) => m,
+        .Err(e) => {
+            diagnostics.push("invalid plugin.toml: ${e}")
+            return VerifyReport { ok: false, diagnostics }
+        }
+    }
+    let entry_path = std.path.join(dir, manifest.entry)
+    let source_opt: Option<str> = try std.sys.Fs.read_text(entry_path)
+    let .Some(source_code) = source_opt else {
+        diagnostics.push("cannot read entry '${manifest.entry}'")
+        return VerifyReport { ok: false, plugin_id: manifest.id.clone(), diagnostics }
+    }
+    let script = ps.Script { name: manifest.entry.clone(), code: source_code }
+    let compiled_res = if manifest.entry.ends_with(".ts") {
+        ps.compile_ts_script(script, true, .Some(262_144u64))
+    } else {
+        ps.compile_script(script, true, .Some(262_144u64))
+    }
+    let compiled = match compiled_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            diagnostics.push("compile failed: ${e.kind}: ${e.message}")
+            return VerifyReport { ok: false, plugin_id: manifest.id.clone(), diagnostics }
+        }
+    }
+
+    let route = PluginRoute { dir: dir.clone(), manifest: manifest.clone(), origin: .User }
+    let fixtures: Vec<VerifyFixture> = []
+    let tests_path = std.path.join(dir, "tests.json")
+    if std.sys.Fs.exists(tests_path) ?? false {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(tests_path)
+        let .Some(raw_tests) = raw_opt else {
+            diagnostics.push("cannot read tests.json")
+            return VerifyReport { ok: false, plugin_id: manifest.id.clone(), diagnostics }
+        }
+        match parse_verify_fixtures(raw_tests) {
+            .Ok(parsed) => {
+                for f in move parsed { fixtures.push(f) }
+            }
+            .Err(err) => {
+                diagnostics.push(err)
+                return VerifyReport { ok: false, plugin_id: manifest.id.clone(), diagnostics }
+            }
+        }
+    }
+
+    let has_meaningful_fixture = for f in fixtures {
+        if f.expect_min_items > 0u64 || !f.expect_ids.is_empty() || !f.expect_visible_ids.is_empty() || !f.expect_action_kind.is_empty() {
+            break true
+        }
+    } else { false }
+
+    if require_fixtures {
+        if fixtures.is_empty() {
+            diagnostics.push("generated plugin requires tests.json with at least one fixture")
+        } else if !has_meaningful_fixture {
+            diagnostics.push("tests.json fixtures must assert at least one expected item, id, or action")
+        }
+    }
+
+    let passed: u64 = 0u64
+    let all_ok = diagnostics.is_empty()
+    for fx in fixtures {
+        if run_single_fixture(route, compiled, fx, mut diagnostics) {
+            passed += 1u64
+        } else {
+            all_ok = false
+        }
+    }
+
+    // Host-owned contract probes: always run for non-network plugins, and also for network plugins
+    // that lack meaningful fixture assertions so crashing network plugins cannot pass with trivial fixtures.
+    if manifest.caps.net_hosts.is_empty() || !has_meaningful_fixture {
+        let host_probes: Vec<str> = [default_trigger_probe(manifest)]
+        for ep in extra_probes {
+            if !ep.trim().is_empty() && !host_probes.contains(ep) {
+                host_probes.push(ep.clone())
+            }
+        }
+        for q in host_probes {
+            let fx = VerifyFixture {
+                name: "host-contract:${q}",
+                mode: "query",
+                query: q.clone(),
+                clipboard: "splatter-verify-clipboard",
+                expect_min_items: 0u64,
+            }
+            if run_single_fixture(route, compiled, fx, mut diagnostics) {
+                passed += 1u64
+            } else {
+                all_ok = false
+            }
+        }
+        // Host-owned bogus action probe: must never emit an unauthorized follow-up action or crash.
+        let bad_act = VerifyFixture {
+            name: "host-contract:unknown-action",
+            mode: "action",
+            action_id: "__splatter_unknown_action__",
+            payload: "",
+            clipboard: "splatter-verify-clipboard",
+        }
+        if run_single_fixture(route, compiled, bad_act, mut diagnostics) {
+            passed += 1u64
+        } else {
+            all_ok = false
+        }
+    }
+
+    if passed == 0u64 {
+        all_ok = false
+        diagnostics.push("verification ran 0 passing probes")
+    }
+
+    VerifyReport {
+        ok: all_ok && diagnostics.is_empty(),
+        plugin_id: manifest.id,
+        probes_passed: passed,
+        diagnostics,
+    }
+}

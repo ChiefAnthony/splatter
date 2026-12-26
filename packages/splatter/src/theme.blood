@@ -47,14 +47,14 @@ pub fn glass_knobs_for(cfg: SplatterConfig) -> ui.GlassKnobs {
     }
 }
 
-pub fn root_panel_style(cfg: SplatterConfig) -> ui.Style {
+pub fn root_panel_style_for(cfg: SplatterConfig, pal: ThemePalette) -> ui.Style {
     let fill = if cfg.liquid_glass {
-        ui.Color.mix_srgb(ui.Color.from_rgb(BLOOD_GLASS_HEX, 0.62),
+        ui.Color.mix_srgb(ui.Color.from_rgb(pal.glass, 0.62),
             ui.Color.from_rgb(cfg.glass_tint_rgb, 0.62), cfg.glass_tint_alpha)
     } else {
-        ui.Color.from_rgb(BLOOD_SURFACE_HEX, 1.0)
+        ui.Color.from_rgb(pal.surface, 1.0)
     }
-    let edge = if cfg.liquid_glass { ui.Color.from_rgb(BLOOD_BONE_HEX, 0.16) } else { ui.Color.from_rgb(BLOOD_BORDER_HEX, 1.0) }
+    let edge = if cfg.liquid_glass { ui.Color.from_rgb(pal.bone, 0.16) } else { ui.Color.from_rgb(pal.border, 1.0) }
     ui.Style {
         bg: .Some(fill),
         radius: cfg.corner_radius,
@@ -63,6 +63,10 @@ pub fn root_panel_style(cfg: SplatterConfig) -> ui.Style {
         border_w: 1.0,
         border: .Some(edge),
     }
+}
+
+priv fn root_panel_style(cfg: SplatterConfig) -> ui.Style {
+    root_panel_style_for(cfg, ThemePalette.blood())
 }
 
 /// Shortens `text` to at most `max_chars` characters, ending in "…" when anything was cut.

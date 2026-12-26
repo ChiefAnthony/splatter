@@ -7,11 +7,92 @@ pub enum ItemSource {
     Plugin
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum PluginOrigin {
+    Bundled
+    User
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginIdentity {
+    pub id: str
+    pub origin: PluginOrigin = .User
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginGrant {
+    pub identity: PluginIdentity
+    pub approved_caps: PluginCaps = PluginCaps {}
+    pub approval_digest: str = ""
+    pub approved_at: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSwatch {
+    pub label: str
+    pub hex: str
+    pub rgb: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDetailField {
+    pub label: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDetail {
+    pub heading: str = ""
+    pub hero: str = ""
+    pub body: str = ""
+    pub swatch_rgb: Option<u32> = .None
+    pub swatches: Vec<PluginSwatch> = []
+    pub fields: Vec<PluginDetailField> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginFormField {
+    pub key: str
+    pub label: str
+    pub kind: str = "text"
+    pub placeholder: str = ""
+    pub default_value: str = ""
+    pub options: Vec<str> = []
+    pub required: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginFormSpec {
+    pub plugin_id: str
+    pub title: str
+    pub submit_label: str = "submit"
+    pub action_id: str
+    pub fields: Vec<PluginFormField> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSecondaryAction {
+    pub label: str
+    pub hint: str = ""
+    pub action: Action
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WorkflowStepResult {
+    Value { text: str, provenance: Vec<str> = [] }
+    Error { code: str, message: str }
+}
+
 @derive(Eq, Show, std.Json)
 pub enum Action {
     LaunchApp { bundle_path: str, bundle_id: str }
     OpenUrl { url: str }
     CopyText { text: str }
+    PasteText { text: str }
+    EnterPlugin { plugin_id: str, prefix: str = "" }
+    OpenForm { form: PluginFormSpec }
+    ClipboardOp { op: str, entry_id: str = "" }
+    Toast { message: str }
     OpenSettings
     OpenAiSettings
     ToggleCompactMode
@@ -19,7 +100,7 @@ pub enum Action {
     HideItem { item_id: str }
     ResetHiddenItems
     ReloadIndex
-    RunPluginAction { plugin_id: str, action_id: str, payload: str }
+    RunPluginAction { plugin_id: str, action_id: str, payload: str, provenance: Vec<str> = [] }
     RunAi { mode: str, prompt: str }
     SetAgentModel { spec: str }
     CancelAi
@@ -36,12 +117,41 @@ pub struct CommandItem {
     pub icon_path: str
     pub source: ItemSource
     pub action: Action
+    pub badge: str = ""
+    pub layout: str = ""
+    pub swatch_rgb: Option<u32> = .None
+    pub secondary_actions: Vec<PluginSecondaryAction> = []
+    pub detail: Option<PluginDetail> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResultGroup {
+    None
+    Favorites
+    Suggestions
+    Running
+    Apps
+    Commands
+    Web
+    Plugins
+}
+
+@derive(Eq, Show)
+pub struct RankedItem {
+    pub item: CommandItem
+    pub score: i64
+    pub match_positions: Vec<u64>
+    pub group: ResultGroup = .None
+    pub is_favorite: bool = false
+    pub is_running: bool = false
 }
 
 @derive(std.Json)
 pub enum PluginJob {
     Search { query: str }
-    Run { plugin_id: str, action_id: str, payload: str }
+    Run { plugin_id: str, action_id: str, payload: str, provenance: Vec<str> = [] }
+    Verify { probes: Vec<str> = [] }
+    Operate { plugin_id: str, op_id: str, input: str, provenance: Vec<str> = [] }
 }
 
 @derive(std.Json)
@@ -51,13 +161,49 @@ pub struct PluginRequest {
     pub storage_dir: str
     pub routes: Vec<PluginRoute>
     pub clipboard: str
+    pub clipboard_history: Vec<str> = []
     pub job: PluginJob
+    pub config: Map<str, str> = Map.new()
+    pub active_scope: str = ""
+    pub grants: Vec<PluginGrant> = []
+    pub net_enabled: bool = false
+}
+
+@derive(std.Json)
+pub struct HttpProxyHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct HttpProxyRequest {
+    pub plugin_id: str
+    pub origin: PluginOrigin = .User
+    pub digest: str = ""
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<HttpProxyHeader> = []
+    pub secret_headers: Vec<HttpProxyHeader> = []
+    pub body: str = ""
+    pub timeout_ms: u64 = 2000u64
+    pub cache_ttl_s: u64 = 0u64
+    pub allowed_hosts: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct HttpProxyResponse {
+    pub ok: bool
+    pub status: u32 = 0u32
+    pub body: str = ""
+    pub error: str = ""
 }
 
 @derive(std.Json)
 pub enum PluginReply {
     Results { items: Vec<CommandItem> }
     Follow { action: Action }
+    Verified { ok: bool, diagnostics: Vec<str>, probes_passed: u64, digest: str = "" }
+    Operated { result: WorkflowStepResult }
 }
 
 @derive(std.Json)

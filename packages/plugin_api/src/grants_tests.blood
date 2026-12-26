@@ -1,0 +1,266 @@
+namespace splatter
+
+priv fn privileged_route(id: str, origin: PluginOrigin, digest: str) -> PluginRoute {
+    PluginRoute {
+        dir: "/plugins/${id}",
+        origin,
+        digest: digest.clone(),
+        manifest: PluginManifest {
+            id: id.clone(),
+            name: "Privileged ${id}",
+            description: "Uses privileged capabilities",
+            keyword: "priv",
+            routing: .Explicit,
+            caps: PluginCaps {
+                clipboard_read: true,
+                clipboard_write: true,
+                paste_text: true,
+                storage: true,
+                open_url: true,
+                ambient_routing: true,
+                net_hosts: ["api.example.com"],
+                allow_taint: ["clipboard"],
+                read_paths: ["/tmp/demo"],
+                url_schemes: ["linear"],
+                secrets: [PluginSecretBinding { key: "api_token", host: "api.example.com", header: "Authorization" }],
+            },
+        },
+    }
+}
+
+priv fn unprivileged_route(id: str, origin: PluginOrigin, digest: str) -> PluginRoute {
+    PluginRoute {
+        dir: "/plugins/${id}",
+        origin,
+        digest: digest.clone(),
+        manifest: PluginManifest {
+            id: id.clone(),
+            name: "Safe ${id}",
+            description: "Only basic capabilities",
+            caps: PluginCaps {
+                clipboard_read: true,
+                clipboard_write: true,
+                storage: true,
+                open_url: true,
+            },
+        },
+    }
+}
+
+test "grant store round trips in MemFs and handles missing or malformed files" {
+    provide { std.sys.MemFs } {
+        let path = "/home/tester/.local/share/splatter/plugin-grants.json"
+
+        let missing = load_plugin_grants(path)
+        assert missing.grants.is_empty()
+
+        let store = PluginGrantStore {}
+        let route = privileged_route("gh-issues", .User, "sha256:aaa111")
+        assert store.approve(route, 1700000000u64)
+        assert save_plugin_grants(path, store)
+        assert (std.sys.Fs.exists(path) ?? false)
+
+        let reloaded = load_plugin_grants(path)
+        assert reloaded == store
+        assert reloaded.grants.len() == 1u64
+        assert reloaded.grants[0].identity == PluginIdentity { id: "gh-issues", origin: .User }
+        assert reloaded.grants[0].approval_digest == "sha256:aaa111"
+        assert reloaded.grants[0].approved_at == 1700000000u64
+        assert reloaded.grants[0].approved_caps.net_hosts == ["api.example.com"]
+        assert reloaded.grants[0].approved_caps.paste_text
+
+        let bad_path = "/home/tester/.local/share/splatter/bad-grants.json"
+        std.sys.write_text(bad_path, "{not valid json")?
+        let malformed = load_plugin_grants(bad_path)
+        assert malformed.grants.is_empty()
+    }
+}
+
+test "privileged plugin starts pending approval with privileged caps stripped" {
+    let priv_r = privileged_route("net-tool", .User, "sha256:v1")
+    let safe_r = unprivileged_route("calc", .Bundled, "sha256:c1")
+    let routes: Vec<PluginRoute> = [priv_r, safe_r]
+    let empty_grants: Vec<PluginGrant> = []
+
+    let applied = apply_grants_to_routes(routes.view_of(), empty_grants.view_of())
+    assert applied.len() == 2u64
+
+    assert applied[0].pending_approval
+    assert !applied[0].manifest.caps.has_privileged()
+    assert !applied[0].manifest.caps.paste_text
+    assert !applied[0].manifest.caps.ambient_routing
+    assert applied[0].manifest.caps.net_hosts.is_empty()
+    assert applied[0].manifest.caps.allow_taint.is_empty()
+    assert applied[0].manifest.caps.read_paths.is_empty()
+    assert applied[0].manifest.caps.url_schemes.is_empty()
+    assert applied[0].manifest.caps.secrets.is_empty()
+    assert applied[0].manifest.caps.clipboard_read
+    assert applied[0].manifest.caps.clipboard_write
+    assert applied[0].manifest.caps.storage
+    assert applied[0].manifest.caps.open_url
+
+    assert !applied[1].pending_approval
+    assert applied[1].manifest.caps.clipboard_read
+    assert applied[1].manifest.caps.storage
+}
+
+test "approving refuses empty digest and locks grant to exact origin id and digest" {
+    let store = PluginGrantStore {}
+
+    let no_digest = privileged_route("linear", .User, "")
+    assert !store.approve(no_digest, 100u64)
+    assert store.grants.is_empty()
+
+    let route = privileged_route("linear", .User, "sha256:digest-1")
+    assert store.approve(route, 200u64)
+    assert store.grants.len() == 1u64
+
+    let routes: Vec<PluginRoute> = [route.clone()]
+    let applied = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert applied.len() == 1u64
+    assert !applied[0].pending_approval
+    assert applied[0].manifest.caps.paste_text
+    assert applied[0].manifest.caps.ambient_routing
+    assert applied[0].manifest.caps.net_hosts == ["api.example.com"]
+    assert applied[0].manifest.caps.url_schemes == ["linear"]
+    assert applied[0].manifest.caps.secrets.len() == 1u64
+
+    let updated_route = privileged_route("linear", .User, "sha256:digest-2")
+    assert store.approve(updated_route, 300u64)
+    assert store.grants.len() == 1u64
+    assert store.grants[0].approval_digest == "sha256:digest-2"
+    assert store.grants[0].approved_at == 300u64
+}
+
+test "changing route digest invalidates approval and returns to pending approval" {
+    let store = PluginGrantStore {}
+    let v1 = privileged_route("weather", .User, "sha256:v1")
+    assert store.approve(v1, 500u64)
+
+    let v1_routes: Vec<PluginRoute> = [v1]
+    let active = apply_grants_to_routes(v1_routes.view_of(), store.grants.view_of())
+    assert !active[0].pending_approval
+    assert active[0].manifest.caps.net_hosts == ["api.example.com"]
+
+    let v2 = privileged_route("weather", .User, "sha256:v2-tampered")
+    let v2_routes: Vec<PluginRoute> = [v2]
+    let invalidated = apply_grants_to_routes(v2_routes.view_of(), store.grants.view_of())
+    assert invalidated[0].pending_approval
+    assert !invalidated[0].manifest.caps.has_privileged()
+    assert invalidated[0].manifest.caps.net_hosts.is_empty()
+    assert invalidated[0].manifest.caps.secrets.is_empty()
+}
+
+test "bundled and user origins are isolated for identical plugin id and digest" {
+    let store = PluginGrantStore {}
+    let bundled = privileged_route("notes", .Bundled, "sha256:identical")
+    let user = privileged_route("notes", .User, "sha256:identical")
+
+    assert store.approve(bundled, 1000u64)
+    assert store.grants.len() == 1u64
+
+    let routes: Vec<PluginRoute> = [bundled.clone(), user.clone()]
+    let applied = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert !applied[0].pending_approval
+    assert applied[0].manifest.caps.has_privileged()
+
+    assert applied[1].pending_approval
+    assert !applied[1].manifest.caps.has_privileged()
+
+    assert store.approve(user, 1001u64)
+    assert store.grants.len() == 2u64
+    let both_approved = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert !both_approved[0].pending_approval
+    assert !both_approved[1].pending_approval
+
+    assert store.revoke(PluginIdentity { id: "notes", origin: .User })
+    let after_user_revoke = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert !after_user_revoke[0].pending_approval
+    assert after_user_revoke[0].manifest.caps.has_privileged()
+    assert after_user_revoke[1].pending_approval
+    assert !after_user_revoke[1].manifest.caps.has_privileged()
+}
+
+test "revoke removes privileged caps immediately" {
+    let store = PluginGrantStore {}
+    let route = privileged_route("jira", .User, "sha256:j1")
+    let id = PluginIdentity { id: "jira", origin: .User }
+
+    assert !store.revoke(id)
+    assert store.approve(route, 42u64)
+
+    let routes: Vec<PluginRoute> = [route]
+    let before = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert !before[0].pending_approval
+    assert before[0].manifest.caps.has_privileged()
+
+    assert store.revoke(id)
+    assert !store.revoke(id)
+    assert store.grants.is_empty()
+
+    let after = apply_grants_to_routes(routes.view_of(), store.grants.view_of())
+    assert after[0].pending_approval
+    assert !after[0].manifest.caps.has_privileged()
+    assert !after[0].manifest.caps.paste_text
+    assert after[0].manifest.caps.net_hosts.is_empty()
+}
+
+test "settings store round trips in MemFs and handles missing or malformed files" {
+    provide { std.sys.MemFs } {
+        let path = "/home/tester/.config/splatter/plugin_settings.json"
+
+        let missing = load_plugin_settings(path)
+        assert missing.entries.is_empty()
+
+        let store = PluginSettingsStore {}
+        store.set_value("github", "org", "blood-lang")
+        store.set_value("github", "include_drafts", "true")
+        store.set_value("github", "org", "splatter-dev")
+        store.set_value("weather", "units", "metric")
+
+        assert save_plugin_settings(path, store)
+        assert (std.sys.Fs.exists(path) ?? false)
+
+        let reloaded = load_plugin_settings(path)
+        assert reloaded == store
+        assert reloaded.entries.len() == 2u64
+
+        let bad_path = "/home/tester/.config/splatter/bad_settings.json"
+        std.sys.write_text(bad_path, "not-json")?
+        let malformed = load_plugin_settings(bad_path)
+        assert malformed.entries.is_empty()
+    }
+}
+
+test "settings store overlays defaults and excludes secret keys" {
+    let manifest = PluginManifest {
+        id: "github",
+        name: "GitHub",
+        description: "Search GitHub issues",
+        caps: PluginCaps {
+            net_hosts: ["api.github.com"],
+            secrets: [PluginSecretBinding { key: "pat_binding", host: "api.github.com", header: "Authorization" }],
+        },
+        settings: [
+            PluginSettingSpec { key: "org", label: "Organization", kind: "text", default_value: "default-org" },
+            PluginSettingSpec { key: "limit", label: "Limit", kind: "text", default_value: "10" },
+            PluginSettingSpec { key: "include_closed", label: "Include Closed", kind: "bool", default_value: "false" },
+            PluginSettingSpec { key: "api_key", label: "API Key", kind: "secret", default_value: "should-never-appear" },
+        ],
+    }
+
+    let store = PluginSettingsStore {}
+    store.set_value("github", "org", "custom-org")
+    store.set_value("github", "include_closed", "true")
+    store.set_value("github", "api_key", "ghp_leaked_secret")
+    store.set_value("github", "pat_binding", "ghp_leaked_binding")
+    store.set_value("other-plugin", "org", "wrong-plugin")
+
+    let effective = store.get_for("github", manifest)
+    assert effective.lookup("org") == .Some("custom-org")
+    assert effective.lookup("limit") == .Some("10")
+    assert effective.lookup("include_closed") == .Some("true")
+    assert effective.lookup("api_key") == .None
+    assert effective.lookup("pat_binding") == .None
+    assert effective.len() == 3u64
+}

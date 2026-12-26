@@ -1,11 +1,47 @@
 namespace splatter
 
 @derive(Copy, Eq, Show, std.Json)
+pub enum RoutingMode {
+    Explicit
+    Scoped
+    Ambient
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSecretBinding {
+    pub key: str
+    pub host: str
+    pub header: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSettingSpec {
+    pub key: str
+    pub label: str
+    pub kind: str = "text"
+    pub default_value: str = ""
+    pub required: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginOperationSpec {
+    pub id: str
+    pub description: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct PluginCaps {
     pub clipboard_read: bool = false
     pub clipboard_write: bool = false
+    pub paste_text: bool = false
     pub storage: bool = false
     pub open_url: bool = false
+    pub ambient_routing: bool = false
+    pub net_hosts: Vec<str> = []
+    pub allow_taint: Vec<str> = []
+    pub read_paths: Vec<str> = []
+    pub url_schemes: Vec<str> = []
+    pub secrets: Vec<PluginSecretBinding> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -18,7 +54,12 @@ pub struct PluginManifest {
     pub commands: str = ""
     pub timeout_ms: u64 = 80u64
     pub max_heap_bytes: u64 = 8388608u64
+    pub routing: RoutingMode = .Ambient
+    pub storage_schema: u32 = 1u32
+    pub cache_ttl_s: u64 = 0u64
     pub caps: PluginCaps = PluginCaps {}
+    pub settings: Vec<PluginSettingSpec> = []
+    pub operations: Vec<PluginOperationSpec> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -28,9 +69,11 @@ pub enum ManifestError {
     InvalidId
     InvalidEntry
     InvalidTimeout
+    InvalidCap
 }
 
-priv fn valid_plugin_id(id: str) -> bool {
+pub fn valid_plugin_id(id: str) -> bool {
+    if id.is_empty() { return false }
     let b: [u8] = id
     for i in 0..b.len() {
         let c: u8 = b[i]
@@ -59,6 +102,131 @@ priv fn valid_entry_path(entry: str) -> bool {
     true
 }
 
+priv fn manifest_valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.contains("/") || host.contains(":") || host.contains(" ") || host.contains("*") {
+        return false
+    }
+    let b: [u8] = host
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_scheme(scheme: str) -> bool {
+    if scheme.is_empty() { return false }
+    let b: [u8] = scheme
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn toml_str_vec(table: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if table.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str { v } {
+                let s = v.trim()
+                if !s.is_empty() && !out.contains(s) {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_secrets_table(doc: toml.Value, net_hosts: [str]) -> Vec<PluginSecretBinding> fails { ManifestError } {
+    let out: Vec<PluginSecretBinding> = []
+    let .Some(tbl) = doc.get_table("secrets") else { return out }
+    if tbl is toml.Value.Table { entries } {
+        for entry in entries {
+            let key = entry.key.trim()
+            if !valid_plugin_id(key) { fail ManifestError.InvalidCap }
+            let host = std.text.ascii_lower_str((entry.value.get_str("host") ?? "").trim())
+            let header = (entry.value.get_str("header") ?? "").trim()
+            if !manifest_valid_hostname(host) || header.is_empty() || header.contains("\r") || header.contains("\n") {
+                fail ManifestError.InvalidCap
+            }
+            let in_hosts = for h in net_hosts {
+                if h == host { break true }
+            } else { false }
+            if !in_hosts { fail ManifestError.InvalidCap }
+            out.push(PluginSecretBinding { key, host, header })
+        }
+    }
+    out
+}
+
+priv fn parse_settings_table(doc: toml.Value) -> Vec<PluginSettingSpec> {
+    let out: Vec<PluginSettingSpec> = []
+    let .Some(tbl) = doc.get_table("settings") else { return out }
+    if tbl is toml.Value.Table { entries } {
+        for entry in entries {
+            let key = entry.key.trim()
+            if key.is_empty() { continue }
+            let label = entry.value.get_str("label") ?? key.clone()
+            let raw_kind = std.text.ascii_lower_str((entry.value.get_str("kind") ?? "text").trim())
+            let kind = if raw_kind == "bool" || raw_kind == "secret" { raw_kind } else { "text" }
+            let default_value = entry.value.get_str("default") ?? ""
+            let required = entry.value.get_bool("required") ?? false
+            out.push(PluginSettingSpec { key, label, kind, default_value, required })
+        }
+    }
+    out
+}
+
+priv fn parse_operations_array(doc: toml.Value) -> Vec<PluginOperationSpec> {
+    let out: Vec<PluginOperationSpec> = []
+    let .Some(arr) = doc.get_array("operations") else { return out }
+    for item in arr {
+        let id = (item.get_str("id") ?? "").trim()
+        if !valid_plugin_id(id) { continue }
+        let description = item.get_str("description") ?? ""
+        out.push(PluginOperationSpec { id, description })
+    }
+    out
+}
+
+pub fn PluginCaps.has_privileged(caps: PluginCaps) -> bool {
+    caps.paste_text
+        || caps.ambient_routing
+        || !caps.net_hosts.is_empty()
+        || !caps.allow_taint.is_empty()
+        || !caps.read_paths.is_empty()
+        || !caps.url_schemes.is_empty()
+        || !caps.secrets.is_empty()
+}
+
+pub fn PluginCaps.has_sensitive_read(caps: PluginCaps) -> bool {
+    caps.clipboard_read || caps.storage || !caps.read_paths.is_empty() || !caps.net_hosts.is_empty()
+}
+
+pub fn PluginCaps.strip_privileged(caps: PluginCaps) -> PluginCaps {
+    PluginCaps {
+        clipboard_read: caps.clipboard_read,
+        clipboard_write: caps.clipboard_write,
+        paste_text: false,
+        storage: caps.storage,
+        open_url: caps.open_url,
+        ambient_routing: false,
+        net_hosts: [],
+        allow_taint: [],
+        read_paths: [],
+        url_schemes: [],
+        secrets: [],
+    }
+}
+
+pub fn PluginManifest.uses_network(m: PluginManifest) -> bool {
+    !m.caps.net_hosts.is_empty()
+}
+
 pub fn parse_plugin_manifest(toml_text: str) -> PluginManifest fails { ManifestError } {
     let doc: toml.Value = try {
         toml.parse(toml_text)?
@@ -75,33 +243,101 @@ pub fn parse_plugin_manifest(toml_text: str) -> PluginManifest fails { ManifestE
 
     let raw_timeout: i64 = doc.get_int("timeout_ms") ?? 80
     if raw_timeout < 0 { fail ManifestError.InvalidTimeout }
-    let timeout_ms = std.num.clamp<i64>(raw_timeout, 1, 2000).to_u64()
 
     let raw_heap: i64 = doc.get_int("max_heap_bytes") ?? 8388608
     let max_heap_bytes = std.num.clamp<i64>(raw_heap, 262144, 67108864).to_u64()
 
     let caps: PluginCaps = match doc.get_table("caps") {
-        .Some(t) => PluginCaps {
-            clipboard_read: t.get_bool("clipboard_read") ?? false
-            clipboard_write: t.get_bool("clipboard_write") ?? false
-            storage: t.get_bool("storage") ?? false
-            open_url: t.get_bool("open_url") ?? false
+        .Some(t) => {
+            let raw_hosts = toml_str_vec(t, "net_hosts")
+            let net_hosts: Vec<str> = []
+            for h in raw_hosts {
+                let lower = std.text.ascii_lower_str(h)
+                if !manifest_valid_hostname(lower) { fail ManifestError.InvalidCap }
+                if !net_hosts.contains(lower) { net_hosts.push(lower) }
+            }
+            let raw_schemes = toml_str_vec(t, "url_schemes")
+            let url_schemes: Vec<str> = []
+            for s in raw_schemes {
+                let lower = std.text.ascii_lower_str(s)
+                if !valid_scheme(lower) { fail ManifestError.InvalidCap }
+                if !url_schemes.contains(lower) { url_schemes.push(lower) }
+            }
+            let allow_taint = toml_str_vec(t, "allow_taint")
+            let read_paths = toml_str_vec(t, "read_paths")
+            for p in read_paths {
+                if p.contains("..") { fail ManifestError.InvalidCap }
+            }
+            let secrets = parse_secrets_table(doc, net_hosts.view_of())?
+            PluginCaps {
+                clipboard_read: t.get_bool("clipboard_read") ?? false,
+                clipboard_write: t.get_bool("clipboard_write") ?? false,
+                paste_text: t.get_bool("paste_text") ?? false,
+                storage: t.get_bool("storage") ?? false,
+                open_url: t.get_bool("open_url") ?? false,
+                ambient_routing: t.get_bool("ambient_routing") ?? false,
+                net_hosts,
+                allow_taint,
+                read_paths,
+                url_schemes,
+                secrets,
+            }
         },
         .None => PluginCaps {}
     }
 
+    let max_timeout: i64 = if !caps.net_hosts.is_empty() { 5000 } else { 2000 }
+    let timeout_ms = std.num.clamp<i64>(raw_timeout, 1, max_timeout).to_u64()
+
     let name: str = doc.get_str("name") ?? id.clone()
     let description: str = doc.get_str("description") ?? ""
-    let keyword: str = doc.get_str("keyword") ?? ""
+    let keyword: str = (doc.get_str("keyword") ?? "").trim()
+    let commands: str = (doc.get_str("commands") ?? "").trim()
+    let has_trigger = !keyword.is_empty() || !commands.is_empty()
+    let has_io_cap = !caps.net_hosts.is_empty() || !caps.read_paths.is_empty()
+    let routing: RoutingMode = match doc.get_str("routing") {
+        .Some(raw) => {
+            let lower = std.text.ascii_lower_str(raw.trim())
+            if lower == "explicit" { .Explicit }
+            else if lower == "scoped" { .Scoped }
+            else if lower == "ambient" {
+                if has_io_cap && !caps.ambient_routing { .Explicit } else { .Ambient }
+            } else {
+                fail ManifestError.InvalidCap
+            }
+        }
+        .None => {
+            if has_io_cap {
+                if caps.ambient_routing { .Ambient } else if has_trigger { .Explicit } else { .Scoped }
+            } else if !keyword.is_empty() {
+                .Explicit
+            } else {
+                .Ambient
+            }
+        }
+    }
+
+    let raw_schema = doc.get_int("storage_schema") ?? 1
+    let storage_schema = std.num.clamp<i64>(raw_schema, 1, 10000).to_u32()
+    let raw_ttl = doc.get_int("cache_ttl_s") ?? 0
+    let cache_ttl_s = std.num.clamp<i64>(raw_ttl, 0, 3600).to_u64()
+    let settings = parse_settings_table(doc)
+    let operations = parse_operations_array(doc)
+
     PluginManifest {
-        id: id
-        name: name
-        description: description
-        entry: entry
-        keyword: keyword
-        commands: doc.get_str("commands") ?? ""
-        timeout_ms: timeout_ms
-        max_heap_bytes: max_heap_bytes
-        caps: caps
+        id
+        name
+        description
+        entry
+        keyword
+        commands
+        timeout_ms
+        max_heap_bytes
+        routing
+        storage_schema
+        cache_ttl_s
+        caps
+        settings
+        operations
     }
 }

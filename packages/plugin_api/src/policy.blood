@@ -1,0 +1,116 @@
+namespace splatter
+
+priv fn url_scheme_allowed(url: str, manifest: PluginManifest) -> bool {
+    if url.starts_with("https://") || url.starts_with("http://") { return true }
+    for scheme in manifest.caps.url_schemes {
+        if url.starts_with("${scheme}://") { return true }
+    }
+    false
+}
+
+pub fn plugin_grant_matches(route: PluginRoute, grants: [PluginGrant]) -> Option<PluginGrant> {
+    for grant in grants {
+        if grant.identity.id == route.manifest.id
+            && grant.identity.origin == route.origin
+            && !route.digest.is_empty()
+            && grant.approval_digest == route.digest
+        {
+            return .Some(grant.clone())
+        }
+    }
+    .None
+}
+
+pub fn plugin_effective_manifest(route: PluginRoute, grants: [PluginGrant]) -> (PluginManifest, bool) {
+    let m = route.manifest.clone()
+    if !m.caps.has_privileged() {
+        return (m, false)
+    }
+    if plugin_grant_matches(route, grants) is .Some(grant) {
+        let eff_hosts: Vec<str> = []
+        for h in m.caps.net_hosts {
+            if grant.approved_caps.net_hosts.contains(h) { eff_hosts.push(h.clone()) }
+        }
+        let eff_taint: Vec<str> = []
+        for t in m.caps.allow_taint {
+            if grant.approved_caps.allow_taint.contains(t) { eff_taint.push(t.clone()) }
+        }
+        let eff_paths: Vec<str> = []
+        for p in m.caps.read_paths {
+            if grant.approved_caps.read_paths.contains(p) { eff_paths.push(p.clone()) }
+        }
+        let eff_schemes: Vec<str> = []
+        for s in m.caps.url_schemes {
+            if grant.approved_caps.url_schemes.contains(s) { eff_schemes.push(s.clone()) }
+        }
+        let eff_secrets: Vec<PluginSecretBinding> = []
+        for sb in m.caps.secrets {
+            if grant.approved_caps.secrets.contains(sb) && eff_hosts.contains(sb.host) {
+                eff_secrets.push(sb.clone())
+            }
+        }
+        m.caps = PluginCaps {
+            clipboard_read: m.caps.clipboard_read,
+            clipboard_write: m.caps.clipboard_write,
+            paste_text: m.caps.paste_text && grant.approved_caps.paste_text,
+            storage: m.caps.storage,
+            open_url: m.caps.open_url,
+            ambient_routing: m.caps.ambient_routing && grant.approved_caps.ambient_routing,
+            net_hosts: eff_hosts,
+            allow_taint: eff_taint,
+            read_paths: eff_paths,
+            url_schemes: eff_schemes,
+            secrets: eff_secrets,
+        }
+        if !m.caps.ambient_routing && (!m.caps.net_hosts.is_empty() || !m.caps.read_paths.is_empty()) && m.routing is .Ambient {
+            m.routing = if !m.keyword.is_empty() || !m.commands.is_empty() { .Explicit } else { .Scoped }
+        }
+        return (m, false)
+    }
+    m.caps = m.caps.strip_privileged()
+    (m, true)
+}
+
+pub fn plugin_form_valid(form: PluginFormSpec, plugin_id: str) -> bool {
+    if form.plugin_id != plugin_id || form.title.trim().is_empty() || form.action_id.trim().is_empty() {
+        return false
+    }
+    if form.fields.is_empty() || form.fields.len() > 6u64 { return false }
+    let keys: Set<str> = Set.new()
+    for f in form.fields {
+        let k = f.key.trim()
+        if k.is_empty() || f.label.trim().is_empty() || !keys.insert(k.clone()) { return false }
+        if f.kind != "text" && f.kind != "select" && f.kind != "toggle" { return false }
+        if f.kind == "select" && f.options.is_empty() { return false }
+    }
+    true
+}
+
+pub fn plugin_action_permitted(action: Action, manifest: PluginManifest, follow: bool) -> bool {
+    match action {
+        .CopyText { .. } => true,
+        .PasteText { .. } => manifest.caps.paste_text,
+        .OpenUrl { url } => manifest.caps.open_url && url_scheme_allowed(url, manifest),
+        .EnterPlugin { plugin_id, .. } => plugin_id == manifest.id,
+        .OpenForm { form } => !follow && plugin_form_valid(form, manifest.id),
+        .Toast { message } => !message.is_empty(),
+        .RunPluginAction { plugin_id, action_id, .. } => !follow && plugin_id == manifest.id && !action_id.is_empty(),
+        .Noop => follow,
+        _ => false,
+    }
+}
+
+pub fn plugin_item_valid(item: CommandItem, routes: [PluginRoute]) -> bool {
+    if !(item.source is .Plugin) || !item.icon_path.is_empty() || item.title.is_empty() { return false }
+    for route in routes {
+        if item.id.starts_with("${route.manifest.id}:") {
+            if !plugin_action_permitted(item.action, route.manifest, false) { return false }
+            for sec in item.secondary_actions {
+                if sec.label.trim().is_empty() { return false }
+                if !plugin_action_permitted(sec.action, route.manifest, false) { return false }
+            }
+            return true
+        }
+    }
+    false
+}

@@ -12,6 +12,14 @@ pub struct SplatterRuntime {
     pub core: CoreApp
     pub plugins: PluginClient
     pub plugin_dirs: Vec<str>
+    pub grants: PluginGrantStore = PluginGrantStore {}
+    pub grants_path: str = ""
+    pub plugin_settings_path: str = ""
+    pub themes_dir: str = ""
+    pub workflows_dir: str = ""
+    pub pending_ai_stage_dir: str = ""
+    pub pending_ai_edit_id: str = ""
+    pub last_clipboard_change: i64 = -1i64
     pub panel_origin: Option<ui.app.Point> = .None
     pub reopen_fd: i32 = -1i32
     pub ctl_fd: i32 = -1i32
@@ -67,22 +75,163 @@ pub fn resolve_plugin_dirs(home: str, cfg: SplatterConfig, bundled_dir: Option<s
     dirs
 }
 
+pub fn default_plugin_grants_path(home: str) -> str {
+    if home.is_empty() { return "plugin-grants.json" }
+    std.path.join(home, ".local/share/splatter/plugin-grants.json")
+}
+
+pub fn default_plugin_settings_path(home: str) -> str {
+    if home.is_empty() { return "plugin_settings.json" }
+    std.path.join(home, ".config/splatter/plugin_settings.json")
+}
+
+pub fn default_themes_dir(home: str) -> str {
+    if home.is_empty() { return "themes" }
+    std.path.join(home, ".config/splatter/themes")
+}
+
+pub fn default_workflows_dir(home: str) -> str {
+    if home.is_empty() { return "workflows" }
+    std.path.join(home, ".config/splatter/workflows")
+}
+
+pub fn plugin_secret_service(origin: PluginOrigin, plugin_id: str) -> str {
+    let orig = if origin is .Bundled { "bundled" } else { "user" }
+    "org.blood-lang.splatter.plugin.${orig}.${plugin_id}"
+}
+
+pub fn resolve_plugin_roots_with_origins(home: str, cfg: SplatterConfig, bundled_dir: Option<str>) -> Vec<(str, PluginOrigin)> needs { std.sys.Fs } {
+    let roots: Vec<(str, PluginOrigin)> = []
+    if bundled_dir is .Some(bdir) {
+        if !bdir.is_empty() && (std.sys.Fs.exists(bdir) ?? false) {
+            roots.push((bdir.clone(), PluginOrigin.Bundled))
+        }
+    } else if std.sys.Fs.exists("plugins") ?? false {
+        roots.push(("plugins", PluginOrigin.Bundled))
+    }
+    if !cfg.plugins_dir.is_empty() {
+        roots.push((cfg.plugins_dir.clone(), PluginOrigin.User))
+    } else if !home.is_empty() {
+        roots.push((std.path.join(home, ".config/splatter/plugins"), PluginOrigin.User))
+    }
+    roots
+}
+
+pub fn reload_plugins_and_extensions(mut rt: SplatterRuntime, now_ts: u64) needs { std.sys.Fs, SplatterMacSys } {
+    let udir = user_plugins_dir(rt.home, rt.core.cfg)
+    if !udir.is_empty() && (std.sys.Fs.exists(udir) ?? false) {
+        let _ = plugin_store_recover(udir, rt.plugins.storage_dir)
+    }
+    rt.grants = load_plugin_grants(rt.grants_path)
+    rt.plugins.settings = load_plugin_settings(rt.plugin_settings_path)
+    let theme_errs: Vec<str> = []
+    rt.core.settings.available_themes = discover_themes(rt.themes_dir, mut theme_errs)
+    sync_panel_theme(mut rt.core)
+    let roots: Vec<(str, PluginOrigin)> = if SplatterMacSys.worker_available() == 1 {
+        resolve_plugin_roots_with_origins(rt.home, rt.core.cfg, bundle_plugins_dir())
+    } else { [] }
+    rt.plugins.discover_with_grants(roots.view_of(), rt.core.cfg.disabled_plugins.view_of(), rt.grants.grants.view_of())
+    let wf_errs: Vec<str> = []
+    rt.core.workflows = discover_workflows(rt.workflows_dir, rt.plugins.routes.view_of(), mut wf_errs)
+    for err in wf_errs { rt.plugins.errors.push(err.clone()) }
+    for err in theme_errs { rt.plugins.errors.push(err.clone()) }
+    let _ = net_cache_clear()
+    rebuild_results(mut rt.core, now_ts)
+}
+
+pub fn stage_verify_promote_plugin(
+    mut rt: SplatterRuntime,
+    plugin_id: str,
+    plugin_toml: str,
+    index_ts: str,
+    tests_json: str,
+    source: str,
+    now_ts: u64,
+) -> Result<PromoteResult, str> needs { std.sys.Fs, SplatterMacSys } {
+    let manifest = match (try parse_plugin_manifest(plugin_toml)) {
+        .Ok(m) => m,
+        .Err(e) => return .Err("invalid plugin.toml: ${e}"),
+    }
+    if manifest.id != plugin_id {
+        return .Err("manifest id '${manifest.id}' does not match '${plugin_id}'")
+    }
+    let udir = user_plugins_dir(rt.home, rt.core.cfg)
+    let op_id = "op-${plugin_id}-${now_ts}"
+    let payload_dir = std.path.join(std.path.join(std.path.join(udir, ".staging"), op_id), "payload")
+    let staged_files: Vec<StagedFile> = [
+        StagedFile { rel_path: "plugin.toml", content: plugin_toml.clone() },
+        StagedFile { rel_path: manifest.entry.clone(), content: index_ts.clone() },
+    ]
+    if !tests_json.trim().is_empty() {
+        staged_files.push(StagedFile { rel_path: "tests.json", content: tests_json.clone() })
+    }
+    let digest = match plugin_store_import_stage(payload_dir, staged_files) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    if SplatterMacSys.worker_available() == 1 {
+        match verify_plugin_via_worker(payload_dir, []) {
+            .Ok((ok, diags, _)) => {
+                if !ok {
+                    let _ = try std.sys.Fs.remove_tree(std.path.join(std.path.join(udir, ".staging"), op_id))
+                    let joined = std.text.join(diags, "; ")
+                    return .Err("verification failed: ${joined}")
+                }
+            }
+            .Err(err) => {
+                let _ = try std.sys.Fs.remove_tree(std.path.join(std.path.join(udir, ".staging"), op_id))
+                return .Err("verification error: ${err}")
+            }
+        }
+    }
+    let promoted = plugin_store_promote(PromoteOptions {
+        plugins_root: udir,
+        storage_dir: rt.plugins.storage_dir.clone(),
+        plugin_id: plugin_id.clone(),
+        stage_payload_dir: payload_dir,
+        expected_digest: digest,
+        storage_schema: manifest.storage_schema,
+        source: source.clone(),
+        op_id,
+        created_at: "${now_ts}",
+    })
+    match promoted {
+        .Ok(res) => {
+            rt.plugins.session += 1
+            reload_plugins_and_extensions(mut rt, now_ts)
+            .Ok(res)
+        }
+        .Err(err) => .Err(err),
+    }
+}
+
 pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.Fs, SplatterMacSys } {
     let initial_prev_pid = frontmost_pid()
     let core = new_core_app(home, now_ts)
     core.prev_pid = initial_prev_pid
+    core.clipboard_history_path = default_clipboard_history_path(home)
+    core.clipboard_history = load_clipboard_history(core.clipboard_history_path)
+    let initial_clip_cc = clipboard_change_count()
     let registered_hotkey = core.cfg.hotkey
     let dirs: Vec<str> = if SplatterMacSys.worker_available() == 1 {
         resolve_plugin_dirs(home, core.cfg, bundle_plugins_dir())
     } else { [] }
+    let grants_path = default_plugin_grants_path(home)
+    let plugin_settings_path = default_plugin_settings_path(home)
+    let themes_dir = default_themes_dir(home)
+    let workflows_dir = default_workflows_dir(home)
     let plugins = PluginClient { storage_dir: default_plugin_storage_dir(home) }
-    plugins.discover(dirs.view_of())
     let panel_origin = centered_panel_origin(PANEL_WIDTH, PANEL_HEIGHT)
-    SplatterRuntime {
+    let rt = SplatterRuntime {
         home: home.clone()
         core
         plugins
         plugin_dirs: dirs
+        grants_path
+        plugin_settings_path
+        themes_dir
+        workflows_dir
+        last_clipboard_change: initial_clip_cc
         panel_origin
         reopen_fd: -1i32
         poll_watcher_due: false
@@ -92,6 +241,8 @@ pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.
         needs_activate: true
         registered_hotkey
     }
+    reload_plugins_and_extensions(mut rt, now_ts)
+    rt
 }
 
 priv fn refresh_plugins_for_query(mut rt: SplatterRuntime) needs { SplatterMacSys } {
@@ -117,20 +268,49 @@ priv fn start_ai_request(mut rt: SplatterRuntime, mode_name: str, prompt: str, n
         error: ""
         selected_action: 0u64
     }
-    let (cwd, full_prompt) = match mode {
-        .Ask => ("", build_ask_prompt(trimmed))
+    let fd: i32 = match mode {
+        .Ask => {
+            agent_start(AgentLaunch {
+                cmd: rt.core.cfg.agent_cmd.clone()
+                model: rt.core.cfg.agent_model.clone()
+                cwd: ""
+                prompt: build_ask_prompt(trimmed)
+            })
+        }
         .CreatePlugin => {
             let pdir = user_plugins_dir(rt.home, rt.core.cfg)
-            let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
-            (pdir.clone(), build_create_plugin_prompt(pdir, trimmed))
+            let stage_dir = std.path.join(std.path.join(pdir, ".staging"), "ai-${now_ts}")
+            let _ = try { std.sys.Fs.make_dir_all(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            rt.pending_ai_stage_dir = stage_dir.clone()
+            agent_start_isolated(rt.core.cfg.agent_cmd, rt.core.cfg.agent_model, stage_dir, build_create_plugin_prompt(pdir, trimmed))
+        }
+        .EditPlugin => {
+            let sp = trimmed.find(" ") ?? trimmed.len()
+            let target_id = trimmed[0u64..sp].trim()
+            let edit_req = if sp < trimmed.len() { trimmed[(sp + 1u64)..trimmed.len()].trim() } else { "" }
+            if !valid_plugin_id(target_id) {
+                rt.core.panel.ai.status = .Error
+                rt.core.panel.ai.error = "invalid plugin id '${target_id}': use lowercase a-z, 0-9, '-' or '_'"
+                return
+            }
+            let pdir = user_plugins_dir(rt.home, rt.core.cfg)
+            let live_dir = std.path.join(pdir, target_id)
+            let cur_toml = std.sys.Fs.read_text(std.path.join(live_dir, "plugin.toml")) ?? ""
+            let cur_ts = std.sys.Fs.read_text(std.path.join(live_dir, "index.ts")) ?? ""
+            let cur_tests = std.sys.Fs.read_text(std.path.join(live_dir, "tests.json")) ?? ""
+            if cur_toml.is_empty() || edit_req.is_empty() {
+                rt.core.panel.ai.status = .Error
+                rt.core.panel.ai.error = "usage: edit plugin <existing-user-plugin-id> <request>"
+                return
+            }
+            let stage_dir = std.path.join(std.path.join(pdir, ".staging"), "ai-edit-${target_id}-${now_ts}")
+            let _ = try { std.sys.Fs.make_dir_all(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            rt.pending_ai_stage_dir = stage_dir.clone()
+            rt.pending_ai_edit_id = target_id.clone()
+            let full_prompt = build_edit_plugin_prompt(target_id, cur_toml, cur_ts, cur_tests, edit_req)
+            agent_start_isolated(rt.core.cfg.agent_cmd, rt.core.cfg.agent_model, stage_dir, full_prompt)
         }
     }
-    let fd = agent_start(AgentLaunch {
-        cmd: rt.core.cfg.agent_cmd.clone()
-        model: rt.core.cfg.agent_model.clone()
-        cwd
-        prompt: full_prompt
-    })
     if fd < 0i32 {
         rt.core.panel.ai.status = .Error
         rt.core.panel.ai.error = if fd == -2i32 {
@@ -174,10 +354,9 @@ pub fn dispatch_runtime_action(
         rt.core.panel.ai = AiState {}
         return
     }
-    if action is .RunPluginAction { plugin_id, action_id, payload } {
-        if rt.plugins.pending.is_some() { return }
+    if action is .RunPluginAction { plugin_id, action_id, payload, provenance } {
         record_item_use(mut rt.core, "plugin:$plugin_id:$action_id", now_ts)
-        rt.plugins.submit(rt.core, .Run { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload: payload.clone() })
+        rt.plugins.submit(rt.core, .Run { plugin_id: plugin_id.clone(), action_id: action_id.clone(), payload: payload.clone(), provenance: provenance.clone() })
         return
     }
     if action is .ReloadIndex {
@@ -187,7 +366,7 @@ pub fn dispatch_runtime_action(
         rt.plugin_dirs = if SplatterMacSys.worker_available() == 1 {
             resolve_plugin_dirs(rt.home, rt.core.cfg, bundle_plugins_dir())
         } else { rt.plugin_dirs.clone() }
-        rt.plugins.discover(rt.plugin_dirs.view_of())
+        reload_plugins_and_extensions(mut rt, now_ts)
     }
     if action is .OpenSettings || action is .OpenAiSettings {
         rt.needs_settings_focus = true
@@ -332,13 +511,107 @@ pub fn step_settings_msg(
     if fx.glass { rt.needs_glass_sync = true }
     if fx.hotkey { rt.needs_hotkey_sync = true }
     if fx.reload { dispatch_runtime_action(mut rt, .ReloadIndex, now_ts) }
-    if fx.login && !login_set(rt.core.settings.login) {
-        rt.core.settings.login = !rt.core.settings.login
-        rt.core.settings.note = "allow Splatter in System Settings, General, Login Items"
+    if fx.login {
+        match login_set(rt.core.settings.login) {
+            .Ok => ()
+            .RequiresApproval => {
+                rt.core.settings.login = !rt.core.settings.login
+                rt.core.settings.note = "allow Splatter in System Settings, General, Login Items"
+                open_login_settings()
+            }
+            .Failed => {
+                rt.core.settings.login = !rt.core.settings.login
+                rt.core.settings.note = "allow Splatter in System Settings, General, Login Items"
+            }
+        }
     }
     if fx.setup { start_setup(mut rt) }
     if fx.save_later { rt.config_dirty = true }
-    if fx.save || (rt.config_dirty && !rt.core.settings.open) { write_config(mut rt) }
+    if fx.save || (rt.config_dirty && !rt.core.settings.open) {
+        sync_panel_theme(mut rt.core)
+        write_config(mut rt)
+    }
+    if !fx.approve_plugin.is_empty() {
+        let target = fx.approve_plugin.clone()
+        for r in rt.plugins.raw_routes {
+            if r.manifest.id == target {
+                if rt.grants.approve(r, now_ts) {
+                    let _ = save_plugin_grants(rt.grants_path, rt.grants)
+                    rt.core.settings.note = "approved ${target}"
+                    rt.plugins.session += 1
+                    reload_plugins_and_extensions(mut rt, now_ts)
+                }
+                break
+            }
+        }
+    }
+    if !fx.revoke_plugin.is_empty() {
+        let target = fx.revoke_plugin.clone()
+        let _ = rt.grants.revoke_by_id(target)
+        let _ = save_plugin_grants(rt.grants_path, rt.grants)
+        rt.core.settings.note = "revoked ${target}"
+        rt.plugins.session += 1
+        reload_plugins_and_extensions(mut rt, now_ts)
+    }
+    if !fx.rollback_plugin.is_empty() {
+        let target = fx.rollback_plugin.clone()
+        let udir = user_plugins_dir(rt.home, rt.core.cfg)
+        let res = plugin_store_rollback(RollbackOptions {
+            plugins_root: udir,
+            storage_dir: rt.plugins.storage_dir.clone(),
+            plugin_id: target.clone(),
+            target_digest: "",
+            force_storage_restore: false,
+            op_id: "rb-${target}-${now_ts}",
+            created_at: "${now_ts}",
+        })
+        match res {
+            .Ok(_) => {
+                rt.core.settings.note = "rolled back ${target}"
+                rt.plugins.session += 1
+                reload_plugins_and_extensions(mut rt, now_ts)
+            }
+            .Err(err) => rt.core.settings.note = fit_text(err, 60),
+        }
+    }
+    if !fx.save_plugin_setting_plugin.is_empty() {
+        let is_sec = for r in rt.plugins.raw_routes {
+            if r.manifest.id == fx.save_plugin_setting_plugin {
+                break plugin_setting_is_secret(r.manifest, fx.save_plugin_setting_key)
+            }
+        } else { false }
+        if is_sec {
+            rt.core.settings.note = "secret keys must be saved in Keychain"
+        } else {
+            rt.plugins.settings.set_value(fx.save_plugin_setting_plugin, fx.save_plugin_setting_key, fx.save_plugin_setting_val)
+            let _ = save_plugin_settings(rt.plugin_settings_path, rt.plugins.settings)
+            let _ = net_cache_clear()
+            rt.core.settings.note = "saved setting"
+        }
+    }
+    if !fx.save_plugin_secret_plugin.is_empty() {
+        let pid = fx.save_plugin_secret_plugin.clone()
+        let orig = for r in rt.plugins.all_routes {
+            if r.manifest.id == pid { break r.origin }
+        } else { PluginOrigin.User }
+        let svc = plugin_secret_service(orig, pid)
+        if secret_set(svc, fx.save_plugin_secret_key, fx.save_plugin_secret_val) {
+            let _ = net_cache_clear()
+            rt.core.settings.note = "saved secret in Keychain"
+        } else {
+            rt.core.settings.note = "Keychain write failed"
+        }
+    }
+    if !fx.delete_plugin_secret_plugin.is_empty() {
+        let pid = fx.delete_plugin_secret_plugin.clone()
+        let orig = for r in rt.plugins.all_routes {
+            if r.manifest.id == pid { break r.origin }
+        } else { PluginOrigin.User }
+        let svc = plugin_secret_service(orig, pid)
+        let _ = secret_delete(svc, fx.delete_plugin_secret_key)
+        let _ = net_cache_clear()
+        rt.core.settings.note = "deleted secret"
+    }
     if fx.open_config {
         write_config(mut rt)
         if !open_file(rt.core.config_path) {
@@ -477,6 +750,9 @@ pub fn step_setup_msg(mut rt: SplatterRuntime, msg: SetupMsg, now_ts: u64) needs
         if hk != rt.setup.hotkey { rt.setup.taken = system_hotkey_on(hk) }
     } else if rt.now_ns - rt.setup.checked >= 400_000_000u64 {
         rt.setup.checked = rt.now_ns
+        if rt.setup.step is .Access && set_login(mut rt.setup, login_enabled()) {
+            rt.needs_settings_focus = true
+        }
         if set_taken(mut rt.setup, system_hotkey_on(rt.setup.hotkey)) {
             // Claim the key now that it is free, and come back in front of System Settings.
             rt.needs_hotkey_sync = true
@@ -490,7 +766,16 @@ pub fn step_setup_msg(mut rt: SplatterRuntime, msg: SetupMsg, now_ts: u64) needs
     }
     if fx.clipboard { rt.core.cfg.plugin_clipboard = rt.setup.on[1u64] }
     if fx.settings { open_spotlight_settings() }
-    if fx.login && !login_set(rt.setup.on[0u64]) { refuse_login(mut rt.setup) }
+    if fx.login {
+        match login_set(rt.setup.on[0u64]) {
+            .Ok => ()
+            .RequiresApproval => {
+                refuse_login(mut rt.setup)
+                open_login_settings()
+            }
+            .Failed => refuse_login(mut rt.setup)
+        }
+    }
     for cue in rt.setup.sounds { sound_play(cue) }
     rt.setup.sounds = []
     if fx.close { close_setup(mut rt) }
@@ -558,14 +843,49 @@ pub fn step_runtime_msg(
     if msg is .AgentReady {
         if agent_take_completion() is .Some(done) {
             if !(rt.core.panel.ai.status is .Running) { return }
+            let stage_cleanup = std.mem.replace(mut rt.pending_ai_stage_dir, "")
+            let expected_edit_id = std.mem.replace(mut rt.pending_ai_edit_id, "")
+            if !stage_cleanup.is_empty() {
+                let _ = try std.sys.Fs.remove_tree(stage_cleanup)
+            }
             let trimmed = clean_agent_output(done.output)
             if done.exit_code == 0i32 {
-                rt.core.panel.ai.status = .Done
-                rt.core.panel.ai.answer = if trimmed.is_empty() { "Done." } else { trimmed }
-                rt.core.panel.ai.error = ""
-                rt.core.panel.ai.selected_action = 0u64
-                if rt.core.panel.ai.mode is .CreatePlugin {
-                    dispatch_runtime_action(mut rt, .ReloadIndex, now_ts)
+                if rt.core.panel.ai.mode is .CreatePlugin | .EditPlugin {
+                    match parse_ai_plugin_artifact(trimmed) {
+                        .Ok(art) => {
+                            if (rt.core.panel.ai.mode is .EditPlugin) && !expected_edit_id.is_empty() && art.id != expected_edit_id {
+                                rt.core.panel.ai.status = .Error
+                                rt.core.panel.ai.error = "edit artifact id '${art.id}' does not match target plugin '${expected_edit_id}'"
+                            } else {
+                                let promoted = stage_verify_promote_plugin(mut rt, art.id, art.plugin_toml, art.index_ts, art.tests_json, "opencode", now_ts)
+                                match promoted {
+                                    .Ok(res) => {
+                                        rt.core.panel.ai.status = .Done
+                                        rt.core.panel.ai.answer = if art.summary.is_empty() {
+                                            "Verified and installed plugin '${art.id}' (${res.active_digest[0u64..8u64]})."
+                                        } else {
+                                            art.summary
+                                        }
+                                        rt.core.panel.ai.error = ""
+                                    }
+                                    .Err(err) => {
+                                        rt.core.panel.ai.status = .Error
+                                        rt.core.panel.ai.error = err
+                                    }
+                                }
+                            }
+                        }
+                        .Err(err) => {
+                            rt.core.panel.ai.status = .Error
+                            rt.core.panel.ai.error = err
+                        }
+                    }
+                    rt.core.panel.ai.selected_action = 0u64
+                } else {
+                    rt.core.panel.ai.status = .Done
+                    rt.core.panel.ai.answer = if trimmed.is_empty() { "Done." } else { trimmed }
+                    rt.core.panel.ai.error = ""
+                    rt.core.panel.ai.selected_action = 0u64
                 }
             } else {
                 rt.core.panel.ai.status = .Error
@@ -587,9 +907,43 @@ pub fn step_runtime_msg(
         }
         return
     }
+    if msg is .NetPluginReady {
+        if rt.plugins.receive_net(mut rt.core, now_ts, 0) is .Some(follow) {
+            if follow is .Noop {
+                rt.core.panel.visible = false
+                rt.core.panel.window_focused = false
+            } else {
+                execute_core_action(mut rt.core, follow, now_ts, { _, _, _ => () })
+            }
+        }
+        return
+    }
     if msg is .PollAppWatcher {
         rt.poll_watcher_due = true
         rt.ignore_policy_blur = false
+        if rt.core.cfg.clipboard_history {
+            let cc = clipboard_change_count()
+            if cc >= 0i64 && cc != rt.last_clipboard_change {
+                rt.last_clipboard_change = cc
+                if !clipboard_is_concealed() {
+                    if clipboard_read() is .Some(clip_text) {
+                        let app_name = frontmost_app_name()
+                        if rt.core.clipboard_history.record(clip_text, app_name, now_ts) {
+                            if !rt.core.clipboard_history_path.is_empty() {
+                                if save_clipboard_history(rt.core.clipboard_history_path, rt.core.clipboard_history) {
+                                    let _ = chmod_0600(rt.core.clipboard_history_path)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if rt.core.panel.toast is .Some(t) {
+            if t.expires_ns == 0u64 || rt.now_ns >= t.expires_ns {
+                rt.core.panel.toast = .None
+            }
+        }
         if rt.config_dirty { write_config(mut rt) }
         if rt.core.settings.open && rt.core.settings.ai.active_oauth is .Some(att) {
             if att.mode == "auto" {
@@ -644,6 +998,51 @@ pub fn step_runtime_msg(
         let _ = activate_self()
     }
     if query_updated || opening { rt.core.plugin_items = [] }
+    let activating_wf_id: str = match msg {
+        .ActivateSelected => {
+            if rt.core.panel.results.get_view(rt.core.panel.selected) is .Some(r) {
+                if r.item.id.starts_with("workflow:") { r.item.id[9u64..r.item.id.len()].clone() } else { "" }
+            } else { "" }
+        }
+        .ActivateIndex(ix) => {
+            if rt.core.panel.results.get_view(ix) is .Some(r) {
+                if r.item.id.starts_with("workflow:") { r.item.id[9u64..r.item.id.len()].clone() } else { "" }
+            } else { "" }
+        }
+        _ => ""
+    }
+    if !activating_wf_id.is_empty() {
+        for wf in rt.core.workflows {
+            if wf.id != activating_wf_id { continue }
+            let (init_text, init_prov): (str, Vec<str>) = match wf.input {
+                .Clipboard => (clipboard_read() ?? "", ["clipboard"])
+                .Query => {
+                    let q = rt.core.panel.query.trim()
+                    let body = if !wf.keyword.is_empty() && std.text.ascii_lower_str(q).starts_with("${std.text.ascii_lower_str(wf.keyword)} ") {
+                        q[(wf.keyword.len() + 1u64)..q.len()].trim()
+                    } else { q }
+                    (body, ["query"])
+                }
+            }
+            let routes_snap = rt.plugins.routes.clone()
+            let store_dir = rt.plugins.storage_dir.clone()
+            let settings_snap = rt.plugins.settings.clone()
+            let wf_res = run_workflow_pipeline(wf, init_text, init_prov, { pid, op_id, inp, prov =>
+                for r in routes_snap {
+                    if r.manifest.id == pid {
+                        let cfg_map = settings_snap.get_for(pid, r.manifest)
+                        return operate_plugin_via_worker(r, store_dir.clone(), op_id, inp, prov, cfg_map)
+                    }
+                }
+                WorkflowStepResult.Error { code: "UnknownPlugin", message: "plugin '${pid}' not loaded" }
+            })
+            match wf_res {
+                .Ok(act) => dispatch_runtime_action(mut rt, act, now_ts)
+                .Err(err) => show_panel_toast(mut rt.core.panel, fit_text(err, 56), rt.now_ns + 2_500_000_000u64)
+            }
+            return
+        }
+    }
     let prev_query = rt.core.panel.query.clone()
     let was_asking = is_asking(rt.core.panel)
     let action = handle_core_msg(mut rt.core, move msg, now_ts)
@@ -752,6 +1151,7 @@ pub fn desktop_shell(state: SplatterRuntime, mut sh: ui.app.Shell<WinId, PanelMs
     if state.models_fd >= 0i32 { sh.fd(state.models_fd, .ModelsReady) }
     if state.opencode_fd >= 0i32 { sh.fd(state.opencode_fd, .OpenCodeReady) }
     if state.plugins.fd >= 0 { sh.fd(state.plugins.fd, .PluginReady) }
+    if state.plugins.net_fd >= 0 { sh.fd(state.plugins.net_fd, .NetPluginReady) }
     if state.core.settings.open {
         sh.window_with(.Settings, "Splatter Settings", ui.app.WindowSpec.standard(SETTINGS_WIDTH, SETTINGS_HEIGHT))
         sh.on_close(.Settings(.Close))
@@ -779,10 +1179,28 @@ pub fn desktop_update(
         _ => false,
     }
     let is_summon = msg is .SummonPanel
+    let was_form_active = state.core.panel.form.active
+    let prev_form_focus = state.core.panel.form.focused
     let had_oauth = state.core.settings.ai.active_oauth.is_some()
     let focus_key = msg is .Settings(.ConnectProviderKey(_))
     if msg is .Settings(.StartRecording) { cmds.focus(recorder_id()) }
     step_runtime_msg(mut state, move msg, ts)
+    if state.core.panel.form.active && (!was_form_active || state.core.panel.form.focused != prev_form_focus) {
+        let ix = state.core.panel.form.focused
+        if state.core.panel.form.spec.fields.get_view(ix) is .Some(fld) {
+            if fld.kind == "text" {
+                cmds.focus(
+                    ui.key("panel_root")
+                        .child("panel")
+                        .child("results")
+                        .child("form_scroll")
+                        .child("form_fields")
+                        .child("form_row_${ix}")
+                        .child(form_field_id(ix))
+                )
+            }
+        }
+    }
     if focus_key && !state.core.settings.ai.key_target_id.is_empty() {
         cmds.focus(api_key_field_id())
     }
@@ -818,7 +1236,7 @@ priv fn poll_watcher_slot(
 pub fn draw_window(id: WinId, state: SplatterRuntime, mut v: ui.View<PanelMsg>) {
     match id {
         .Launcher => draw_core_panel(state.core, mut v)
-        .Settings => draw_settings(state.core, state.plugins.routes, mut v)
+        .Settings => draw_settings(state.core, state.plugins.all_routes, mut v)
         .Setup => draw_setup(state.setup, mut v)
     }
 }
@@ -846,7 +1264,10 @@ pub fn run_desktop(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     rt.ctl_fd = ctl_open(default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK")))
     defer ctl_close()
     rt.now_ns = std.sys.Clock.now()
-    if !rt.core.cfg.onboarded { start_setup(mut rt) }
+    if !rt.core.cfg.onboarded {
+        if !login_enabled() { let _ = login_set(true) }
+        start_setup(mut rt)
+    }
     let watcher = open_app_watcher(rt.core.app_roots.view_of())
 
     let runner = ui.app.Runner.open<WinId, PanelMsg>()

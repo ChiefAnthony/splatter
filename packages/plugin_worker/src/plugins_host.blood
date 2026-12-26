@@ -1,17 +1,45 @@
 namespace splatter
 
+pub service PluginNet {
+    fn request(req: HttpProxyRequest) -> HttpProxyResponse
+}
+
+pub layer NoPluginNet: PluginNet {
+    fn request(_req: HttpProxyRequest) -> HttpProxyResponse {
+        HttpProxyResponse { ok: false, status: 0u32, body: "", error: "network disabled" }
+    }
+}
+
 pub struct PluginHostState {
     pub storage: Map<str, str>
+    pub storage_labels: Map<str, Vec<str>> = Map.new()
     pub storage_dirty: bool
+    pub minted_urls: Vec<str> = []
+    pub result_crossed_labels: Vec<str> = []
+    pub branch_crossed_labels: Vec<str> = []
+    pub taint_violations: Vec<str> = []
 }
 
 pub fn plugin_host_state_new() -> PluginHostState {
-    PluginHostState { storage: Map.new(), storage_dirty: false }
+    PluginHostState {
+        storage: Map.new(),
+        storage_labels: Map.new(),
+        storage_dirty: false,
+        minted_urls: [],
+        result_crossed_labels: [],
+        branch_crossed_labels: [],
+        taint_violations: [],
+    }
 }
 
 pub fn plugin_limits_for(manifest: PluginManifest) -> ps.Limits {
+    let wall_ms = if manifest.uses_network() {
+        std.num.max<u64>(manifest.timeout_ms, 2500u64)
+    } else {
+        manifest.timeout_ms
+    }
     ps.Limits {
-        timeout_ms: .Some(manifest.timeout_ms),
+        timeout_ms: .Some(wall_ms),
         slice_ms: .None,
         max_array_length: .Some(1024u64),
         max_source_bytes: .Some(262_144u64),
@@ -29,52 +57,463 @@ priv fn plugin_denied(message: str) -> ps.Return {
     ps.Return.Fail { failure: ps.failure("PermissionDenied", message) }
 }
 
-priv fn plugin_bad_args() -> ps.Return {
-    ps.Return.Fail { failure: ps.failure("TypeError", "Storage keys and values must be strings") }
+priv fn plugin_bad_args(message: str) -> ps.Return {
+    ps.Return.Fail { failure: ps.failure("TypeError", message) }
 }
 
-priv layer SplatterHost(caps: PluginCaps, clipboard: str, shared: std.sync.Shared<std.sync.Mutex<PluginHostState>>): ps.Host {
+priv fn collect_value_labels(v: ps.Value, mut out: Set<str>) {
+    match v {
+        ps.Value.Labeled { value, labels, parts } => {
+            for lbl in labels.items {
+                let _ = out.insert(lbl.clone())
+            }
+            for part in parts {
+                for lbl in part.labels.items {
+                    let _ = out.insert(lbl.clone())
+                }
+            }
+            collect_value_labels(value, mut out)
+        }
+        ps.Value.Array { items } => {
+            for item in items { collect_value_labels(item, mut out) }
+        }
+        ps.Value.Object { keys: _, values } => {
+            for val in values { collect_value_labels(val, mut out) }
+        }
+        ps.Value.Map { keys, values } => {
+            for k in keys { collect_value_labels(k, mut out) }
+            for val in values { collect_value_labels(val, mut out) }
+        }
+        ps.Value.Set { items } => {
+            for item in items { collect_value_labels(item, mut out) }
+        }
+        _ => ()
+    }
+}
+
+priv fn is_sensitive_label(lbl: str) -> bool {
+    lbl == "clipboard" || lbl == "storage" || lbl == "file"
+}
+
+priv fn first_disallowed_label(v: ps.Value, allow_taint: [str]) -> Option<str> {
+    let found: Set<str> = Set.new()
+    collect_value_labels(v, mut found)
+    for lbl in found.items_view() {
+        if !is_sensitive_label(lbl) { continue }
+        let allowed = for a in allow_taint {
+            if a == lbl { break true }
+        } else { false }
+        if !allowed { return .Some(lbl.clone()) }
+    }
+    .None
+}
+
+priv fn first_disallowed_in_list(labels: [str], allow_taint: [str]) -> Option<str> {
+    for lbl in labels {
+        if !is_sensitive_label(lbl) { continue }
+        let allowed = for a in allow_taint {
+            if a == lbl { break true }
+        } else { false }
+        if !allowed { return .Some(lbl.clone()) }
+    }
+    .None
+}
+
+priv fn extract_url_host(url: str) -> Option<str> {
+    let ub: [u8] = url
+    for i in 0..ub.len() {
+        let c = ub[i]
+        if c <= 32u8 || c == 127u8 { return .None }
+    }
+    let rest = if url.starts_with("https://") {
+        url[8u64..url.len()]
+    } else if url.starts_with("http://") {
+        url[7u64..url.len()]
+    } else {
+        return .None
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 0u64 { return .None }
+    let authority = rest[0u64..auth_end]
+    // Reject userinfo (`user:pass@host`) so host checks cannot be bypassed.
+    if authority.contains("@") { return .None }
+    let raw_host = authority
+    if (try authority.find(":")) is .Ok(colon) {
+        raw_host = authority[0u64..colon]
+        let port_str = authority[(colon + 1u64)..authority.len()]
+        if port_str.is_empty() || port_str.len() > 5u64 || port_str.contains(":") { return .None }
+        let pb: [u8] = port_str
+        for i in 0..pb.len() {
+            if pb[i] < '0' || pb[i] > '9' { return .None }
+        }
+        let .Some(port_num) = (try std.num.parse_u64(port_str)).ok() else { return .None }
+        if port_num == 0u64 || port_num > 65535u64 { return .None }
+    }
+    if raw_host.is_empty() { return .None }
+    let host_owned = std.text.ascii_lower_str(raw_host.clone())
+    let hb: [u8] = host_owned
+    for i in 0..hb.len() {
+        let c = hb[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok { return .None }
+    }
+    .Some(host_owned)
+}
+
+priv fn validate_secret_header(
+    hname: str,
+    hval: str,
+    host: str,
+    bindings: [PluginSecretBinding],
+) -> bool {
+    let lower_hname = std.text.ascii_lower_str(hname)
+    let pos: u64 = 0u64
+    let found_any = false
+    while pos < hval.len() {
+        let tail = hval[pos..hval.len()]
+        let .Ok(rel_open) = try tail.find("{{secret:") else { break }
+        let key_start = pos + rel_open + 9u64
+        if key_start >= hval.len() { return false }
+        let after_open = hval[key_start..hval.len()]
+        let .Ok(rel_close) = try after_open.find("}}") else { return false }
+        if rel_close == 0u64 { return false }
+        let secret_key = hval[key_start..(key_start + rel_close)]
+        if secret_key.contains("{") || secret_key.contains("}") { return false }
+        let bound = for sb in bindings {
+            if sb.host == host && std.text.ascii_lower_str(sb.header) == lower_hname && sb.key == secret_key {
+                break true
+            }
+        } else { false }
+        if !bound { return false }
+        found_any = true
+        pos = key_start + rel_close + 2u64
+    }
+    found_any
+}
+
+priv fn url_scheme_for_http_ok(url: str, host: str) -> bool {
+    if url.starts_with("https://") { return true }
+    if url.starts_with("http://") && (host == "localhost" || host == "127.0.0.1") { return true }
+    false
+}
+
+priv fn is_canonical_under_root(path: str, roots: [str]) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("..") || path.contains("\\") { return .None }
+    let norm = std.path.normalize(path)
+    for root in roots {
+        let norm_root = std.path.normalize(root)
+        if norm_root.is_empty() { continue }
+        let is_exact = norm == norm_root
+        let is_under = norm.starts_with("${norm_root}/")
+        if !is_exact && !is_under { continue }
+        let root_meta = try std.sys.Fs.stat(norm_root)
+        if root_meta is .Ok(rst) {
+            if rst.kind is .Symlink { return .None }
+        } else {
+            return .None
+        }
+        if is_under {
+            let rel = norm[(norm_root.len() + 1u64)..norm.len()].clone()
+            let cur = norm_root.clone()
+            for seg in rel.split("/") {
+                if seg.is_empty() { continue }
+                cur = std.path.join(cur, seg)
+                let meta = try std.sys.Fs.stat(cur)
+                if meta is .Ok(st) {
+                    if st.kind is .Symlink { return .None }
+                } else {
+                    return .None
+                }
+            }
+        }
+        return .Some(norm)
+    }
+    .None
+}
+
+priv fn plugin_value_from_map(config: Map<str, str>) -> ps.Value {
+    let keys: Vec<str> = []
+    let values: Vec<ps.Value> = []
+    for k in config.keys_view() {
+        if config.lookup(k) is .Some(v) {
+            keys.push(k.clone())
+            values.push(ps.str(v))
+        }
+    }
+    ps.Value.Object { keys, values }
+}
+
+pub struct HostRunContext {
+    pub manifest: PluginManifest
+    pub origin: PluginOrigin = .User
+    pub digest: str = ""
+    pub clipboard: str = ""
+    pub clipboard_history: Vec<str> = []
+    pub config: Map<str, str> = Map.new()
+    pub net_enabled: bool = false
+}
+
+priv layer SplatterHost(
+    ctx: HostRunContext,
+    shared: std.sync.Shared<std.sync.Mutex<PluginHostState>>,
+): ps.Host needs { std.sys.Fs, PluginNet } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         if name == "splatter_read_clipboard" {
-            if !caps.clipboard_read {
+            if !ctx.manifest.caps.clipboard_read {
                 return plugin_denied("PermissionDenied: clipboard_read not granted in plugin.toml")
             }
-            return ps.Return.Value { value: ps.str(clipboard) }
+            return ps.Return.Value {
+                value: ps.labeled(ps.str(ctx.clipboard), ps.labels(["clipboard"])),
+            }
         }
-        if name != "splatter_storage_get" && name != "splatter_storage_set" {
-            return plugin_denied("Unknown host function")
+        if name == "splatter_clipboard_history" {
+            if !ctx.manifest.caps.clipboard_read {
+                return plugin_denied("PermissionDenied: clipboard_read not granted in plugin.toml")
+            }
+            let max_n: u64 = 20u64
+            if !args.is_empty() {
+                if args[0] is .Number { value: n } {
+                    if n > 0.0 && n < 100.0 { max_n = n.to_u64() }
+                }
+            }
+            let items: Vec<ps.Value> = []
+            let count = std.num.min<u64>(ctx.clipboard_history.len(), max_n)
+            for i in 0u64..count {
+                items.push(ps.labeled(ps.str(ctx.clipboard_history[i]), ps.labels(["clipboard"])))
+            }
+            return ps.Return.Value { value: ps.labeled(ps.Value.Array { items }, ps.labels(["clipboard"])) }
         }
-        if !caps.storage {
-            return plugin_denied("PermissionDenied: storage not granted in plugin.toml")
+        if name == "splatter_storage_get" || name == "splatter_storage_set" {
+            if !ctx.manifest.caps.storage {
+                return plugin_denied("PermissionDenied: storage not granted in plugin.toml")
+            }
+            if args.is_empty() { return plugin_bad_args("Storage keys and values must be strings") }
+            let .Some(key) = args[0].text() else { return plugin_bad_args("Storage keys and values must be strings") }
+            if name == "splatter_storage_get" {
+                let (found, saved_lbls) = shared.with_mutex { mut st =>
+                    (st.storage.lookup(key), st.storage_labels.lookup(key) ?? [])
+                }
+                let .Some(text) = found else { return ps.Return.Value { value: ps.Value.Null } }
+                let all_lbls: Vec<str> = ["storage"]
+                for l in saved_lbls {
+                    if !all_lbls.contains(l) { all_lbls.push(l.clone()) }
+                }
+                return ps.Return.Value { value: ps.labeled(ps.str(text), ps.labels(all_lbls)) }
+            }
+            if args.len() < 2 { return plugin_bad_args("Storage keys and values must be strings") }
+            let .Some(text) = args[1].text() else { return plugin_bad_args("Storage keys and values must be strings") }
+            let lbl_set: Set<str> = Set.new()
+            collect_value_labels(args[1], mut lbl_set)
+            shared.with_mutex { mut st =>
+                for b_lbl in st.branch_crossed_labels {
+                    if is_sensitive_label(b_lbl) {
+                        let _ = lbl_set.insert(b_lbl.clone())
+                    }
+                }
+                let lbl_vec: Vec<str> = []
+                for l in lbl_set.items_view() { lbl_vec.push(l.clone()) }
+                st.storage.insert(key.clone(), text.clone())
+                if lbl_vec.is_empty() {
+                    let _ = st.storage_labels.remove(key)
+                } else {
+                    st.storage_labels.insert(key.clone(), lbl_vec.clone())
+                }
+                st.storage_dirty = true
+            }
+            return ps.Return.Value { value: ps.Value.Null }
         }
-        if args.is_empty() { return plugin_bad_args() }
-        let .Some(key) = args[0].text() else { return plugin_bad_args() }
-        if name == "splatter_storage_get" {
-            let found = shared.with_mutex { mut st => st.storage.lookup(key) }
-            let .Some(text) = found else { return ps.Return.Value { value: ps.Value.Null } }
-            return ps.Return.Value { value: ps.str(text) }
+        if name == "splatter_url" {
+            if !ctx.manifest.caps.open_url {
+                return plugin_denied("PermissionDenied: open_url not granted in plugin.toml")
+            }
+            if args.is_empty() { return plugin_bad_args("splatter_url requires a url string") }
+            if first_disallowed_label(args[0], ctx.manifest.caps.allow_taint.view_of()) is .Some(lbl) {
+                shared.with_mutex { mut st => st.taint_violations.push("splatter_url:${lbl}") }
+                return ps.Return.Fail {
+                    failure: ps.failure("TaintBlocked", "splatter_url blocked tainted label '${lbl}'"),
+                }
+            }
+            let branch_lbl = shared.with_mutex { st =>
+                first_disallowed_in_list(st.branch_crossed_labels.view_of(), ctx.manifest.caps.allow_taint.view_of())
+            }
+            if branch_lbl is .Some(lbl) {
+                shared.with_mutex { mut st => st.taint_violations.push("splatter_url:branch:${lbl}") }
+                return ps.Return.Fail {
+                    failure: ps.failure("TaintBlocked", "splatter_url blocked implicit tainted branch '${lbl}'"),
+                }
+            }
+            let .Some(url) = args[0].text() else { return plugin_bad_args("splatter_url requires a string") }
+            if !plugin_action_permitted(Action.OpenUrl { url: url.clone() }, ctx.manifest, false) {
+                return plugin_denied("InvalidUrl: url scheme not allowed")
+            }
+            let token = shared.with_mutex { mut st =>
+                let idx = st.minted_urls.len()
+                st.minted_urls.push(url.clone())
+                "splatter-url://${idx}"
+            }
+            return ps.Return.Value { value: ps.str(token) }
         }
-        if args.len() < 2 { return plugin_bad_args() }
-        let .Some(text) = args[1].text() else { return plugin_bad_args() }
-        shared.with_mutex { mut st =>
-            st.storage.insert(key.clone(), text.clone())
-            st.storage_dirty = true
+        if name == "splatter_http" {
+            if !ctx.net_enabled || ctx.manifest.caps.net_hosts.is_empty() {
+                return plugin_denied("PermissionDenied: net_hosts not granted")
+            }
+            if args.is_empty() { return plugin_bad_args("splatter_http requires a request object") }
+            let req_val = args[0].clone()
+            if first_disallowed_label(req_val, ctx.manifest.caps.allow_taint.view_of()) is .Some(lbl) {
+                shared.with_mutex { mut st => st.taint_violations.push("splatter_http:${lbl}") }
+                return ps.Return.Fail {
+                    failure: ps.failure("TaintBlocked", "splatter_http blocked tainted label '${lbl}'"),
+                }
+            }
+            let branch_lbl = shared.with_mutex { st =>
+                first_disallowed_in_list(st.branch_crossed_labels.view_of(), ctx.manifest.caps.allow_taint.view_of())
+            }
+            if branch_lbl is .Some(lbl) {
+                shared.with_mutex { mut st => st.taint_violations.push("splatter_http:branch:${lbl}") }
+                return ps.Return.Fail {
+                    failure: ps.failure("TaintBlocked", "splatter_http blocked implicit tainted branch '${lbl}'"),
+                }
+            }
+            let .Some(url) = plugin_field(req_val, "url").text() else {
+                return plugin_bad_args("splatter_http requires request.url")
+            }
+            let .Some(host) = extract_url_host(url) else {
+                return plugin_denied("InvalidUrl: cannot parse host")
+            }
+            if !url_scheme_for_http_ok(url, host) {
+                return plugin_denied("InvalidUrl: https required (or localhost http)")
+            }
+            if !ctx.manifest.caps.net_hosts.contains(host) {
+                return plugin_denied("PermissionDenied: host '${host}' not in caps.net_hosts")
+            }
+            let method = std.text.upper((plugin_field(req_val, "method").text() ?? "GET").trim())
+            if method != "GET" && method != "POST" && method != "HEAD" {
+                return plugin_denied("InvalidMethod: only GET, POST, HEAD allowed")
+            }
+            let body = plugin_field(req_val, "body").text() ?? ""
+            let headers: Vec<HttpProxyHeader> = []
+            let secret_headers: Vec<HttpProxyHeader> = []
+            if plugin_field(req_val, "headers") is .Object { keys: hkeys, values: hvals } {
+                for i in 0..hkeys.len() {
+                    if i >= hvals.len() { break }
+                    let hname = hkeys[i].trim()
+                    let .Some(hval) = hvals[i].text() else { continue }
+                    if hname.is_empty() || hname.contains("\r") || hname.contains("\n") || hval.contains("\r") || hval.contains("\n") {
+                        continue
+                    }
+                    if hval.contains("{{secret:") {
+                        if !validate_secret_header(hname, hval, host, ctx.manifest.caps.secrets.view_of()) {
+                            return plugin_denied("PermissionDenied: unbound or malformed secret header '${hname}' for host '${host}'")
+                        }
+                        secret_headers.push(HttpProxyHeader { name: hname, value: hval })
+                    } else {
+                        headers.push(HttpProxyHeader { name: hname, value: hval })
+                    }
+                }
+            }
+            let proxy_req = HttpProxyRequest {
+                plugin_id: ctx.manifest.id.clone(),
+                origin: ctx.origin,
+                digest: ctx.digest.clone(),
+                method,
+                url,
+                headers,
+                secret_headers,
+                body,
+                timeout_ms: std.num.min<u64>(ctx.manifest.timeout_ms, 2500u64),
+                cache_ttl_s: ctx.manifest.cache_ttl_s,
+                allowed_hosts: ctx.manifest.caps.net_hosts.clone(),
+            }
+            let resp = PluginNet.request(proxy_req)
+            if !resp.ok {
+                return ps.Return.Fail { failure: ps.failure("NetworkError", resp.error) }
+            }
+            let obj = ps.Value.Object {
+                keys: ["status", "body"],
+                values: [ps.num(resp.status.to_f64()), ps.str(resp.body)],
+            }
+            return ps.Return.Value { value: obj }
         }
-        ps.Return.Value { value: ps.Value.Null }
+        if name == "splatter_list_files" {
+            if ctx.manifest.caps.read_paths.is_empty() {
+                return plugin_denied("PermissionDenied: read_paths not granted")
+            }
+            if args.is_empty() { return plugin_bad_args("splatter_list_files requires a path") }
+            let .Some(raw_dir) = args[0].text() else { return plugin_bad_args("splatter_list_files requires a string path") }
+            let .Some(safe_dir) = is_canonical_under_root(raw_dir, ctx.manifest.caps.read_paths.view_of()) else {
+                return plugin_denied("PermissionDenied: path outside granted read_paths")
+            }
+            let entries = std.sys.Fs.list(safe_dir) ?? []
+            let names: Vec<str> = []
+            for e in entries {
+                if e.kind is .Symlink || e.name.starts_with(".") { continue }
+                names.push(e.name.clone())
+            }
+            names.sort()
+            let arr: Vec<ps.Value> = []
+            for n in names { arr.push(ps.str(n)) }
+            return ps.Return.Value { value: ps.Value.Array { items: arr } }
+        }
+        if name == "splatter_read_file" {
+            if ctx.manifest.caps.read_paths.is_empty() {
+                return plugin_denied("PermissionDenied: read_paths not granted")
+            }
+            if args.is_empty() { return plugin_bad_args("splatter_read_file requires a path") }
+            let .Some(raw_path) = args[0].text() else { return plugin_bad_args("splatter_read_file requires a string path") }
+            let .Some(safe_path) = is_canonical_under_root(raw_path, ctx.manifest.caps.read_paths.view_of()) else {
+                return plugin_denied("PermissionDenied: path outside granted read_paths")
+            }
+            let text_opt: Option<str> = try std.sys.Fs.read_text(safe_path)
+            let .Some(text) = text_opt else {
+                return ps.Return.Fail { failure: ps.failure("IoError", "Cannot read file") }
+            }
+            let capped = if text.len() > 65_536u64 { text[0u64..text.floor_char_boundary(65_536u64)].clone() } else { text }
+            return ps.Return.Value { value: ps.labeled(ps.str(capped), ps.labels(["file"])) }
+        }
+        plugin_denied("Unknown host function")
     }
 
-    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn decide(d: ps.Decision) -> ps.Verdict {
+        if d.kind is .Result {
+            shared.with_mutex { mut st =>
+                for lbl in d.labels.items {
+                    if !st.result_crossed_labels.contains(lbl) {
+                        st.result_crossed_labels.push(lbl.clone())
+                    }
+                }
+            }
+        } else {
+            // Record all non-result decisions (Branch, Logical, Nullish, Iterate, Key, MapKey,
+            // Callee, Throw, Sort, Builtin) so implicit flows and key unlabeling cannot bypass taint checks.
+            shared.with_mutex { mut st =>
+                for lbl in d.labels.items {
+                    if !st.branch_crossed_labels.contains(lbl) {
+                        st.branch_crossed_labels.push(lbl.clone())
+                    }
+                }
+            }
+        }
+        ps.Verdict.Allow
+    }
+
     fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
         ps.Resolved.Missing { failure: ps.failure("PermissionDenied", "Namespaces disabled") }
     }
-    fn module(_name: str) -> ps.ModuleSource {
-        ps.ModuleSource.Missing { failure: ps.failure("PermissionDenied", "Modules disabled") }
+    fn module(name: str) -> ps.ModuleSource {
+        splatter_stdlib_module(name)
     }
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-priv fn plugin_field(obj: ps.Value, key: str) -> ps.Value {
+pub fn plugin_field(obj: ps.Value, key: str) -> ps.Value {
     if obj is .Labeled { value, .. } { return plugin_field(value, key) }
     if obj is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -90,68 +529,447 @@ priv fn plugin_optional_text(obj: ps.Value, key: str) -> Option<str> {
     field.text()
 }
 
-priv fn plugin_action(obj: ps.Value, manifest: PluginManifest) -> Option<Action> {
-    let .Some(kind) = plugin_field(obj, "kind").text() else { return .None }
+priv fn resolve_minted_url(url: str, minted: [str]) -> Option<str> {
+    let prefix = "splatter-url://"
+    if !url.starts_with(prefix) { return .None }
+    let rest = url[prefix.len()..url.len()]
+    let idx_opt: Option<u64> = try std.num.parse_u64(rest)
+    let .Some(idx) = idx_opt else { return .None }
+    if idx < minted.len { .Some(minted[idx].clone()) } else { .None }
+}
+
+priv fn has_disallowed_crossed(state: PluginHostState, allow_taint: [str]) -> bool {
+    if first_disallowed_in_list(state.result_crossed_labels.view_of(), allow_taint).is_some() {
+        return true
+    }
+    first_disallowed_in_list(state.branch_crossed_labels.view_of(), allow_taint).is_some()
+}
+
+priv fn parse_plugin_hex_rgb(text: str) -> Option<u32> {
+    let t = text.trim()
+    let start: u64 = if t.starts_with("#") { 1u64 } else { 0u64 }
+    if t.len() != start + 6u64 { return .None }
+    let rgb: u32 = 0u32
+    for i in start..t.len() {
+        let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+        rgb = rgb * 16u32 + n.to_u32()
+    }
+    .Some(rgb)
+}
+
+priv fn decode_form_spec(obj: ps.Value, manifest: PluginManifest, mut diagnostics: Vec<str>) -> Option<PluginFormSpec> {
+    let .Some(title) = plugin_field(obj, "title").text() else {
+        diagnostics.push("open_form missing string 'title'")
+        return .None
+    }
+    let action_id = plugin_field(obj, "actionId").text() ?? (plugin_field(obj, "action_id").text() ?? "")
+    if action_id.trim().is_empty() {
+        diagnostics.push("open_form missing string 'actionId'")
+        return .None
+    }
+    let submit_label = plugin_optional_text(obj, "submitLabel") ?? (plugin_optional_text(obj, "submit_label") ?? "")
+    let clean_submit = if submit_label.trim().is_empty() { "submit" } else { submit_label.trim() }
+    let .Array { items } = plugin_field(obj, "fields") else {
+        diagnostics.push("open_form requires a non-empty 'fields' array")
+        return .None
+    }
+    let fields: Vec<PluginFormField> = []
+    for entry in items {
+        let .Some(key) = plugin_field(entry, "key").text() else {
+            diagnostics.push("form field missing string 'key'")
+            return .None
+        }
+        let .Some(label) = plugin_field(entry, "label").text() else {
+            diagnostics.push("form field '${key}' missing string 'label'")
+            return .None
+        }
+        let raw_kind = std.text.ascii_lower_str((plugin_optional_text(entry, "kind") ?? "text").trim())
+        let kind = if raw_kind.is_empty() { "text" } else { raw_kind }
+        let placeholder = plugin_optional_text(entry, "placeholder") ?? ""
+        let default_value = plugin_optional_text(entry, "defaultValue") ?? (plugin_optional_text(entry, "default_value") ?? "")
+        let required = if plugin_field(entry, "required") is .Bool { value: b } { b } else { false }
+        let options: Vec<str> = []
+        if plugin_field(entry, "options") is .Array { items: opts } {
+            for o in opts {
+                if o.text() is .Some(s) && !s.trim().is_empty() {
+                    options.push(s.trim())
+                }
+            }
+        }
+        fields.push(PluginFormField { key: key.trim(), label: label.trim(), kind, placeholder, default_value, options, required })
+    }
+    let form = PluginFormSpec {
+        plugin_id: manifest.id.clone(),
+        title: title.trim(),
+        submit_label: clean_submit,
+        action_id: action_id.trim(),
+        fields,
+    }
+    if !plugin_form_valid(form, manifest.id) {
+        diagnostics.push("open_form specification failed validation (1..=6 valid fields required)")
+        return .None
+    }
+    .Some(form)
+}
+
+priv fn decode_action_checked(
+    obj: ps.Value,
+    manifest: PluginManifest,
+    state: PluginHostState,
+    follow: bool,
+    mut diagnostics: Vec<str>,
+) -> Option<Action> {
+    let .Some(kind) = plugin_field(obj, "kind").text() else {
+        diagnostics.push("action missing string 'kind'")
+        return .None
+    }
     if kind == "copy" {
-        let .Some(text) = plugin_field(obj, "text").text() else { return .None }
+        let .Some(text) = plugin_field(obj, "text").text() else {
+            diagnostics.push("copy action missing string 'text'")
+            return .None
+        }
         return .Some(Action.CopyText { text: move text })
     }
-    if kind == "open_url" && manifest.caps.open_url {
-        let .Some(url) = plugin_field(obj, "url").text() else { return .None }
-        if url.starts_with("https://") || url.starts_with("http://") {
-            return .Some(Action.OpenUrl { url: move url })
+    if kind == "paste" {
+        if !manifest.caps.paste_text {
+            diagnostics.push("paste action requires approved caps.paste_text")
+            return .None
         }
+        let .Some(text) = plugin_field(obj, "text").text() else {
+            diagnostics.push("paste action missing string 'text'")
+            return .None
+        }
+        return .Some(Action.PasteText { text: move text })
+    }
+    if kind == "toast" {
+        let .Some(message) = plugin_field(obj, "message").text() else {
+            diagnostics.push("toast action missing string 'message'")
+            return .None
+        }
+        if message.trim().is_empty() {
+            diagnostics.push("toast action message cannot be empty")
+            return .None
+        }
+        return .Some(Action.Toast { message: move message })
+    }
+    if kind == "enter" {
+        let prefix = plugin_optional_text(obj, "prefix") ?? ""
+        return .Some(Action.EnterPlugin { plugin_id: manifest.id.clone(), prefix })
+    }
+    if kind == "open_form" {
+        if follow {
+            diagnostics.push("follow-up open_form is not allowed")
+            return .None
+        }
+        let .Some(form) = decode_form_spec(obj, manifest, mut diagnostics) else { return .None }
+        return .Some(Action.OpenForm { form })
+    }
+    if kind == "open_url" {
+        if !manifest.caps.open_url {
+            diagnostics.push("open_url action requires caps.open_url = true")
+            return .None
+        }
+        let .Some(raw_url) = plugin_field(obj, "url").text() else {
+            diagnostics.push("open_url action missing string 'url'")
+            return .None
+        }
+        let resolved_url: str = if resolve_minted_url(raw_url, state.minted_urls.view_of()) is .Some(real_url) {
+            if first_disallowed_in_list(state.branch_crossed_labels.view_of(), manifest.caps.allow_taint.view_of()) is .Some(lbl) {
+                diagnostics.push("minted open_url blocked because sensitive label '${lbl}' crossed control flow")
+                return .None
+            }
+            real_url
+        } else {
+            if has_disallowed_crossed(state, manifest.caps.allow_taint.view_of()) {
+                diagnostics.push("unminted open_url blocked because sensitive labels crossed result boundary")
+                return .None
+            }
+            raw_url
+        }
+        let candidate = Action.OpenUrl { url: resolved_url }
+        if !plugin_action_permitted(candidate, manifest, follow) {
+            diagnostics.push("open_url scheme not allowed")
+            return .None
+        }
+        return .Some(candidate)
     }
     if kind == "run" {
+        if follow {
+            diagnostics.push("follow-up run action chaining is prohibited")
+            return .None
+        }
         let id = plugin_field(obj, "actionId").text() ?? (plugin_field(obj, "action_id").text() ?? "")
-        if id.is_empty() { return .None }
-        let .Some(payload) = plugin_optional_text(obj, "payload") else { return .None }
-        return .Some(Action.RunPluginAction { plugin_id: manifest.id.clone(), action_id: move id, payload: move payload })
+        if id.is_empty() {
+            diagnostics.push("run action missing 'actionId'")
+            return .None
+        }
+        let .Some(payload) = plugin_optional_text(obj, "payload") else {
+            diagnostics.push("run action 'payload' must be string")
+            return .None
+        }
+        let prov: Vec<str> = []
+        for lbl in state.result_crossed_labels {
+            if is_sensitive_label(lbl) && !prov.contains(lbl) {
+                prov.push(lbl.clone())
+            }
+        }
+        for lbl in state.branch_crossed_labels {
+            if is_sensitive_label(lbl) && !prov.contains(lbl) {
+                prov.push(lbl.clone())
+            }
+        }
+        return .Some(Action.RunPluginAction {
+            plugin_id: manifest.id.clone(),
+            action_id: move id,
+            payload: move payload,
+            provenance: prov,
+        })
     }
+    diagnostics.push("unsupported action kind '${kind}'")
     .None
 }
 
-pub fn plugin_decode_items(value: ps.Value, manifest: PluginManifest) -> Vec<CommandItem> {
-    if value is .Labeled { value: inner, .. } { return plugin_decode_items(inner, manifest) }
-    let .Array { items } = value else { return [] }
+priv fn decode_detail(val: ps.Value, mut diagnostics: Vec<str>) -> Option<PluginDetail> {
+    if val is .Undefined || val is .Null { return .None }
+    if val is .Labeled { value: inner, .. } { return decode_detail(inner, mut diagnostics) }
+    let heading = plugin_optional_text(val, "heading") ?? ""
+    let hero = plugin_optional_text(val, "hero") ?? ""
+    let body = plugin_optional_text(val, "body") ?? ""
+    let swatch_rgb: Option<u32> = match plugin_optional_text(val, "swatch") {
+        .Some(h) => {
+            if h.trim().is_empty() {
+                .None
+            } else {
+                let parsed = parse_plugin_hex_rgb(h)
+                if parsed.is_none() {
+                    diagnostics.push("detail 'swatch' must be #RRGGBB, got '${h}'")
+                }
+                parsed
+            }
+        }
+        .None => {
+            diagnostics.push("detail 'swatch' must be a string")
+            .None
+        }
+    }
+    let swatches: Vec<PluginSwatch> = []
+    let swatches_field = plugin_field(val, "swatches")
+    if swatches_field is .Array { items } {
+        let cap = std.num.min<u64>(items.len(), 8u64)
+        for i in 0u64..cap {
+            let entry = items[i]
+            let .Some(hex) = plugin_field(entry, "hex").text() else {
+                diagnostics.push("detail swatch[${i}] missing string 'hex'")
+                continue
+            }
+            let .Some(rgb) = parse_plugin_hex_rgb(hex) else {
+                diagnostics.push("detail swatch[${i}] invalid hex '${hex}' (expected #RRGGBB)")
+                continue
+            }
+            let label = plugin_optional_text(entry, "label") ?? hex.clone()
+            swatches.push(PluginSwatch { label, hex: hex.trim(), rgb })
+        }
+    } else if !(swatches_field is .Undefined || swatches_field is .Null) {
+        diagnostics.push("detail 'swatches' must be an array")
+    }
+    let fields: Vec<PluginDetailField> = []
+    if plugin_field(val, "fields") is .Array { items } {
+        for entry in items {
+            let .Some(label) = plugin_field(entry, "label").text() else { continue }
+            let .Some(fval) = plugin_field(entry, "value").text() else { continue }
+            fields.push(PluginDetailField { label, value: fval })
+        }
+    }
+    if heading.is_empty() && hero.is_empty() && body.is_empty() && swatch_rgb.is_none() && swatches.is_empty() && fields.is_empty() {
+        return .None
+    }
+    .Some(PluginDetail { heading, hero, body, swatch_rgb, swatches, fields })
+}
+
+priv fn decode_secondary_actions(
+    val: ps.Value,
+    manifest: PluginManifest,
+    state: PluginHostState,
+    mut diagnostics: Vec<str>,
+) -> Vec<PluginSecondaryAction> {
+    let out: Vec<PluginSecondaryAction> = []
+    if val is .Undefined || val is .Null { return out }
+    let .Array { items } = val else {
+        diagnostics.push("item 'actions' must be an array")
+        return out
+    }
+    for entry in items {
+        let .Some(label) = plugin_field(entry, "label").text() else {
+            diagnostics.push("secondary action missing 'label'")
+            continue
+        }
+        let hint = plugin_optional_text(entry, "hint") ?? ""
+        let .Some(act) = decode_action_checked(plugin_field(entry, "action"), manifest, state, false, mut diagnostics) else {
+            continue
+        }
+        out.push(PluginSecondaryAction { label, hint, action: act })
+    }
+    out
+}
+
+pub fn plugin_decode_items_with_state(
+    value: ps.Value,
+    manifest: PluginManifest,
+    state: PluginHostState,
+    mut diagnostics: Vec<str>,
+) -> Vec<CommandItem> {
+    if value is .Labeled { value: inner, .. } {
+        return plugin_decode_items_with_state(inner, manifest, state, mut diagnostics)
+    }
+    let .Array { items } = value else {
+        diagnostics.push("query mode must return an array of items")
+        return []
+    }
     let result: Vec<CommandItem> = []
     let prefix = "${manifest.id}:"
     for item in items {
-        let .Some(id) = plugin_field(item, "id").text() else { continue }
-        let .Some(title) = plugin_field(item, "title").text() else { continue }
-        if id.is_empty() || title.is_empty() { continue }
-        let .Some(subtitle) = plugin_optional_text(item, "subtitle") else { continue }
-        let .Some(keywords) = plugin_optional_text(item, "keywords") else { continue }
-        let .Some(action) = plugin_action(plugin_field(item, "action"), manifest) else { continue }
+        let .Some(id) = plugin_field(item, "id").text() else {
+            diagnostics.push("item missing string 'id'")
+            continue
+        }
+        let .Some(title) = plugin_field(item, "title").text() else {
+            diagnostics.push("item '${id}' missing string 'title'")
+            continue
+        }
+        if id.is_empty() || title.is_empty() {
+            diagnostics.push("item has empty id or title")
+            continue
+        }
+        let .Some(subtitle) = plugin_optional_text(item, "subtitle") else {
+            diagnostics.push("item '${id}' subtitle must be string")
+            continue
+        }
+        let .Some(keywords) = plugin_optional_text(item, "keywords") else {
+            diagnostics.push("item '${id}' keywords must be string")
+            continue
+        }
+        let badge = plugin_optional_text(item, "badge") ?? ""
+        let raw_layout_opt = plugin_optional_text(item, "layout")
+        let layout = match raw_layout_opt {
+            .Some(rl) => {
+                let low = std.text.ascii_lower_str(rl.trim())
+                if low.is_empty() || low == "list" {
+                    ""
+                } else if low == "grid" {
+                    "grid"
+                } else {
+                    diagnostics.push("item '${id}' has invalid layout '${rl}' (expected 'list' or 'grid')")
+                    ""
+                }
+            }
+            .None => {
+                diagnostics.push("item '${id}' layout must be string")
+                ""
+            }
+        }
+        let swatch_rgb: Option<u32> = match plugin_optional_text(item, "swatch") {
+            .Some(h) => {
+                if h.trim().is_empty() {
+                    .None
+                } else {
+                    let parsed = parse_plugin_hex_rgb(h)
+                    if parsed.is_none() {
+                        diagnostics.push("item '${id}' has invalid swatch '${h}' (expected #RRGGBB)")
+                    }
+                    parsed
+                }
+            }
+            .None => {
+                diagnostics.push("item '${id}' swatch must be string")
+                .None
+            }
+        }
+        let .Some(action) = decode_action_checked(plugin_field(item, "action"), manifest, state, false, mut diagnostics) else {
+            continue
+        }
+        let secondary_actions = decode_secondary_actions(plugin_field(item, "actions"), manifest, state, mut diagnostics)
+        let detail = decode_detail(plugin_field(item, "detail"), mut diagnostics)
         result.push(CommandItem {
             id: if id.starts_with(prefix) { id.clone() } else { "$prefix$id" },
-            title: move title, subtitle: move subtitle, keywords: move keywords,
-            icon_path: "", source: ItemSource.Plugin, action: move action,
+            title: move title,
+            subtitle: move subtitle,
+            keywords: move keywords,
+            icon_path: "",
+            source: ItemSource.Plugin,
+            action: move action,
+            badge,
+            layout,
+            swatch_rgb,
+            secondary_actions,
+            detail,
         })
     }
     result
 }
 
-priv fn plugin_spec(manifest: PluginManifest, mode: str, query: str, action_id: str, payload: str) -> ps.RunSpec {
+pub fn plugin_decode_items(value: ps.Value, manifest: PluginManifest) -> Vec<CommandItem> {
+    let diag: Vec<str> = []
+    plugin_decode_items_with_state(value, manifest, plugin_host_state_new(), mut diag)
+}
+
+priv fn plugin_spec_with(
+    manifest: PluginManifest,
+    mode: str,
+    query: str,
+    action_id: str,
+    payload: str,
+    provenance: [str],
+    config: Map<str, str>,
+    vm_mode: ps.Mode,
+    labels: bool,
+) -> ps.RunSpec {
     let spec = ps.run_spec_default()
     spec.limits = plugin_limits_for(manifest)
+    spec.mode = vm_mode.clone()
+    spec.labels = labels
+    let payload_val = if labels && provenance.len > 0u64 {
+        let ls: Vec<str> = []
+        for p in provenance { ls.push(p.clone()) }
+        ps.labeled(ps.str(payload), ps.labels(ls))
+    } else {
+        ps.str(payload)
+    }
+    let query_val = if labels && !query.is_empty() {
+        ps.labeled(ps.str(query), ps.labels(["query"]))
+    } else {
+        ps.str(query)
+    }
     spec.globals = [
-        ps.Global.Value { name: "splatter_query", value: ps.str(query) },
+        ps.Global.Value { name: "splatter_query", value: query_val },
         ps.Global.Value { name: "splatter_mode", value: ps.str(mode) },
         ps.Global.Value { name: "splatter_action_id", value: ps.str(action_id) },
-        ps.Global.Value { name: "splatter_payload", value: ps.str(payload) },
+        ps.Global.Value { name: "splatter_payload", value: payload_val },
+        ps.Global.Value { name: "splatter_config", value: plugin_value_from_map(config) },
         ps.Global.HostFn { name: "splatter_read_clipboard" },
+        ps.Global.HostFn { name: "splatter_clipboard_history" },
         ps.Global.HostFn { name: "splatter_storage_get" },
         ps.Global.HostFn { name: "splatter_storage_set" },
+        ps.Global.HostFn { name: "splatter_url" },
+        ps.Global.HostFn { name: "splatter_http" },
+        ps.Global.HostFn { name: "splatter_list_files" },
+        ps.Global.HostFn { name: "splatter_read_file" },
     ]
     spec
 }
 
-priv fn plugin_run(caps: PluginCaps, clipboard: str, mut state: PluginHostState,
-    spec: ps.RunSpec, script: ps.Script, compiled: Option<view ps.Compiled>
-) -> Result<ps.Value, str> needs { std.sys.Clock } {
+priv fn plugin_run(
+    ctx: HostRunContext,
+    mut state: PluginHostState,
+    spec: ps.RunSpec,
+    script: ps.Script,
+    compiled: Option<view ps.Compiled>,
+) -> Result<ps.Value, str> needs { std.sys.Clock, std.sys.Fs, PluginNet } {
+    state.minted_urls = []
+    state.result_crossed_labels = []
+    state.branch_crossed_labels = []
+    state.taint_violations = []
     let shared = std.sync.Shared.new_mutex(std.mem.replace(mut state, plugin_host_state_new()))
-    let outcome = provide { ps.InternalSecrets, SplatterHost(caps, clipboard, shared) } {
+    let outcome = provide { ps.InternalSecrets, SplatterHost(ctx, shared) } {
         match compiled {
             .Some(program) => ps.run_pure_compiled(spec, program),
             .None => ps.run_pure(spec, script),
@@ -165,36 +983,124 @@ priv fn plugin_run(caps: PluginCaps, clipboard: str, mut state: PluginHostState,
     }
 }
 
-pub fn plugin_eval_source(manifest: PluginManifest, source_code: str, is_ts: bool, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
-    let spec = plugin_spec(manifest, "query", query, "", "")
+priv fn plugin_eval_source(manifest: PluginManifest, source_code: str, is_ts: bool, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
+    let ctx = HostRunContext { manifest: manifest.clone(), clipboard: clipboard_text.clone() }
+    let spec = plugin_spec_with(manifest, "query", query, "", "", [], Map.new(), ps.Mode.World, true)
     spec.typescript = is_ts
     let script = ps.Script { name: manifest.entry.clone(), code: source_code.clone() }
-    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, script, .None)
+    let result = provide { std.sys.MemFs, NoPluginNet } {
+        plugin_run(ctx, mut state, spec, script, .None)
+    }
     match result {
-        .Ok(value) => .Ok(plugin_decode_items(value, manifest)),
+        .Ok(value) => {
+            let diag: Vec<str> = []
+            .Ok(plugin_decode_items_with_state(value, manifest, state, mut diag))
+        }
         .Err(message) => .Err(message.clone()),
     }
 }
 
-pub fn plugin_eval_compiled(manifest: PluginManifest, compiled: ps.Compiled, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
-    let spec = plugin_spec(manifest, "query", query, "", "")
-    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
+pub fn plugin_eval_compiled_ctx(
+    ctx: HostRunContext,
+    compiled: ps.Compiled,
+    query: str,
+    mut state: PluginHostState,
+    mut diagnostics: Vec<str>,
+) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock, std.sys.Fs, PluginNet } {
+    let spec = plugin_spec_with(ctx.manifest, "query", query, "", "", [], ctx.config, ps.Mode.World, true)
+    let result = plugin_run(ctx, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
     match result {
-        .Ok(value) => .Ok(plugin_decode_items(value, manifest)),
+        .Ok(value) => .Ok(plugin_decode_items_with_state(value, ctx.manifest, state, mut diagnostics)),
         .Err(message) => .Err(message.clone()),
     }
 }
 
-pub fn plugin_eval_action(manifest: PluginManifest, compiled: ps.Compiled, action_id: str, payload: str, clipboard_text: str, mut state: PluginHostState) -> Result<Action, str> needs { std.sys.Clock } {
-    let spec = plugin_spec(manifest, "action", "", action_id, payload)
-    let result = plugin_run(manifest.caps, clipboard_text, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
+priv fn plugin_eval_compiled(manifest: PluginManifest, compiled: ps.Compiled, query: str, clipboard_text: str, mut state: PluginHostState) -> Result<Vec<CommandItem>, str> needs { std.sys.Clock } {
+    let ctx = HostRunContext { manifest: manifest.clone(), clipboard: clipboard_text.clone() }
+    let diag: Vec<str> = []
+    provide { std.sys.MemFs, NoPluginNet } {
+        plugin_eval_compiled_ctx(ctx, compiled, query, mut state, mut diag)
+    }
+}
+
+pub fn plugin_eval_action_ctx(
+    ctx: HostRunContext,
+    compiled: ps.Compiled,
+    action_id: str,
+    payload: str,
+    provenance: [str],
+    mut state: PluginHostState,
+    mut diagnostics: Vec<str>,
+) -> Result<Action, str> needs { std.sys.Clock, std.sys.Fs, PluginNet } {
+    let spec = plugin_spec_with(ctx.manifest, "action", "", action_id, payload, provenance, ctx.config, ps.Mode.World, true)
+    let result = plugin_run(ctx, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
     match result {
         .Err(message) => .Err(message.clone()),
         .Ok(value) => {
-            if plugin_action(value, manifest) is .Some(action) { return .Ok(move action) }
-            let items = plugin_decode_items(value, manifest)
-            if items.is_empty() { return .Ok(Action.Noop) }
-            .Ok(items[0].action.clone())
-        },
+            let unwrapped = if value is .Labeled { value: inner, .. } { inner } else { value.clone() }
+            if unwrapped is .Array { .. } {
+                let items = plugin_decode_items_with_state(value, ctx.manifest, state, mut diagnostics)
+                if items.is_empty() { return .Ok(Action.Noop) }
+                return .Ok(items[0].action.clone())
+            }
+            if decode_action_checked(value, ctx.manifest, state, true, mut diagnostics) is .Some(action) {
+                return .Ok(move action)
+            }
+            .Ok(Action.Noop)
+        }
+    }
+}
+
+priv fn plugin_eval_action(manifest: PluginManifest, compiled: ps.Compiled, action_id: str, payload: str, clipboard_text: str, mut state: PluginHostState) -> Result<Action, str> needs { std.sys.Clock } {
+    let ctx = HostRunContext { manifest: manifest.clone(), clipboard: clipboard_text.clone() }
+    let diag: Vec<str> = []
+    provide { std.sys.MemFs, NoPluginNet } {
+        plugin_eval_action_ctx(ctx, compiled, action_id, payload, [], mut state, mut diag)
+    }
+}
+
+pub fn plugin_eval_operation(
+    ctx: HostRunContext,
+    compiled: ps.Compiled,
+    op_id: str,
+    input: str,
+    provenance: [str],
+    mut state: PluginHostState,
+) -> WorkflowStepResult needs { std.sys.Clock, std.sys.Fs, PluginNet } {
+    let declared = for op in ctx.manifest.operations {
+        if op.id == op_id { break true }
+    } else { false }
+    if !declared {
+        return .Error { code: "UnknownOperation", message: "Operation '${op_id}' is not declared in plugin.toml" }
+    }
+    let spec = plugin_spec_with(ctx.manifest, "operation", "", op_id, input, provenance, ctx.config, ps.Mode.World, true)
+    let result = plugin_run(ctx, mut state, spec, ps.Script { name: "", code: "" }, .Some(compiled))
+    match result {
+        .Err(message) => .Error { code: "RuntimeError", message },
+        .Ok(value) => {
+            let ok_field = plugin_field(value, "ok")
+            if ok_field is .Bool { value: is_ok } {
+                if is_ok {
+                    let .Some(text) = plugin_field(value, "value").text() else {
+                        return .Error { code: "InvalidResult", message: "Operation returned ok:true without string value" }
+                    }
+                    let out_prov: Vec<str> = []
+                    for p in provenance {
+                        if !out_prov.contains(p) { out_prov.push(p.clone()) }
+                    }
+                    for lbl in state.result_crossed_labels {
+                        if is_sensitive_label(lbl) && !out_prov.contains(lbl) { out_prov.push(lbl.clone()) }
+                    }
+                    for lbl in state.branch_crossed_labels {
+                        if is_sensitive_label(lbl) && !out_prov.contains(lbl) { out_prov.push(lbl.clone()) }
+                    }
+                    return .Value { text, provenance: out_prov }
+                }
+                let code = plugin_field(value, "code").text() ?? "OperationError"
+                let message = plugin_field(value, "message").text() ?? "operation failed"
+                return .Error { code, message }
+            }
+            .Error { code: "InvalidResult", message: "Operation must return { ok: true, value } or { ok: false, code, message }" }
+        }
     }
 }

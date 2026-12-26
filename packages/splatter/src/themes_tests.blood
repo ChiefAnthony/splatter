@@ -1,0 +1,110 @@
+namespace splatter
+
+test "built-in theme presets match blood constants and custom brand stamp rules" {
+    let blood = ThemePalette.blood()
+    assert blood.id == "blood"
+    assert blood.name == "Blood"
+    assert blood.surface == BLOOD_SURFACE_HEX
+    assert blood.glass == BLOOD_GLASS_HEX
+    assert blood.footer == BLOOD_FOOTER_HEX
+    assert blood.glass_footer == 0x0A0908u32
+    assert blood.menu == BLOOD_MENU_HEX
+    assert blood.hover == BLOOD_HOVER_HEX
+    assert blood.control == BLOOD_CONTROL_HEX
+    assert blood.track == BLOOD_TRACK_HEX
+    assert blood.border == BLOOD_BORDER_HEX
+    assert blood.menu_border == BLOOD_MENU_BORDER_HEX
+    assert blood.crimson == BLOOD_CRIMSON_HEX
+    assert blood.stamp == BLOOD_STAMP_HEX
+    assert blood.match_hl == BLOOD_MATCH_HEX
+    assert blood.burgundy == BLOOD_BURGUNDY_HEX
+    assert blood.bone == BLOOD_BONE_HEX
+    assert blood.active_text == 0xFFFFFFu32
+    assert blood.title_text == 0xF2F2F2u32
+    assert blood.dim == BLOOD_DIM_HEX
+    assert blood.muted == BLOOD_MUTED_HEX
+    assert blood.gold == BLOOD_GOLD_HEX
+    assert blood.stamp_ink == BLOOD_STAMP_INK_HEX
+    assert blood.use_brand_stamps
+
+    let obsidian = ThemePalette.obsidian()
+    assert obsidian.id == "obsidian"
+    assert !obsidian.use_brand_stamps
+    assert obsidian.surface != blood.surface
+    assert obsidian.crimson != blood.crimson
+
+    let amber = ThemePalette.bone_amber()
+    assert amber.id == "bone-amber"
+    assert !amber.use_brand_stamps
+    assert amber.crimson != blood.crimson
+    assert amber.crimson != obsidian.crimson
+}
+
+test "parse_theme_preset applies defaults and overrides top-level or colors table hex values" {
+    let minimal = parse_theme_preset("id = \"midnight\"\nname = \"Midnight\"\ncrimson = \"#38BDF8\"\n")
+    let .Ok(p) = minimal else { assert false; return }
+    assert p.id == "midnight"
+    assert p.name == "Midnight"
+    assert p.crimson == 0x38BDF8u32
+    assert p.surface == BLOOD_SURFACE_HEX
+    assert p.bone == BLOOD_BONE_HEX
+    assert !p.use_brand_stamps
+
+    let nested = parse_theme_preset(
+        "id = \"forest\"\nuse_brand_stamps = true\n[colors]\nsurface = \"#0B1410\"\ngold = \"#A3E635\"\n"
+    )
+    let .Ok(f) = nested else { assert false; return }
+    assert f.id == "forest"
+    assert f.name == "forest"
+    assert f.surface == 0x0B1410u32
+    assert f.gold == 0xA3E635u32
+    assert f.use_brand_stamps
+}
+
+test "parse_theme_preset rejects invalid ids, invalid hex, and bad field types" {
+    assert parse_theme_preset("not valid toml = [").is_err()
+    assert parse_theme_preset("name = \"No ID\"").is_err()
+    assert parse_theme_preset("id = \"Bad Upper\"").is_err()
+    assert parse_theme_preset("id = \"../escape\"").is_err()
+    assert parse_theme_preset("id = \"ok\"\nsurface = \"#FFF\"").is_err()
+    assert parse_theme_preset("id = \"ok\"\nsurface = \"#GGGGGG\"").is_err()
+    assert parse_theme_preset("id = \"ok\"\nsurface = 12345").is_err()
+    assert parse_theme_preset("id = \"ok\"\nuse_brand_stamps = \"yes\"").is_err()
+    assert parse_theme_preset("id = \"ok\"\ncolors = \"not-a-table\"").is_err()
+}
+
+test "discover_themes loads sorted custom files, blocks overwriting blood, and resolves fallbacks" {
+    provide { std.sys.MemFs } {
+        let dir = "/home/me/.config/splatter/themes"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/z-zeta.toml", "id = \"zeta\"\nname = \"Zeta\"\ncrimson = \"#112233\"\n")?
+        std.sys.write_text("${dir}/a-alpha.toml", "id = \"alpha\"\nname = \"Alpha\"\ncrimson = \"#445566\"\n")?
+        std.sys.write_text("${dir}/0-blood.toml", "id = \"blood\"\nname = \"Fake Blood\"\ncrimson = \"#00FF00\"\n")?
+        std.sys.write_text("${dir}/bad.toml", "id = \"broken\"\nsurface = \"not-hex\"\n")?
+        std.sys.write_text("${dir}/.hidden.toml", "id = \"hidden\"\n")?
+        std.sys.write_text("${dir}/notes.txt", "ignored")?
+
+        let errors: Vec<str> = []
+        let themes = discover_themes(dir, mut errors)
+
+        assert themes.len() == 5u64
+        assert themes[0].id == "blood"
+        assert themes[1].id == "obsidian"
+        assert themes[2].id == "bone-amber"
+        assert themes[3].id == "alpha"
+        assert themes[4].id == "zeta"
+        assert errors.len() == 2u64
+
+        let resolved_blood = resolve_theme(themes.view_of(), "blood")
+        assert resolved_blood == ThemePalette.blood()
+        assert resolve_theme(themes.view_of(), "alpha").crimson == 0x445566u32
+        assert resolve_theme(themes.view_of(), "obsidian") == ThemePalette.obsidian()
+        assert resolve_theme(themes.view_of(), "nonexistent") == ThemePalette.blood()
+
+        // Missing directory returns built-ins cleanly with zero errors
+        let empty_errors: Vec<str> = []
+        let defaults = discover_themes("/nonexistent/themes", mut empty_errors)
+        assert defaults.len() == 3u64
+        assert empty_errors.is_empty()
+    }
+}

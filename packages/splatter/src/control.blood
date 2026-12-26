@@ -12,6 +12,9 @@ pub struct ControlRequest {
     pub value: str = ""
     pub prompt: str = ""
     pub mode: str = ""
+    pub dir: str = ""
+    pub digest: str = ""
+    pub spec: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -33,6 +36,11 @@ pub struct ControlPluginItem {
     pub description: str
     pub keyword: str
     pub commands: str
+    pub origin: str = "user"
+    pub digest: str = ""
+    pub pending_approval: bool = false
+    pub disabled: bool = false
+    pub uses_network: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -57,6 +65,7 @@ pub struct ControlConfigSnapshot {
     pub plugins_dir: str
     pub agent_cmd: str
     pub agent_model: str
+    pub theme: str = "blood"
     pub favorites_count: u64
     pub hidden_count: u64
 }
@@ -127,6 +136,9 @@ pub fn parse_control_request(raw_json: str) -> Option<ControlRequest> {
             value: c.str_or("value", "")?
             prompt: c.str_or("prompt", "")?
             mode: c.str_or("mode", "")?
+            dir: c.str_or("dir", "")?
+            digest: c.str_or("digest", "")?
+            spec: c.str_or("spec", "")?
         }
     }
     parsed.ok()
@@ -170,13 +182,18 @@ pub fn snapshot_runtime_state(rt: SplatterRuntime) -> ControlStateSnapshot {
         }
     }
     let plugins: Vec<ControlPluginItem> = []
-    for route in rt.plugins.routes {
+    for route in rt.plugins.all_routes {
         plugins.push(ControlPluginItem {
             id: route.manifest.id.clone()
             name: route.manifest.name.clone()
             description: route.manifest.description.clone()
             keyword: route.manifest.keyword.clone()
             commands: route.manifest.commands.clone()
+            origin: if route.origin is .Bundled { "bundled" } else { "user" }
+            digest: route.digest.clone()
+            pending_approval: route.pending_approval
+            disabled: rt.core.cfg.disabled_plugins.contains(route.manifest.id)
+            uses_network: route.manifest.uses_network()
         })
     }
     let ai = rt.core.panel.ai
@@ -210,6 +227,7 @@ pub fn snapshot_runtime_state(rt: SplatterRuntime) -> ControlStateSnapshot {
             plugins_dir: rt.core.cfg.plugins_dir.clone()
             agent_cmd: rt.core.cfg.agent_cmd.clone()
             agent_model: rt.core.cfg.agent_model.clone()
+            theme: rt.core.cfg.theme.clone()
             favorites_count: rt.core.cfg.favorites.len()
             hidden_count: rt.core.cfg.hidden_apps.len()
         }
@@ -236,7 +254,7 @@ priv fn parse_bool_str(val: str) -> Option<bool> {
     }
 }
 
-priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: u64) -> Option<str> needs { std.sys.Fs, SplatterMacSys } {
     let k = std.text.ascii_lower_str(key.trim())
     if k == "liquid_glass" {
         let .Some(b) = parse_bool_str(value) else { return .Some("liquid_glass expects true or false") }
@@ -269,10 +287,40 @@ priv fn apply_config_key(mut rt: SplatterRuntime, key: str, value: str, now_ts: 
         rt.needs_hotkey_sync = true
     } else if k == "plugins_dir" {
         rt.core.cfg.plugins_dir = value.trim()
+        sync_panel_theme(mut rt.core)
+        if !rt.core.config_path.is_empty() {
+            let _ = save_config(rt.core.config_path, rt.core.cfg)
+        }
+        rt.plugins.cancel()
+        rt.plugins.session += 1
+        rt.core.plugin_items = []
+        rt.plugin_dirs = if SplatterMacSys.worker_available() == 1 {
+            resolve_plugin_dirs(rt.home, rt.core.cfg, bundle_plugins_dir())
+        } else { rt.plugin_dirs.clone() }
+        reload_plugins_and_extensions(mut rt, now_ts)
+        refresh_plugins_for_query(mut rt)
+        return .None
     } else if k == "agent_cmd" {
         rt.core.cfg.agent_cmd = value.trim()
     } else if k == "agent_model" {
         rt.core.cfg.agent_model = value.trim()
+    } else if k == "theme" {
+        let tid = value.trim()
+        if tid.is_empty() { return .Some("theme id is required") }
+        rt.core.cfg.theme = tid
+    } else if k == "start_at_login" {
+        let .Some(b) = parse_bool_str(value) else { return .Some("start_at_login expects true or false") }
+        match login_set(b) {
+            .Ok => {
+                rt.core.settings.login = b
+                return .None
+            }
+            .RequiresApproval => {
+                open_login_settings()
+                return .Some("allow Splatter in System Settings, General, Login Items")
+            }
+            .Failed => return .Some("failed to update macOS Login Items")
+        }
     } else {
         return .Some("unknown config key: $key")
     }
@@ -293,7 +341,188 @@ pub fn execute_control_json(
         return .Immediate(encode_control_response(false, "invalid control request JSON", "", rt))
     }
     match req.cmd {
-        "state" => .Immediate(encode_control_response(true, "", "", rt))
+        "state" | "plugins" => .Immediate(encode_control_response(true, "", "", rt))
+        "workflows" => {
+            let names: Vec<str> = []
+            for wf in rt.core.workflows { names.push(wf.id.clone()) }
+            .Immediate(encode_control_response(true, "", std.text.join(names, ","), rt))
+        }
+        "clipboard_history" | "clipboard-history" => {
+            if !rt.core.panel.visible {
+                step_runtime_msg(mut rt, .SummonPanel, now_ts)
+            }
+            step_runtime_msg(mut rt, .SetQuery("clip"), now_ts)
+            .Immediate(encode_control_response(true, "", "${rt.core.clipboard_history.entries.len()}", rt))
+        }
+        "clear_clipboard_history" | "clear-clipboard-history" => {
+            let cleared = rt.core.clipboard_history.clear(false)
+            if !rt.core.clipboard_history_path.is_empty() {
+                if save_clipboard_history(rt.core.clipboard_history_path, rt.core.clipboard_history) {
+                    let _ = chmod_0600(rt.core.clipboard_history_path)
+                }
+            }
+            rebuild_results(mut rt.core, now_ts)
+            .Immediate(encode_control_response(true, "", "${cleared}", rt))
+        }
+        "set_theme" | "set-theme" => {
+            let tid = if !req.id.is_empty() { req.id.trim() } else { req.value.trim() }
+            if apply_config_key(mut rt, "theme", tid, now_ts) is .Some(err) {
+                .Immediate(encode_control_response(false, err, "", rt))
+            } else {
+                .Immediate(encode_control_response(true, "", rt.core.cfg.theme.clone(), rt))
+            }
+        }
+        "verify_plugin" | "verify-plugin" => {
+            let target_dir = if !req.dir.is_empty() { req.dir.trim() } else { req.path.trim() }
+            if target_dir.is_empty() {
+                return .Immediate(encode_control_response(false, "verify-plugin requires dir", "", rt))
+            }
+            match verify_plugin_via_worker(target_dir, []) {
+                .Ok((ok, diags, passed)) => {
+                    let msg = if ok { "" } else { std.text.join(diags, "; ") }
+                    .Immediate(encode_control_response(ok, msg, "${passed}", rt))
+                }
+                .Err(err) => .Immediate(encode_control_response(false, err, "", rt)),
+            }
+        }
+        "generate_plugin" | "generate-plugin" => {
+            let raw_spec = if !req.spec.is_empty() { req.spec } else { req.value }
+            match parse_generate_spec_json(raw_spec) {
+                .Err(err) => .Immediate(encode_control_response(false, err, "", rt)),
+                .Ok(spec) => match generate_plugin_files(spec) {
+                    .Err(err) => .Immediate(encode_control_response(false, err, "", rt)),
+                    .Ok(gen) => {
+                        let promoted = stage_verify_promote_plugin(mut rt, gen.plugin_id, gen.plugin_toml, gen.index_ts, gen.tests_json, "generator", now_ts)
+                        match promoted {
+                            .Ok(res) => .Immediate(encode_control_response(true, "", res.active_digest, rt)),
+                            .Err(err) => .Immediate(encode_control_response(false, err, "", rt)),
+                        }
+                    }
+                }
+            }
+        }
+        "approve_plugin" | "approve-plugin" => {
+            let target = req.id.trim()
+            if target.is_empty() { return .Immediate(encode_control_response(false, "approve-plugin requires id", "", rt)) }
+            let approved = false
+            for r in rt.plugins.raw_routes {
+                if r.manifest.id == target {
+                    approved = rt.grants.approve(r, now_ts)
+                    break
+                }
+            }
+            if !approved {
+                return .Immediate(encode_control_response(false, "plugin '${target}' not found or has no digest", "", rt))
+            }
+            let _ = save_plugin_grants(rt.grants_path, rt.grants)
+            rt.plugins.session += 1
+            reload_plugins_and_extensions(mut rt, now_ts)
+            .Immediate(encode_control_response(true, "", target, rt))
+        }
+        "revoke_plugin" | "revoke-plugin" => {
+            let target = req.id.trim()
+            if target.is_empty() { return .Immediate(encode_control_response(false, "revoke-plugin requires id", "", rt)) }
+            let removed = rt.grants.revoke_by_id(target)
+            let _ = save_plugin_grants(rt.grants_path, rt.grants)
+            rt.plugins.session += 1
+            reload_plugins_and_extensions(mut rt, now_ts)
+            .Immediate(encode_control_response(true, if removed { "" } else { "no prior grant" }, target, rt))
+        }
+        "rollback_plugin" | "rollback-plugin" => {
+            let target = req.id.trim()
+            if target.is_empty() { return .Immediate(encode_control_response(false, "rollback-plugin requires id", "", rt)) }
+            let udir = user_plugins_dir(rt.home, rt.core.cfg)
+            let res = plugin_store_rollback(RollbackOptions {
+                plugins_root: udir,
+                storage_dir: rt.plugins.storage_dir.clone(),
+                plugin_id: target.clone(),
+                target_digest: req.digest.trim(),
+                force_storage_restore: false,
+                op_id: "ctl-rb-${target}-${now_ts}",
+                created_at: "${now_ts}",
+            })
+            match res {
+                .Ok(rb) => {
+                    rt.plugins.session += 1
+                    reload_plugins_and_extensions(mut rt, now_ts)
+                    let warn = if rb.schema_mismatch {
+                        "rolled back code, but storage was not restored due to schema mismatch"
+                    } else { "" }
+                    .Immediate(encode_control_response(true, warn, rb.active_digest, rt))
+                }
+                .Err(err) => .Immediate(encode_control_response(false, err, "", rt)),
+            }
+        }
+        "enable_plugin" | "enable-plugin" | "disable_plugin" | "disable-plugin" => {
+            let target = req.id.trim()
+            if target.is_empty() { return .Immediate(encode_control_response(false, "plugin id is required", "", rt)) }
+            let disable = req.cmd.starts_with("disable")
+            let _ = set_plugin_disabled(mut rt.core.cfg, target, disable)
+            if !rt.core.config_path.is_empty() {
+                let _ = save_config(rt.core.config_path, rt.core.cfg)
+            }
+            rt.plugins.session += 1
+            reload_plugins_and_extensions(mut rt, now_ts)
+            .Immediate(encode_control_response(true, "", target, rt))
+        }
+        "set_plugin_setting" | "set-plugin-setting" => {
+            let target = req.id.trim()
+            let key = req.key.trim()
+            if target.is_empty() || key.is_empty() {
+                return .Immediate(encode_control_response(false, "set-plugin-setting requires id and key", "", rt))
+            }
+            for r in rt.plugins.raw_routes {
+                if r.manifest.id == target && plugin_setting_is_secret(r.manifest, key) {
+                    return .Immediate(encode_control_response(false, "setting '${key}' is declared as a secret; use set-plugin-secret instead", "", rt))
+                }
+            }
+            rt.plugins.settings.set_value(target, key, req.value)
+            let _ = save_plugin_settings(rt.plugin_settings_path, rt.plugins.settings)
+            let _ = net_cache_clear()
+            .Immediate(encode_control_response(true, "", key, rt))
+        }
+        "set_plugin_secret" | "set-plugin-secret" => {
+            let target = req.id.trim()
+            let key = req.key.trim()
+            if target.is_empty() || key.is_empty() {
+                return .Immediate(encode_control_response(false, "set-plugin-secret requires id and key", "", rt))
+            }
+            let orig = for r in rt.plugins.all_routes {
+                if r.manifest.id == target { break r.origin }
+            } else { PluginOrigin.User }
+            let svc = plugin_secret_service(orig, target)
+            if !secret_set(svc, key, req.value) {
+                return .Immediate(encode_control_response(false, "Keychain write failed", "", rt))
+            }
+            let _ = net_cache_clear()
+            .Immediate(encode_control_response(true, "", key, rt))
+        }
+        "delete_plugin_secret" | "delete-plugin-secret" => {
+            let target = req.id.trim()
+            let key = req.key.trim()
+            if target.is_empty() || key.is_empty() {
+                return .Immediate(encode_control_response(false, "delete-plugin-secret requires id and key", "", rt))
+            }
+            let orig = for r in rt.plugins.all_routes {
+                if r.manifest.id == target { break r.origin }
+            } else { PluginOrigin.User }
+            let svc = plugin_secret_service(orig, target)
+            let _ = secret_delete(svc, key)
+            let _ = net_cache_clear()
+            .Immediate(encode_control_response(true, "", key, rt))
+        }
+        "list_plugin_secrets" | "list-plugin-secrets" => {
+            let target = req.id.trim()
+            if target.is_empty() {
+                return .Immediate(encode_control_response(false, "list-plugin-secrets requires id", "", rt))
+            }
+            let orig = for r in rt.plugins.all_routes {
+                if r.manifest.id == target { break r.origin }
+            } else { PluginOrigin.User }
+            let svc = plugin_secret_service(orig, target)
+            let keys = secret_list(svc)
+            .Immediate(encode_control_response(true, "", std.text.join(keys, ","), rt))
+        }
         "show" => {
             step_runtime_msg(mut rt, .SummonPanel, now_ts)
             .Immediate(encode_control_response(true, "", "", rt))
@@ -396,7 +625,7 @@ pub fn execute_control_json(
                 .Immediate(encode_control_response(true, "", "", rt))
             }
         }
-        "ask" | "create_plugin" | "create-plugin" => {
+        "ask" | "create_plugin" | "create-plugin" | "edit_plugin" | "edit-plugin" => {
             let prompt = req.prompt.trim()
             if prompt.is_empty() {
                 return .Immediate(encode_control_response(false, "prompt is required", "", rt))
@@ -405,6 +634,8 @@ pub fn execute_control_json(
                 req.mode
             } else if req.cmd == "create_plugin" || req.cmd == "create-plugin" {
                 "create_plugin"
+            } else if req.cmd == "edit_plugin" || req.cmd == "edit-plugin" {
+                "edit_plugin"
             } else {
                 "ask"
             }
@@ -466,13 +697,51 @@ pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
         if args.len < 2u64 { return .Err("usage: --ctl raw <json>") }
         return .Ok(join_args(args, 1u64))
     }
-    if cmd == "state" || cmd == "show" || cmd == "hide" || cmd == "toggle" ||
+    if cmd == "state" || cmd == "plugins" || cmd == "workflows" ||
+       cmd == "clipboard-history" || cmd == "clipboard_history" ||
+       cmd == "clear-clipboard-history" || cmd == "clear_clipboard_history" ||
+       cmd == "show" || cmd == "hide" || cmd == "toggle" ||
        cmd == "reload" || cmd == "reset-hidden" || cmd == "reset_hidden" ||
        cmd == "menu" || cmd == "toggle-menu" || cmd == "toggle_menu" ||
        cmd == "cancel-ai" || cmd == "cancel_ai" || cmd == "clear-ai" || cmd == "clear_ai" ||
        cmd == "quit" {
         let mapped = if cmd == "menu" { "toggle_menu" } else { cmd }
         return .Ok("{\"cmd\":${json_quote(mapped)}}")
+    }
+    if cmd == "verify-plugin" || cmd == "verify_plugin" {
+        if args.len < 2u64 { return .Err("usage: --ctl verify-plugin <dir>") }
+        return .Ok("{\"cmd\":\"verify_plugin\",\"dir\":${json_quote(args[1])}}")
+    }
+    if cmd == "generate-plugin" || cmd == "generate_plugin" {
+        if args.len < 2u64 { return .Err("usage: --ctl generate-plugin <spec-json>") }
+        let spec_json = join_args(args, 1u64)
+        return .Ok("{\"cmd\":\"generate_plugin\",\"spec\":${json_quote(spec_json)}}")
+    }
+    if cmd == "approve-plugin" || cmd == "approve_plugin" || cmd == "revoke-plugin" || cmd == "revoke_plugin" ||
+       cmd == "enable-plugin" || cmd == "enable_plugin" || cmd == "disable-plugin" || cmd == "disable_plugin" ||
+       cmd == "list-plugin-secrets" || cmd == "list_plugin_secrets" || cmd == "set-theme" || cmd == "set_theme" {
+        if args.len < 2u64 { return .Err("usage: --ctl $cmd <id>") }
+        return .Ok("{\"cmd\":${json_quote(cmd)},\"id\":${json_quote(args[1])}}")
+    }
+    if cmd == "rollback-plugin" || cmd == "rollback_plugin" {
+        if args.len < 2u64 { return .Err("usage: --ctl rollback-plugin <id> [digest]") }
+        let digest = if args.len >= 3u64 { args[2] } else { "" }
+        return .Ok("{\"cmd\":\"rollback_plugin\",\"id\":${json_quote(args[1])},\"digest\":${json_quote(digest)}}")
+    }
+    if cmd == "set-plugin-setting" || cmd == "set_plugin_setting" {
+        if args.len < 4u64 { return .Err("usage: --ctl set-plugin-setting <id> <key> <value>") }
+        let val = join_args(args, 3u64)
+        return .Ok("{\"cmd\":\"set_plugin_setting\",\"id\":${json_quote(args[1])},\"key\":${json_quote(args[2])},\"value\":${json_quote(val)}}")
+    }
+    if cmd == "delete-plugin-secret" || cmd == "delete_plugin_secret" {
+        if args.len < 3u64 { return .Err("usage: --ctl delete-plugin-secret <id> <key>") }
+        return .Ok("{\"cmd\":\"delete_plugin_secret\",\"id\":${json_quote(args[1])},\"key\":${json_quote(args[2])}}")
+    }
+    if cmd == "set-plugin-secret" || cmd == "set_plugin_secret" {
+        if args.len != 3u64 {
+            return .Err("usage: --ctl set-plugin-secret <id> <key> (do not pass secrets on the command line; pipe via stdin or enter at prompt)")
+        }
+        return .Err("__read_secret_stdin__")
     }
     if cmd == "settings" {
         let sub = if args.len >= 2u64 { std.text.ascii_lower_str(args[1].trim()) } else { "open" }
@@ -525,7 +794,7 @@ pub fn build_ctl_request_from_args(args: [str]) -> Result<str, str> {
         let target = if args.len >= 3u64 { args[2] } else { "launcher" }
         return .Ok("{\"cmd\":\"screenshot\",\"path\":${json_quote(path)},\"target\":${json_quote(target)}}")
     }
-    if cmd == "ask" || cmd == "create-plugin" || cmd == "create_plugin" {
+    if cmd == "ask" || cmd == "create-plugin" || cmd == "create_plugin" || cmd == "edit-plugin" || cmd == "edit_plugin" {
         let prompt = join_args(args, 1u64)
         if prompt.trim().is_empty() { return .Err("usage: --ctl $cmd <prompt>") }
         return .Ok("{\"cmd\":${json_quote(cmd)},\"prompt\":${json_quote(prompt)}}")
@@ -537,8 +806,17 @@ pub fn run_ctl_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.St
     let req = match build_ctl_request_from_args(args) {
         .Ok(r) => r
         .Err(msg) => {
-            std.sys.Stdio.eprintln("splatter --ctl: $msg")
-            return 2u8
+            if msg == "__read_secret_stdin__" && args.len == 3u64 {
+                let prompt = "Secret for ${args[1]}/${args[2]}: "
+                let .Some(secret_val) = read_secret_stdin(prompt) else {
+                    std.sys.Stdio.eprintln("splatter --ctl: failed to read secret from stdin")
+                    return 2u8
+                }
+                "{\"cmd\":\"set_plugin_secret\",\"id\":${json_quote(args[1])},\"key\":${json_quote(args[2])},\"value\":${json_quote(secret_val)}}"
+            } else {
+                std.sys.Stdio.eprintln("splatter --ctl: $msg")
+                return 2u8
+            }
         }
     }
     let sock = default_control_socket_path(home, std.sys.Env.var("SPLATTER_CTL_SOCK"))

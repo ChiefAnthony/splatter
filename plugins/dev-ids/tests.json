@@ -1,0 +1,31 @@
+{
+  "fixtures": [
+    {
+      "name": "slug command",
+      "mode": "query",
+      "query": "slug Hello World",
+      "expect_min_items": 1,
+      "expect_ids": ["dev-ids:slug"],
+      "expect_visible_ids": ["dev-ids:slug"],
+      "expect_action_kind": "copy"
+    },
+    {
+      "name": "decimal to hex and binary",
+      "mode": "query",
+      "query": "255",
+      "expect_min_items": 3,
+      "expect_ids": ["dev-ids:hex", "dev-ids:decimal", "dev-ids:binary"],
+      "expect_visible_ids": ["dev-ids:hex", "dev-ids:decimal", "dev-ids:binary"],
+      "expect_action_kind": "copy"
+    },
+    {
+      "name": "unix timestamp to ISO",
+      "mode": "query",
+      "query": "1700000000",
+      "expect_min_items": 4,
+      "expect_ids": ["dev-ids:iso", "dev-ids:hex", "dev-ids:decimal", "dev-ids:binary"],
+      "expect_visible_ids": ["dev-ids:iso", "dev-ids:hex", "dev-ids:decimal", "dev-ids:binary"],
+      "expect_action_kind": "copy"
+    }
+  ]
+}

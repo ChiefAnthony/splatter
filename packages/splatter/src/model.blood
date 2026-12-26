@@ -1,28 +1,6 @@
 namespace splatter
 
 @derive(Copy, Eq, Show)
-pub enum ResultGroup {
-    None
-    Favorites
-    Suggestions
-    Running
-    Apps
-    Commands
-    Web
-    Plugins
-}
-
-@derive(Eq, Show)
-pub struct RankedItem {
-    pub item: CommandItem
-    pub score: i64
-    pub match_positions: Vec<u64>
-    pub group: ResultGroup = .None
-    pub is_favorite: bool = false
-    pub is_running: bool = false
-}
-
-@derive(Copy, Eq, Show)
 pub struct HotkeySpec {
     pub key_code: u32 = 49u32
     pub option: bool = true
@@ -45,10 +23,14 @@ pub struct SplatterConfig {
     pub plugins_dir: str = ""
     pub agent_cmd: str = ""
     pub agent_model: str = ""
+    pub theme: str = "blood"
     pub favorites: Vec<str> = []
     pub hidden_apps: Vec<str> = []
+    pub disabled_plugins: Vec<str> = []
     /// Plugins that ask for it may read the clipboard.
     pub plugin_clipboard: bool = true
+    /// Record non-concealed clipboard text locally for Clipboard History.
+    pub clipboard_history: bool = true
     /// Setup has been finished or closed, so it does not open by itself again.
     pub onboarded: bool = false
 }

@@ -144,6 +144,74 @@ pub fn write_snapshots(home: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Cl
     sync_panel_theme(mut rt.core)
     step_runtime_msg(mut rt, .SetQuery(""), now_ts)
     ok = snap(mut rt, .Launcher, "$dir/compact.png") && ok
+
+    // New Blood-styled views: Inline Form, Color Swatch Grid + Detail, and Clipboard History.
+    rt.core.cfg.compact_mode = false
+    sync_panel_theme(mut rt.core)
+    open_plugin_form(mut rt.core.panel, PluginFormSpec {
+        plugin_id: "scratch-notes"
+        title: "New Scratch Note"
+        submit_label: "save note"
+        action_id: "add_form"
+        fields: [
+            PluginFormField { key: "title", label: "NOTE", kind: "text", placeholder: "Write your note...", default_value: "Ship Blood plugin forms", required: true }
+            PluginFormField { key: "tag", label: "TAG", kind: "select", options: ["work", "idea", "todo"], default_value: "work" }
+            PluginFormField { key: "urgent", label: "MARK URGENT", kind: "toggle", default_value: "true" }
+        ]
+    })
+    ok = snap(mut rt, .Launcher, "$dir/plugin-form.png") && ok
+    rt.core.panel.form = FormState {}
+
+    let palette: Vec<PluginSwatch> = [
+        PluginSwatch { label: "L2", hex: "#E68D97", rgb: 0xE68D97u32 }
+        PluginSwatch { label: "L1", hex: "#E15366", rgb: 0xE15366u32 }
+        PluginSwatch { label: "BASE", hex: "#DC1F3A", rgb: 0xDC1F3Au32 }
+        PluginSwatch { label: "D1", hex: "#941A2B", rgb: 0x941A2Bu32 }
+        PluginSwatch { label: "D2", hex: "#57151E", rgb: 0x57151Eu32 }
+        PluginSwatch { label: "COMP", hex: "#23E0C5", rgb: 0x23E0C5u32 }
+    ]
+    let grid_items: Vec<CommandItem> = []
+    for sw in palette {
+        grid_items.push(CommandItem {
+            id: "color-studio:${sw.label}"
+            title: sw.label.clone()
+            subtitle: sw.hex.clone()
+            keywords: "color"
+            icon_path: ""
+            source: .Plugin
+            action: .CopyText { text: sw.hex.clone() }
+            layout: "grid"
+            swatch_rgb: .Some(sw.rgb)
+            detail: .Some(PluginDetail {
+                heading: "Blood Crimson"
+                hero: "#DC1F3A"
+                swatch_rgb: .Some(0xDC1F3Au32)
+                swatches: palette.clone()
+                fields: [
+                    PluginDetailField { label: "RGB", value: "rgb(220, 31, 58)" }
+                    PluginDetailField { label: "HSL", value: "hsl(351, 75%, 49%)" }
+                    PluginDetailField { label: "ON DARK", value: "4.68:1" }
+                    PluginDetailField { label: "ON BONE", value: "3.85:1" }
+                ]
+            })
+        })
+    }
+    show_query(mut rt.core.panel, "color #DC1F3A")
+    set_plugin_items(mut rt.core, move grid_items, now_ts)
+    rt.core.panel.selected = 2u64
+    ok = snap(mut rt, .Launcher, "$dir/plugin-grid.png") && ok
+    rt.core.plugin_items = []
+
+    let _ = rt.core.clipboard_history.record("https://blood-lang.org/docs/effects", "Google Chrome", now_ts - 180u64)
+    let _ = rt.core.clipboard_history.record("blood check && blood test && ./scripts/bundle-app.sh", "Ghostty", now_ts - 60u64)
+    let _ = rt.core.clipboard_history.record("export PATH=\"$$HOME/.blood/bin:$$PATH\"", "Zed", now_ts)
+    if rt.core.clipboard_history.entries.get_view(1u64) is .Some(e) {
+        let _ = rt.core.clipboard_history.toggle_pin(e.id.clone())
+    }
+    show_query(mut rt.core.panel, "clip")
+    rebuild_results(mut rt.core, now_ts)
+    ok = snap(mut rt, .Launcher, "$dir/clipboard-history.png") && ok
+
     ok = snap(mut rt, .Settings, "$dir/settings-appearance.png") && ok
     rt.core.settings.tab = .General
     ok = snap(mut rt, .Settings, "$dir/settings-general.png") && ok

@@ -26,7 +26,15 @@ pub fn trace_level(col: u64, head: u64, cols: u64) -> u64 {
     8u64 - (age - solid) * 8u64 / fading
 }
 
-pub fn draw_heartbeat(mut v: ui.View<PanelMsg>, w: f32, h: f32, cell: f32) {
+pub fn draw_heartbeat(
+    mut v: ui.View<PanelMsg>,
+    w: f32,
+    h: f32,
+    cell: f32,
+    accent_rgb: u32 = BLOOD_STAMP_HEX,
+    head_rgb: u32 = BLOOD_BONE_HEX,
+    track_rgb: u32 = BLOOD_TRACK_HEX,
+) {
     v.canvas("heartbeat", ui.Size { w, h }) { mut c, t =>
         let cols = (w / cell).to_u64()
         let head = (t.ns % SWEEP_NS) * cols / SWEEP_NS
@@ -40,7 +48,7 @@ pub fn draw_heartbeat(mut v: ui.View<PanelMsg>, w: f32, h: f32, cell: f32) {
             let to = if lit { beat_height(col) } else { 0i32 }
             let top = std.num.max<i32>(from, to).to_f32()
             let low = std.num.min<i32>(from, to).to_f32()
-            let tone = if col == head { BLOOD_BONE_HEX } else if lit { BLOOD_STAMP_HEX } else { BLOOD_TRACK_HEX }
+            let tone = if col == head { head_rgb } else if lit { accent_rgb } else { track_rgb }
             let pen = ui.canvas.StrokeStyle { width: cell * 0.75, ..ui.canvas.StrokeStyle.plain(ui.Color.from_rgb(tone, 1.0)) }
             c.line(ui.canvas.Pt.new(x, base - top * cell), ui.canvas.Pt.new(x, base - low * cell + cell * 0.75), pen)
         }
