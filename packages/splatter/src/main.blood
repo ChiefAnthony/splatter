@@ -122,7 +122,6 @@ pub fn reload_plugins_and_extensions(mut rt: SplatterRuntime, now_ts: u64) needs
     if !udir.is_empty() && (std.sys.Fs.exists(udir) ?? false) {
         let _ = plugin_store_recover(udir, rt.plugins.storage_dir)
     }
-    rt.grants = load_plugin_grants(rt.grants_path)
     rt.plugins.settings = load_plugin_settings(rt.plugin_settings_path)
     let theme_errs: Vec<str> = []
     rt.core.settings.available_themes = discover_themes(rt.themes_dir, mut theme_errs)
@@ -240,6 +239,8 @@ pub fn build_runtime(home: str, now_ts: u64) -> SplatterRuntime needs { std.sys.
         needs_recenter: true
         needs_activate: true
         registered_hotkey
+        // Read once, at launch. Other programs can write this file, so a reload must not pick it up.
+        grants: load_plugin_grants(grants_path)
     }
     reload_plugins_and_extensions(mut rt, now_ts)
     rt
@@ -510,6 +511,21 @@ pub fn step_settings_msg(
     let fx = update_settings(mut rt.core, msg, now_ts)
     if fx.glass { rt.needs_glass_sync = true }
     if fx.hotkey { rt.needs_hotkey_sync = true }
+    // Before the reload: approve the version on screen, not whatever is on disk by now.
+    if !fx.approve_plugin.is_empty() {
+        let target = fx.approve_plugin.clone()
+        for r in rt.plugins.raw_routes {
+            if r.manifest.id == target {
+                if rt.grants.approve(r, now_ts) {
+                    let _ = save_plugin_grants(rt.grants_path, rt.grants)
+                    rt.core.settings.note = "approved ${target}"
+                    rt.plugins.session += 1
+                    reload_plugins_and_extensions(mut rt, now_ts)
+                }
+                break
+            }
+        }
+    }
     if fx.reload { dispatch_runtime_action(mut rt, .ReloadIndex, now_ts) }
     if fx.login {
         match login_set(rt.core.settings.login) {
@@ -530,20 +546,6 @@ pub fn step_settings_msg(
     if fx.save || (rt.config_dirty && !rt.core.settings.open) {
         sync_panel_theme(mut rt.core)
         write_config(mut rt)
-    }
-    if !fx.approve_plugin.is_empty() {
-        let target = fx.approve_plugin.clone()
-        for r in rt.plugins.raw_routes {
-            if r.manifest.id == target {
-                if rt.grants.approve(r, now_ts) {
-                    let _ = save_plugin_grants(rt.grants_path, rt.grants)
-                    rt.core.settings.note = "approved ${target}"
-                    rt.plugins.session += 1
-                    reload_plugins_and_extensions(mut rt, now_ts)
-                }
-                break
-            }
-        }
     }
     if !fx.revoke_plugin.is_empty() {
         let target = fx.revoke_plugin.clone()

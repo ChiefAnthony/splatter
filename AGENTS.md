@@ -16,6 +16,7 @@ Read `.agents/skills/splatter-dev/SKILL.md` when making code changes, authoring 
 
 - Keep the existing Blood-lang launcher aesthetic in `packages/splatter/src/panel.blood`, `theme.blood`, and `settings.blood` unless the user explicitly asks to change it.
 - Keep plugins strictly sandboxed. Never permit `Action.RunAi`, `Action.LaunchApp`, or `Action.QuitApp` from plugin replies in `packages/splatter/src/plugin_client.blood`.
+- Only a click in Settings may approve a plugin. Never add approval to the control socket, and keep Ask sandboxed away from Splatter's data, config and socket.
 - Keep the local control socket owner-only (`0600`) and free of network listeners.
 - Keep the repository clean for public use: no personal absolute paths, no machine-local MCP servers, and no secrets.
 
@@ -28,6 +29,7 @@ blood check
 blood test
 blood lint
 ./scripts/verify-worker.sh
+./scripts/verify-ask-sandbox.sh
 ./scripts/bundle-app.sh
 ```
 

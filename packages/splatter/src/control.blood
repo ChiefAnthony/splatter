@@ -401,24 +401,8 @@ pub fn execute_control_json(
                 }
             }
         }
-        "approve_plugin" | "approve-plugin" => {
-            let target = req.id.trim()
-            if target.is_empty() { return .Immediate(encode_control_response(false, "approve-plugin requires id", "", rt)) }
-            let approved = false
-            for r in rt.plugins.raw_routes {
-                if r.manifest.id == target {
-                    approved = rt.grants.approve(r, now_ts)
-                    break
-                }
-            }
-            if !approved {
-                return .Immediate(encode_control_response(false, "plugin '${target}' not found or has no digest", "", rt))
-            }
-            let _ = save_plugin_grants(rt.grants_path, rt.grants)
-            rt.plugins.session += 1
-            reload_plugins_and_extensions(mut rt, now_ts)
-            .Immediate(encode_control_response(true, "", target, rt))
-        }
+        // Any program running as this user can write to the socket, so approval stays in the window.
+        "approve_plugin" | "approve-plugin" => .Immediate(encode_control_response(false, "plugins can only be approved in Splatter: open Settings, then Plugins", "", rt))
         "revoke_plugin" | "revoke-plugin" => {
             let target = req.id.trim()
             if target.is_empty() { return .Immediate(encode_control_response(false, "revoke-plugin requires id", "", rt)) }

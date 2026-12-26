@@ -53,6 +53,65 @@ test "execute_control_json drives query, config, and screenshot dispatch" {
     }
 }
 
+priv fn runtime_with_net_plugin() -> SplatterRuntime needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/plugins/net-plug") catch { std.sys.IoError { .. } => assert false }
+    std.sys.write_text(
+        "/plugins/net-plug/plugin.toml",
+        "id = \"net-plug\"\nname = \"Net\"\nentry = \"index.ts\"\nkeyword = \"net\"\n[caps]\nnet_hosts = [\"api.example.com\"]\n",
+    ) catch { std.sys.IoError { .. } => assert false }
+    std.sys.write_text("/plugins/net-plug/index.ts", "[]") catch { std.sys.IoError { .. } => assert false }
+    let plugins = PluginClient {}
+    plugins.discover_with_grants([("/plugins", PluginOrigin.User)], [], [])
+    SplatterRuntime {
+        core: new_core_app_with(SplatterConfig {}, "", "", [], [], new_frecency_store(), 1_000)
+        plugins
+        plugin_dirs: ["/plugins"]
+        grants_path: "/data/plugin-grants.json"
+    }
+}
+
+test "security: the control socket cannot approve a plugin" {
+    provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let rt = runtime_with_net_plugin()
+        assert rt.plugins.all_routes[0u64].pending_approval
+        for cmd in ["approve_plugin", "approve-plugin"] {
+            let d = execute_control_json(mut rt, "{\"cmd\":\"${cmd}\",\"id\":\"net-plug\"}", 1_000)
+            assert d is .Immediate(body) && body.contains("\"ok\":false") && body.contains("open Settings")
+        }
+        assert rt.grants.grants.is_empty()
+        assert !(std.sys.Fs.exists("/data/plugin-grants.json") ?? false)
+    }
+}
+
+test "security: a reload ignores approvals written to disk by something else" {
+    provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let rt = runtime_with_net_plugin()
+        let forged = PluginGrantStore {}
+        assert forged.approve(rt.plugins.raw_routes[0u64], 1_000)
+        assert save_plugin_grants("/data/plugin-grants.json", forged)
+        let d = execute_control_json(mut rt, "{\"cmd\":\"reload\"}", 1_000)
+        assert d is .Immediate(body) && body.contains("\"ok\":true")
+        assert rt.grants.grants.is_empty()
+    }
+}
+
+test "security: Settings approves the version on screen, not files swapped since" {
+    provide { SplatterMacSys, std.sys.MemFs, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let rt = runtime_with_net_plugin()
+        let shown = rt.plugins.raw_routes[0u64].digest.clone()
+        std.sys.write_text("/plugins/net-plug/index.ts", "[1]")?
+        step_settings_msg(mut rt, .ApprovePlugin("net-plug"), 1_000)
+        assert rt.grants.grants.len() == 1u64
+        assert rt.grants.grants[0u64].approval_digest == shown
+        assert load_plugin_grants("/data/plugin-grants.json") == rt.grants
+
+        let fresh = PluginClient {}
+        fresh.discover_with_grants([("/plugins", PluginOrigin.User)], [], rt.grants.grants.view_of())
+        assert fresh.raw_routes[0u64].digest != shown
+        assert fresh.all_routes[0u64].pending_approval
+    }
+}
+
 test "default_control_socket_path respects override and home" {
     assert default_control_socket_path("/tmp/h", .Some("/tmp/custom.sock")) == "/tmp/custom.sock"
     assert default_control_socket_path("/tmp/h", .None) == "/tmp/h/.local/share/splatter/control.sock"

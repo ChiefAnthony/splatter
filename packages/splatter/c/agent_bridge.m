@@ -1,4 +1,5 @@
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -455,6 +456,49 @@ static char *agent_build_sandbox_profile(const char *stage_dir, const char *real
     return buf;
 }
 
+// Ask may run any command, so keep those commands away from what can approve a plugin: Splatter's own
+// data, its config (agent_cmd is a program Splatter starts), and its control socket.
+static char *agent_build_ask_profile(void) {
+    const char *home = getenv("HOME");
+    if (!home || home[0] == '\0') return NULL;
+    char real_home[PATH_MAX];
+    if (!realpath(home, real_home)) real_home[0] = '\0';
+
+    char *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    int bad = agent_append_sbpl_str(&buf, &len, &cap, "(version 1)\n(allow default)\n(deny file-write*");
+    bad |= agent_append_home_variants(&buf, &len, &cap, "subpath", home, real_home, ".local/share/splatter");
+    bad |= agent_append_home_variants(&buf, &len, &cap, "literal", home, real_home, ".config/splatter/config.toml");
+    // Moving a parent folder aside would put a fresh one in its place.
+    bad |= agent_append_sbpl_str(&buf, &len, &cap, ")\n(deny file-write-unlink");
+    const char *parents[] = {".local", ".local/share", ".config", ".config/splatter", NULL};
+    for (int i = 0; parents[i]; i++) {
+        bad |= agent_append_home_variants(&buf, &len, &cap, "literal", home, real_home, parents[i]);
+    }
+    // The shared OpenCode service runs outside this sandbox, and this file is the way in to it.
+    bad |= agent_append_sbpl_str(&buf, &len, &cap, ")\n(deny file-read*");
+    bad |= agent_append_home_variants(&buf, &len, &cap, "literal", home, real_home, ".local/state/opencode/service.json");
+    bad |= agent_append_sbpl_str(&buf, &len, &cap, ")\n(deny network-outbound (remote unix-socket");
+    bad |= agent_append_home_variants(&buf, &len, &cap, "path-literal", home, real_home, ".local/share/splatter/control.sock");
+    bad |= agent_append_sbpl_str(&buf, &len, &cap, "))\n");
+    const char *sock = getenv("SPLATTER_CTL_SOCK");
+    if (sock && sock[0] != '\0') {
+        char real_sock[PATH_MAX];
+        bad |= agent_append_sbpl_str(&buf, &len, &cap, "(deny network-outbound (remote unix-socket");
+        bad |= agent_append_sbpl_path_expr(&buf, &len, &cap, "path-literal", sock);
+        if (realpath(sock, real_sock)) {
+            bad |= agent_append_sbpl_path_expr(&buf, &len, &cap, "path-literal", real_sock);
+        }
+        bad |= agent_append_sbpl_str(&buf, &len, &cap, "))\n");
+    }
+    if (bad) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 static int32_t agent_start_common(
     const uint8_t *cmd_ptr, size_t cmd_len,
     const uint8_t *model_ptr, size_t model_len,
@@ -506,6 +550,15 @@ static int32_t agent_start_common(
             return -1;
         }
         profile = agent_build_sandbox_profile(cwd, stage_eff);
+        if (!profile) {
+            free(bin);
+            free(model);
+            free(cwd);
+            free(prompt);
+            return -1;
+        }
+    } else {
+        profile = agent_is_exec("/usr/bin/sandbox-exec") ? agent_build_ask_profile() : NULL;
         if (!profile) {
             free(bin);
             free(model);
@@ -571,6 +624,10 @@ static int32_t agent_start_common(
         short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP;
         (void)posix_spawnattr_setflags(&attr, flags);
         (void)posix_spawnattr_setpgroup(&attr, 0);
+        // A child shares the app's macOS permissions unless it is disowned, and with Accessibility it
+        // could click Approve itself. The call isn't in the SDK headers.
+        int (*disown)(posix_spawnattr_t *, int) = dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+        if (disown) (void)disown(&attr, 1);
         (void)posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         (void)posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
         // opencode logs its tool calls to stderr. Keep them out of the answer, for use if it fails.
@@ -587,27 +644,19 @@ static int32_t agent_start_common(
 
         char *argv[16];
         int argc = 0;
-        const char *spawn_path = bin;
-        if (isolated) {
-            spawn_path = "/usr/bin/sandbox-exec";
-            argv[argc++] = "/usr/bin/sandbox-exec";
-            argv[argc++] = "-p";
-            argv[argc++] = profile;
-            argv[argc++] = "--";
-            argv[argc++] = bin;
-            argv[argc++] = "run";
-            argv[argc++] = "--standalone";
-            argv[argc++] = "--format";
-            argv[argc++] = "default";
-            argv[argc++] = "--archived";
-        } else {
-            argv[argc++] = bin;
-            argv[argc++] = "run";
-            argv[argc++] = "--auto";
-            argv[argc++] = "--format";
-            argv[argc++] = "default";
-            argv[argc++] = "--archived";
-        }
+        const char *spawn_path = "/usr/bin/sandbox-exec";
+        argv[argc++] = "/usr/bin/sandbox-exec";
+        argv[argc++] = "-p";
+        argv[argc++] = profile;
+        argv[argc++] = "--";
+        argv[argc++] = bin;
+        argv[argc++] = "run";
+        // Without this the work happens in the shared OpenCode service, which the sandbox can't reach.
+        argv[argc++] = "--standalone";
+        if (!isolated) argv[argc++] = "--auto";
+        argv[argc++] = "--format";
+        argv[argc++] = "default";
+        argv[argc++] = "--archived";
         if (model[0] != '\0') {
             argv[argc++] = "--model";
             argv[argc++] = model;

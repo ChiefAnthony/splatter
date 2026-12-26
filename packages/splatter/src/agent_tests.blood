@@ -111,7 +111,7 @@ test "agent_bridge executes a subprocess non-blockingly and captures output" {
         }
         let .Some(done) = got else { assert false; return }
         assert done.exit_code == 0i32
-        assert done.output.contains("run --auto --format default --archived SPLATTER_OK")
+        assert done.output.contains("run --standalone --auto --format default --archived SPLATTER_OK")
     }
 }
 

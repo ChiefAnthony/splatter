@@ -45,6 +45,7 @@ Supported CLI commands via `./scripts/splatter-ctl`:
 - `setup [open|next|back|close]`: open or step through first-run setup.
 - `screenshot <path> [launcher|settings|setup]`: save a PNG of a live window.
 - `ask <prompt>`, `create-plugin <desc>`, `modify <request>`, `cancel-ai`, `clear-ai`: drive inline OpenCode workflows.
+- `revoke-plugin <id>`: take back a plugin's approval. Approving is refused here and only works in Settings.
 - `raw <json>`: send a raw JSON object directly.
 
 ## Psychoscript plugin contract
